@@ -44,8 +44,8 @@ from sippylab_analysis.analysis_plotting import (
     plot_vm_ap_lick_panel, paired_plot, unpaired_plot,
     behavior_summary_plot, behavior_metric_plot,
     run_behavioral_characterization,
-    # intrinsic plots
     scatter_with_mean, plot_fi_curve,
+    intrinsic_by_expertise_plot,          # <-- add this
 )
 
 
@@ -508,6 +508,62 @@ for mouse in char_data['Mouse_ID'].dropna().unique():
 df_intr = pd.DataFrame(intrinsic_rows)
 print(f"Intrinsic rows after whitelist filter: {len(df_intr)}")
 print(df_intr['Cell_type'].value_counts())
+# Merge Behavior_Category from dataset_cells into df_intr
+# using Mouse_ID + Cell_counter as the join key
+behavior_map = dataset_cells[['Mouse_ID', 'Cell_counter', 'Behavior_Category']].copy()
+behavior_map['Mouse_ID']     = behavior_map['Mouse_ID'].astype(str)
+behavior_map['Cell_counter'] = behavior_map['Cell_counter'].astype(int)
+
+df_intr['Mouse_ID']     = df_intr['Mouse_ID'].astype(str)
+df_intr['Cell_counter'] = df_intr['Cell_counter'].astype(int)
+
+df_intr = df_intr.merge(behavior_map,
+                         on=['Mouse_ID', 'Cell_counter'],
+                         how='left')
+
+print(df_intr[['Cell_type', 'Behavior_Category']].value_counts())
+
+# =========================================================
+# INTRINSIC PROPERTIES: Naive vs Expert per cell type
+# (Resting Vm, Baseline AP rate, Rheobase)
+# =========================================================
+#%%
+expertise_savedir = os.path.join(intr_savedir, "Naive_vs_Expert")
+os.makedirs(expertise_savedir, exist_ok=True)
+
+# ---- Resting Vm ----
+intrinsic_by_expertise_plot(
+    df_intr, metric_col='Resting_Vm_mV',
+    ylabel='$V_m$ (mV)', title='Baseline $V_m$ — Naïve vs Expert',
+    celltype_order=CELLTYPE_ORDER,
+    celltype_color=CELLTYPE_COLOR,
+    save_dir=expertise_savedir,
+    save_name_base='RestingVm_NaiveVsExpert',
+    preview=preview_figures, **SAVE_KW,
+)
+
+# ---- Baseline AP rate ----
+intrinsic_by_expertise_plot(
+    df_intr, metric_col='Baseline_AP_Hz',
+    ylabel='AP (Hz)', title='Baseline AP rate — Naïve vs Expert',
+    celltype_order=CELLTYPE_ORDER,
+    celltype_color=CELLTYPE_COLOR,
+    save_dir=expertise_savedir,
+    save_name_base='BaselineAP_NaiveVsExpert',
+    preview=preview_figures, **SAVE_KW,
+)
+
+# ---- Rheobase ----
+intrinsic_by_expertise_plot(
+    df_intr, metric_col='Rheobase_pA',
+    ylabel='Current (pA)', title='Rheobase — Naïve vs Expert',
+    celltype_order=CELLTYPE_ORDER,
+    celltype_color=CELLTYPE_COLOR,
+    save_dir=expertise_savedir,
+    save_name_base='Rheobase_NaiveVsExpert',
+    preview=preview_figures, **SAVE_KW,
+)
+
 
 
 # Helper: extract per-group value arrays
