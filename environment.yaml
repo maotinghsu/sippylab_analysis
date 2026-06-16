@@ -1,0 +1,68 @@
+# environment.yml - conda environment for the Sippy Lab analysis package
+#
+# Create the environment with:
+#     conda env create -f environment.yml
+#     conda activate sippylab_analysis
+#
+# Then install your analysis package in editable mode (from the folder
+# containing pyproject.toml or setup.py):
+#     pip install -e .
+#
+# IMPORTANT NOTES:
+#   1. numpy is pinned < 2 because pywavesurfer / older HDF5 readers and any
+#      shared dependency with the rig env (PySpin) need the NumPy 1.x C-API.
+#   2. PyQt5 is used for the QFileDialog in run_analysis_opus.py. PySide6
+#      would also work but PyQt5 is what your current scripts import.
+#   3. pywavesurfer is vendored locally (in pywavesurfer/ folder) due to a
+#      version-parsing bug in the pip release with WaveSurfer 1.0.2 files.
+#      It is NOT installed via pip here - your local copy is used.
+
+name: sippylab_analysis
+
+channels:
+  - conda-forge
+
+dependencies:
+  # Python 3.10 - matches the rig environment for compatibility
+  - python=3.10
+
+  # Pinned below NumPy 2 (see note above)
+  - numpy<2
+
+  # ===== Core scientific stack =====
+  - pandas>=1.5
+  - scipy>=1.10
+  - h5py>=3.7              # WaveSurfer .h5 reader backend
+  - pyarrow>=10            # fast CSV reader (engine='pyarrow' in your scripts)
+
+  # ===== Plotting =====
+  - matplotlib>=3.6
+  - seaborn>=0.12
+
+  # ===== GUI for file dialog =====
+  - pyqt=5                 # for QApplication, QFileDialog in run_analysis
+
+  # ===== Stats / signal processing =====
+  # scipy already covers stats (mannwhitneyu, wilcoxon, sem) and signal
+  # processing utilities. No additional packages needed.
+
+  # ===== Utilities =====
+  - packaging>=21          # used by pywavesurfer/ws.py for version parsing
+
+  # ===== Development / testing =====
+  - pytest>=7
+  - jupyter                # optional: for exploratory notebooks
+  - ipython>=8
+  - spyder>=5              # optional: if you use Spyder as the IDE
+
+  # ===== Pip-only dependencies =====
+  - pip
+  - pip:
+      # Install the analysis package itself in editable mode AFTER cloning.
+      # Run this manually from the folder with pyproject.toml:
+      #     pip install -e .
+      #
+      # If you want pywavesurfer from PyPI (despite the version bug) you
+      # could add it here, but the vendored copy in pywavesurfer/ is used
+      # automatically when your scripts run from the project root.
+      []

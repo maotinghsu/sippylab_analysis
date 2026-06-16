@@ -212,23 +212,13 @@ def extract_trial_epochs(ws_data, timeframe, result_dict, sampling_rate, baselin
     """
     Slices the continuous electrophysiology and lick data into trial-based epochs
     based on the behavioral outcome.
-    
-    Args:
-        result_dict (dict): The output dictionary from `process_behavior_and_ephys`.
-        sampling_rate (int/float): The sampling rate of the electrophysiology data.
-        baseline (float): Time in seconds before the stimulus to include in the epoch.
-        record (float): Time in seconds after the stimulus to include in the epoch.
-        
-    Returns:
-        dict: A dictionary containing lists of arrays for each signal type, 
-              categorized by trial outcome.
     """
     ws_start_frame = int(timeframe[0]*sampling_rate)
     ws_end_frame = int(timeframe[1]*sampling_rate+1)
     
     try:
         ws_data['LFP']
-    except KeyError: # FIXED: Dictionaries use KeyError!
+    except KeyError:
         patch_clip = ws_data['Vm'][ws_start_frame:ws_end_frame]
         lick_clip = ws_data['Licks'][ws_start_frame:ws_end_frame]
     else:
@@ -236,7 +226,6 @@ def extract_trial_epochs(ws_data, timeframe, result_dict, sampling_rate, baselin
         lfp_clip = ws_data['LFP'][ws_start_frame:ws_end_frame]
         lick_clip = ws_data['Licks'][ws_start_frame:ws_end_frame]
     
-    # Initialize storage lists
     gohit_vm, gohit_lfp, gohit_lick = [], [], []
     gomiss_vm, gomiss_lfp, gomiss_lick = [], [], []
     nogofail_vm, nogofail_lfp, nogofail_lick = [], [], []
@@ -244,54 +233,79 @@ def extract_trial_epochs(ws_data, timeframe, result_dict, sampling_rate, baselin
     catchhit_vm, catchhit_lfp, catchhit_lick = [], [], []
     catchmiss_vm, catchmiss_lfp, catchmiss_lick = [], [], []
     
-    # Trim the bonsai data to ensure that clipped data is larger than bonsai
+    # ===================================================================
+    # FIX 1: filter out the Joystick rows (and any other non-trial states)
+    # BEFORE we trim and group. This is the root cause of the bug: when
+    # Joystick rows are interleaved with trial states, iloc[1] and iloc[2]
+    # don't land on the stimulus/outcome rows - they land on Joystick rows,
+    # which silently breaks Hit/Timeout/CatchHit extraction.
+    # ===================================================================
+    TRIAL_STATES = {
+        'ITI', 'Go', 'NoGo', 'CatchGo', 'CatchNoGo',
+        'Hit', 'Miss', 'Timeout', 'FalseAlarm',
+        'CorrectRejection', 'CatchHit', 'CatchMiss',
+    }
+    result_dict = result_dict.loc[
+        result_dict['state_id'].isin(TRIAL_STATES)
+    ].reset_index(drop=True)
+    
+    # NaN-fill Wavesurfer column as before
     x_full = result_dict['Wavesurfer'].to_numpy().copy()
     x_valid = result_dict['elapsed_time_s'].to_numpy().copy()
-    
-    # 1. Create a True/False mask that finds exactly where the NaNs are
     nan_mask = np.isnan(x_full)
-
-    # 2. Overwrite only the NaN values using np.interp
-    # Note: The tilde (~) means "NOT". So ~nan_mask means "give me the valid data"
-    # Only run the heavy interpolation math if NaNs actually exist
     if nan_mask.any():
         x_full[nan_mask] = np.interp(
-            x_valid[nan_mask],   
-            x_valid[~nan_mask],  
-            x_full[~nan_mask]    
+            x_valid[nan_mask],
+            x_valid[~nan_mask],
+            x_full[~nan_mask]
         )
     x_full = [int(i) for i in x_full]
     result_dict['Wavesurfer'] = x_full
-    bon_trim = result_dict.loc[(result_dict['Wavesurfer'] > ws_start_frame) & (result_dict['Wavesurfer'] < ws_end_frame)].reset_index(drop=True)
+    
+    bon_trim = result_dict.loc[
+        (result_dict['Wavesurfer'] > ws_start_frame) &
+        (result_dict['Wavesurfer'] < ws_end_frame)
+    ].reset_index(drop=True)
     grouped = bon_trim.groupby('trial')
 
+    # ===================================================================
+    # FIX 2: instead of relying on positional indexing (iloc[1], iloc[2])
+    # which silently breaks if a trial happens to have an unexpected
+    # number of rows, find the stimulus row and the outcome row by NAME.
+    # This is robust to row count and ordering.
+    # ===================================================================
+    STIMULUS_STATES = {'Go', 'NoGo', 'CatchGo', 'CatchNoGo'}
+    OUTCOME_STATES = {'Hit', 'Miss', 'Timeout', 'FalseAlarm',
+                      'CorrectRejection', 'CatchHit', 'CatchMiss'}
+
     for trial_id, trialdata in grouped:
-        # Ensure the trial has the expected 3 rows before processing
-        if len(trialdata) < 3:
+        # Find the stimulus row (ws_index lives here)
+        stim_rows = trialdata[trialdata['state_id'].isin(STIMULUS_STATES)]
+        if stim_rows.empty:
             continue
-        # Get ws_index from the middle row (index 1)
-        ws_index = trialdata.iloc[1]['Wavesurfer']
-        
-        # Get the Trial Outcome from the last row (index 2)
-        outcome = trialdata.iloc[2]['state_id']
-        
-        # Pre-calculate the slice window boundaries
-        # Ensure we don't try to index with a float
+        ws_index = stim_rows.iloc[0]['Wavesurfer']
+
+        # Find the outcome row (last classification of the trial)
+        outcome_rows = trialdata[trialdata['state_id'].isin(OUTCOME_STATES)]
+        if outcome_rows.empty:
+            continue
+        outcome = outcome_rows.iloc[-1]['state_id']
+
+        # Pre-calculate slice window
         start = int(ws_index - (baseline * sampling_rate))
         end = int(ws_index + (record * sampling_rate) + 1)
         
-        # Safety check: ensure slice bounds are within the array
         if start < 0 or end > len(patch_clip):
             continue
             
-        # Dictionary mapping outcomes to their respective lists
         mapping = {
             'Hit': (gohit_vm, gohit_lfp, gohit_lick),
             'Miss': (gomiss_vm, gomiss_lfp, gomiss_lick),
             'Timeout': (nogofail_vm, nogofail_lfp, nogofail_lick),
+            'FalseAlarm': (nogofail_vm, nogofail_lfp, nogofail_lick),  # FA == Timeout in this map
             'CorrectRejection': (nogocorrect_vm, nogocorrect_lfp, nogocorrect_lick),
             'CatchHit': (catchhit_vm, catchhit_lfp, catchhit_lick),
-            'CatchMiss': (catchmiss_vm, catchmiss_lfp, catchmiss_lick)
+            'CatchMiss': (catchmiss_vm, catchmiss_lfp, catchmiss_lick),
         }
 
         if outcome in mapping:
@@ -302,17 +316,16 @@ def extract_trial_epochs(ws_data, timeframe, result_dict, sampling_rate, baselin
                 lfp_clip
             except NameError:
                 lfp_list.append([])
-                print('LFP does not exist')
             else:
                 lfp_list.append(lfp_clip[start:end])
-    # Package everything neatly into a dictionary to return
+
     return {
         'Hit': {'vm': gohit_vm, 'lfp': gohit_lfp, 'lick': gohit_lick},
         'Miss': {'vm': gomiss_vm, 'lfp': gomiss_lfp, 'lick': gomiss_lick},
         'Timeout': {'vm': nogofail_vm, 'lfp': nogofail_lfp, 'lick': nogofail_lick},
         'CorrectRejection': {'vm': nogocorrect_vm, 'lfp': nogocorrect_lfp, 'lick': nogocorrect_lick},
         'CatchHit': {'vm': catchhit_vm, 'lfp': catchhit_lfp, 'lick': catchhit_lick},
-        'CatchMiss': {'vm': catchmiss_vm, 'lfp': catchmiss_lfp, 'lick': catchmiss_lick}
+        'CatchMiss': {'vm': catchmiss_vm, 'lfp': catchmiss_lfp, 'lick': catchmiss_lick},
     }
 
 

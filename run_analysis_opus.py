@@ -1,8 +1,26 @@
 # -*- coding: utf-8 -*-
 """
-run_analysis.py  -  MAIN ANALYSIS entry point (refactored).
-Same functionality as before, with config-driven loops to remove ~200 lines of
-repetition. Helper functions unchanged.
+run_analysis.py  -  MAIN ANALYSIS entry point.
+
+Full consolidated, refactored script:
+- Pooled multi-sweep cell-level analysis
+- User-selectable cell type(s)
+- Optional save / preview mode
+- Automatic SVG + PNG saving
+- Expert vs Naive (Hit, Miss)
+- Expert only (Timeout vs CorrectRejection)
+- Vm mean +/- SEM
+- AP PSTH using slope-based spike detection
+- First-lick-only probability PSTH
+- Lick threshold = 0.1 V
+- Minimum inter-lick interval
+- Metrics: early dVm, early slope, mid dVm, mid AUC, late dVm, late AUC, firing rate
+- Behavioral performance: Hit rate, FA rate (Expert)
+- Output folder + cell-type subfolders
+- Saved filenames include cell/trial counts
+- Safe paired stats when n < 2
+- Centered scatter positions
+- Naive left/black, Expert right/red
 """
 import os
 import numpy as np
@@ -68,13 +86,13 @@ plt.rcParams['svg.fonttype'] = 'none'
 #   ('column_suffix', 'short_name_in_filename', 'plot title fragment', 'y-axis label')
 # =========================================================
 METRICS = [
-    ('early',       'EarlyDVm',    'Early ΔVm',          'ΔVm (mV)'),
+    ('early',       'EarlyDVm',    'Early ΔVm',           'ΔVm (mV)'),
     ('earlySlope',  'EarlySlope',  'Early slope (mV/ms)', 'Slope (mV/ms)'),
-    ('mid',         'MidDVm',      'Mid ΔVm',            'ΔVm (mV)'),
-    ('midAUC',      'MidAUC',      'Mid AUC (mV·ms)',    'AUC (mV·ms)'),
-    ('late',        'LateDVm',     'Late ΔVm',           'ΔVm (mV)'),
-    ('lateAUC',     'LateAUC',     'Late AUC (mV·ms)',   'AUC (mV·ms)'),
-    ('fr',          'FR',          'Firing Rate',        'AP (Hz)'),
+    ('mid',         'MidDVm',      'Mid ΔVm',             'ΔVm (mV)'),
+    ('midAUC',      'MidAUC',      'Mid AUC (mV·ms)',     'AUC (mV·ms)'),
+    ('late',        'LateDVm',     'Late ΔVm',            'ΔVm (mV)'),
+    ('lateAUC',     'LateAUC',     'Late AUC (mV·ms)',    'AUC (mV·ms)'),
+    ('fr',          'FR',          'Firing Rate',         'AP (Hz)'),
 ]
 
 # Mapping: column suffix -> key inside compute_cell_metrics() return dict
@@ -98,7 +116,7 @@ OUTCOME_SUFFIX = {
 
 
 # =========================================================
-# HELPER FUNCTIONS  (unchanged from original)
+# HELPER FUNCTIONS
 # =========================================================
 def safe_array_list(x):
     if isinstance(x, list):
@@ -362,6 +380,29 @@ for mouse in go_data['Mouse_ID'].dropna().unique():
             metrics = compute_cell_metrics(pooled[outcome]['vm'], cell_type, fs=ws_fs)
             add_metrics_to_row(row_dict, outcome, suffix, metrics)
 
+        # ----- Behavioral performance rates (cell-level) -----
+        n_hit  = len(pooled['Hit']['vm'])
+        n_miss = len(pooled['Miss']['vm'])
+        n_to   = len(pooled['Timeout']['vm'])
+        n_cr   = len(pooled['CorrectRejection']['vm'])
+
+        # Hit rate = Hit / (Hit + Miss)
+        if (n_hit + n_miss) >= min_trials_per_cell:
+            hit_rate = n_hit / (n_hit + n_miss)
+        else:
+            hit_rate = np.nan
+
+        # FA rate = Timeout / (Timeout + CorrectRejection); Expert-only by design
+        if (n_to + n_cr) >= min_trials_per_cell:
+            fa_rate = n_to / (n_to + n_cr)
+        else:
+            fa_rate = np.nan
+
+        row_dict['Hit_rate']     = hit_rate
+        row_dict['FA_rate']      = fa_rate
+        row_dict['n_Go_total']   = n_hit + n_miss
+        row_dict['n_NoGo_total'] = n_to + n_cr
+
         cell_rows.append(row_dict)
 
 dataset_cells = pd.DataFrame(cell_rows)
@@ -379,7 +420,7 @@ print(f"Analyzing cell types: {cell_types_final}")
 
 
 # =========================================================
-# PLOTTING FUNCTIONS  (unchanged from original)
+# PLOTTING FUNCTIONS
 # =========================================================
 def plot_vm_ap_lick_panel(df_a, df_b, outcome_a='Hit', outcome_b='Hit',
                           label_a='Naive', label_b='Expert',
@@ -532,17 +573,86 @@ def unpaired_plot(df_a, df_b, col, label_a, label_b, title, ylabel='Value',
     plt.close(fig)
 
 
+def behavior_summary_plot(df, hit_col='Hit_rate', fa_col='FA_rate',
+                          title='Behavioral performance',
+                          save_dir=None, save_name_base=None,
+                          preview=True):
+    """Side-by-side Hit rate vs FA rate for one group (typically Expert).
+    Shows individual cells + mean ± SEM, with 0.5 chance line and Wilcoxon
+    paired test if both rates are available for the same cells."""
+    hit_vals = df[hit_col].dropna().to_numpy()
+    fa_vals  = df[fa_col].dropna().to_numpy()
+    if len(hit_vals) == 0 and len(fa_vals) == 0:
+        print(f"No data for {title}")
+        return
+    fig, ax = plt.subplots(figsize=(5, 6))
+    x_hit, x_fa = 0.35, 0.65
+
+    if len(hit_vals) > 0:
+        jitter = np.random.normal(0, 0.012, size=len(hit_vals))
+        ax.scatter(np.full(len(hit_vals), x_hit) + jitter, hit_vals,
+                   color='0.7', alpha=0.8, zorder=2)
+        ax.errorbar(x_hit, np.mean(hit_vals),
+                    yerr=sem(hit_vals) if len(hit_vals) > 1 else 0,
+                    fmt='o', color='#2ca02c', capsize=4, markersize=10,
+                    linewidth=2, zorder=3)
+
+    if len(fa_vals) > 0:
+        jitter = np.random.normal(0, 0.012, size=len(fa_vals))
+        ax.scatter(np.full(len(fa_vals), x_fa) + jitter, fa_vals,
+                   color='0.7', alpha=0.8, zorder=2)
+        ax.errorbar(x_fa, np.mean(fa_vals),
+                    yerr=sem(fa_vals) if len(fa_vals) > 1 else 0,
+                    fmt='o', color='#d62728', capsize=4, markersize=10,
+                    linewidth=2, zorder=3)
+
+    # Reference lines
+    ax.axhline(0.5, color='gray', linestyle=':', alpha=0.7, label='chance (0.5)')
+    ax.axhline(1.0, color='lightgray', linestyle='--', alpha=0.5)
+    ax.axhline(0.0, color='lightgray', linestyle='--', alpha=0.5)
+
+    # Stats: paired Wilcoxon if same cells provide both Hit and FA
+    sub = df[[hit_col, fa_col]].dropna()
+    if len(sub) >= 2:
+        try:
+            _, p = wilcoxon(sub[hit_col], sub[fa_col])
+            star = stars_from_p(p)
+            ymax = 1.0
+            ax.plot([x_hit, x_hit, x_fa, x_fa],
+                    [ymax + 0.02, ymax + 0.05, ymax + 0.05, ymax + 0.02],
+                    color='k', linewidth=1.5)
+            ax.text((x_hit + x_fa) / 2, ymax + 0.07, star,
+                    ha='center', va='bottom', fontsize=16)
+            stat_text = f"Wilcoxon p = {p:.3g}"
+        except ValueError:
+            stat_text = "stats failed"
+    else:
+        stat_text = f"n_Hit={len(hit_vals)}, n_FA={len(fa_vals)}"
+
+    ax.set_xticks([x_hit, x_fa])
+    ax.set_xticklabels([f'Hit rate\n(n={len(hit_vals)})',
+                        f'FA rate\n(n={len(fa_vals)})'], rotation=0)
+    ax.set_xlim(0.15, 0.85)
+    ax.set_ylim(-0.05, 1.20)
+    ax.set_ylabel('Probability', fontweight='bold')
+    ax.set_title(f"{title}\n{stat_text}", fontweight='bold')
+    ax.legend(frameon=False, loc='lower left', fontsize=10)
+    sns.despine(); plt.tight_layout()
+    save_figure_multi(fig, save_dir, save_name_base,
+                      save_figures, save_svg, save_png, png_dpi)
+    plt.show(block=True) if preview else None
+    plt.close(fig)
+
+
 # =========================================================
 # CONFIG: COMPARISONS  -  drives the per-cell-type analysis loop
 # =========================================================
-# Each entry describes one comparison block.
-# kind: 'unpaired' = Naive vs Expert, 'paired' = within-Expert (Timeout vs CR)
 COMPARISONS = [
     {
         'kind':       'unpaired',
         'name':       'Hit',
-        'outcome':    'Hit',          # column suffix in Vm_<outcome>_all etc.
-        'metric_suffix': 'Hit',       # column suffix for the metric columns
+        'outcome':    'Hit',
+        'metric_suffix': 'Hit',
         'group_a':    'Naive',
         'group_b':    'Expert',
         'color_a':    'black',
@@ -577,7 +687,7 @@ COMPARISONS = [
 
 
 # =========================================================
-# RUN ANALYSIS BY SELECTED CELL TYPES  (looped + config-driven)
+# RUN ANALYSIS BY SELECTED CELL TYPES (looped + config-driven)
 # =========================================================
 for ctype in cell_types_final:
     print(f"\n==============================\nAnalyzing Cell Type: {ctype}\n==============================")
@@ -585,6 +695,53 @@ for ctype in cell_types_final:
     os.makedirs(celltype_savedir, exist_ok=True)
     df_ct = dataset_cells.loc[dataset_cells['Cell_type'] == ctype].copy()
 
+    # =========================================================
+    # Behavioral performance: Hit rate and FA rate
+    # =========================================================
+    expert_all = df_ct.loc[df_ct['Behavior_Category'] == 'Expert'].copy()
+    naive_all  = df_ct.loc[df_ct['Behavior_Category'] == 'Naive'].copy()
+
+    n_expert_with_hitrate = expert_all['Hit_rate'].notna().sum()
+    n_expert_with_farate  = expert_all['FA_rate'].notna().sum()
+    n_naive_with_hitrate  = naive_all['Hit_rate'].notna().sum()
+
+    print(f"{ctype} | Expert cells with Hit rate: {n_expert_with_hitrate}")
+    print(f"{ctype} | Expert cells with FA rate:  {n_expert_with_farate}")
+    print(f"{ctype} | Naive cells with Hit rate:  {n_naive_with_hitrate}")
+
+    # ---- Expert-only summary: Hit rate vs FA rate ----
+    if n_expert_with_hitrate > 0 or n_expert_with_farate > 0:
+        behavior_summary_plot(
+            df=expert_all,
+            hit_col='Hit_rate', fa_col='FA_rate',
+            title=f'{ctype}: Expert behavioral performance',
+            save_dir=celltype_savedir,
+            save_name_base=(
+                f'{ctype}_Expert_HitRate_FARate_'
+                f'HitN_{n_expert_with_hitrate}_FAN_{n_expert_with_farate}'
+            ),
+            preview=preview_figures,
+        )
+
+    # ---- Expert vs Naive: Hit rate comparison ----
+    if n_expert_with_hitrate > 0 and n_naive_with_hitrate > 0:
+        unpaired_plot(
+            df_a=naive_all, df_b=expert_all,
+            col='Hit_rate', label_a='Naive', label_b='Expert',
+            title=f'{ctype} Hit rate (Naive vs Expert)',
+            ylabel='Hit rate (Hit / Go)',
+            color_a='black', color_b='red',
+            save_dir=celltype_savedir,
+            save_name_base=(
+                f'{ctype}_Naive_vs_Expert_HitRate_'
+                f'NaiCells_{n_naive_with_hitrate}_ExpCells_{n_expert_with_hitrate}'
+            ),
+            preview=preview_figures,
+        )
+
+    # =========================================================
+    # Vm / AP / metric comparisons (looped over COMPARISONS)
+    # =========================================================
     for comp in COMPARISONS:
 
         # ---------- UNPAIRED: Naive vs Expert ----------
@@ -621,7 +778,7 @@ for ctype in cell_types_final:
                     preview=preview_figures,
                 )
 
-            # Per-metric scatter + stats - looped over METRICS
+            # Per-metric scatter + stats
             if n_a > 0 and n_b > 0:
                 for col_suffix, file_tag, plot_title, ylabel in METRICS:
                     col = f'{col_suffix}_{suffix}'
@@ -686,13 +843,79 @@ for ctype in cell_types_final:
                 print(f"{ctype}: only {n_pair} paired {oc_a}/{sx_b} cell(s); paired stats shown without valid Wilcoxon stats.")
 
 
-print("✅ Clean analysis complete.")
+print("\n✅ Clean analysis complete.")
 print(f"✅ dataset_cells shape: {dataset_cells.shape}")
 summary_csv = os.path.join(analysis_folder, "pooled_cell_level_summary.csv")
 dataset_cells.to_csv(summary_csv, index=False)
 print(f"✅ Saved summary table: {summary_csv}")
 
+#%%
+# DEBUG: see what state strings actually exist in the data
+print(f"\n--- Sweep {sweep} (cell {c_counter}, mouse {mouse}) ---")
+print("Unique state_id values in this sweep:")
+print(bon_pd['state_id'].value_counts())
+print("Columns available in bon_pd:", bon_pd.columns.tolist())
+break  # stop after one sweep so you can read the output
+#%%
+"""
+Quick diagnostic: show what state strings actually exist in the Bonsai state
+transitions stored in the .h5 metadata, so we can map outcomes correctly.
+"""
+import pandas as pd
+from PyQt5.QtWidgets import QApplication, QFileDialog
+from sippylab_analysis.io_utils import merge_h5_files, normalize_bonsai_dataframe
 
+app = QApplication.instance() or QApplication([])
+h5filepath, _ = QFileDialog.getOpenFileNames(
+    None, "Select File",
+    r"\\research-cifs.nyumc.org\Research\sippylab\sippyt01labspace\Individual Folders\Mao-Ting\Go_NoGo\Metadata",
+    "H5 Files (*.h5)")
+
+final_master_dataset = merge_h5_files(h5filepath)
+go_data = final_master_dataset.loc[final_master_dataset['Sweep_type'] == 'GoNoGo'].reset_index(drop=True)
+
+print(f"\nGoNoGo sweeps available: {len(go_data)}\n")
+all_states = []
+for idx, row in go_data.iterrows():
+    bonsai = row['Bonsai_StateTransitions'][0]
+    bon_pd = normalize_bonsai_dataframe(bonsai)
+    print(f"--- Mouse {row['Mouse_ID']}, Cell {row['Cell_counter']}, Sweep {row['Sweep_counter']} ---")
+    print(f"Columns: {bon_pd.columns.tolist()}")
+    print(f"State counts:\n{bon_pd['state_id'].value_counts()}\n")
+    all_states.extend(bon_pd['state_id'].tolist())
+    if idx >= 4:
+        break  # first 5 sweeps is enough to see the pattern
+
+print("\n=== All unique state_id values across sampled sweeps ===")
+print(pd.Series(all_states).value_counts())
+#%%
+epochs = extract_trial_epochs(
+    ws_data=ws_data, timeframe=[trimmedtime[0], trimmedtime[1]],
+    result_dict=bon_pd, sampling_rate=ws_fs,
+    baseline=baseline, record=recording)
+
+# DEBUG: see what extract_trial_epochs returned
+print(f"\n--- extract_trial_epochs output (Mouse {mouse}, Cell {c_counter}, Sweep {sweep}) ---")
+print(f"Top-level keys: {list(epochs.keys())}")
+for outcome_key, outcome_val in epochs.items():
+    if isinstance(outcome_val, dict):
+        for sub_key, sub_val in outcome_val.items():
+            n = len(sub_val) if hasattr(sub_val, '__len__') else 'scalar'
+            print(f"  epochs['{outcome_key}']['{sub_key}']: n={n}")
+    else:
+        n = len(outcome_val) if hasattr(outcome_val, '__len__') else 'scalar'
+        print(f"  epochs['{outcome_key}']: n={n}")
+
+normalized_data = Datanormalizer(...)
+
+# Same diagnostic for normalized_data
+print(f"\n--- Datanormalizer output ---")
+for outcome_key, outcome_val in normalized_data.items():
+    if isinstance(outcome_val, dict):
+        for sub_key, sub_val in outcome_val.items():
+            n = len(sub_val) if hasattr(sub_val, '__len__') else 'scalar'
+            print(f"  normalized_data['{outcome_key}']['{sub_key}']: n={n}")
+break  # stop after one sweep
 #%% 
 # Load the entire file into memory as a dictionary
 app = QApplication([])
