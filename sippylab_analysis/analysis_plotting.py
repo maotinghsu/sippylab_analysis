@@ -746,3 +746,116 @@ def plot_fi_curve(df_intr, celltype_order, celltype_color,
     if preview:
         plt.show(block=True)
     plt.close(fig)
+    
+def intrinsic_by_expertise_plot(df_intr, metric_col, ylabel, title,
+                                 celltype_order, celltype_color,
+                                 save_dir=None, save_name_base=None,
+                                 save_figures=True, save_svg=True,
+                                 save_png=True, png_dpi=300,
+                                 preview=True):
+    """
+    For each cell type: open circles per cell, closed mean ± SEM,
+    Naive (left, lighter) vs Expert (right, darker), Mann-Whitney U.
+
+    Layout: one subplot per cell type, side by side.
+    """
+    present_types = [ct for ct in celltype_order
+                     if ct in df_intr['Cell_type'].values]
+    if len(present_types) == 0:
+        print(f"No data for {title}")
+        return
+
+    n_types = len(present_types)
+    fig, axes = plt.subplots(1, n_types,
+                              figsize=(3.5 * n_types, 6),
+                              constrained_layout=True)
+    if n_types == 1:
+        axes = [axes]
+
+    for ax, ctype in zip(axes, present_types):
+        color = celltype_color.get(ctype, 'gray')
+
+        # Lighter shade for Naive, full color for Expert
+        naive_color  = color + '99'   # ~60 % opacity via hex alpha
+        expert_color = color
+
+        sub = df_intr.loc[df_intr['Cell_type'] == ctype].copy()
+        naive_vals  = sub.loc[sub['Behavior_Category'] == 'Naive',
+                               metric_col].dropna().to_numpy(dtype=float)
+        expert_vals = sub.loc[sub['Behavior_Category'] == 'Expert',
+                               metric_col].dropna().to_numpy(dtype=float)
+
+        x_n, x_e = 0.35, 0.65
+
+        # --- Naive ---
+        if len(naive_vals) > 0:
+            jitter = np.random.normal(0, 0.03, size=len(naive_vals))
+            ax.scatter(np.full(len(naive_vals), x_n) + jitter, naive_vals,
+                       facecolors='none', edgecolors=color,
+                       linewidths=1.5, s=55, alpha=0.7, zorder=2)
+            ax.errorbar(x_n, np.mean(naive_vals),
+                        yerr=sem(naive_vals) if len(naive_vals) > 1 else 0,
+                        fmt='o', color=color,
+                        markerfacecolor='none',
+                        markeredgecolor=color,
+                        markeredgewidth=2,
+                        capsize=4, markersize=10,
+                        linewidth=2, zorder=3)
+
+        # --- Expert ---
+        if len(expert_vals) > 0:
+            jitter = np.random.normal(0, 0.03, size=len(expert_vals))
+            ax.scatter(np.full(len(expert_vals), x_e) + jitter, expert_vals,
+                       facecolors='none', edgecolors=color,
+                       linewidths=1.5, s=55, alpha=0.7, zorder=2)
+            ax.errorbar(x_e, np.mean(expert_vals),
+                        yerr=sem(expert_vals) if len(expert_vals) > 1 else 0,
+                        fmt='o', color=color,
+                        markerfacecolor=color,
+                        markeredgecolor=color,
+                        capsize=4, markersize=10,
+                        linewidth=2, zorder=3)
+
+        # --- Stats ---
+        if len(naive_vals) >= 2 and len(expert_vals) >= 2:
+            try:
+                _, p = mannwhitneyu(naive_vals, expert_vals,
+                                    alternative='two-sided')
+                star = stars_from_p(p)
+                stat_text = f"p = {p:.2g}"
+            except ValueError:
+                p, star, stat_text = np.nan, "n/a", "stats failed"
+
+            all_vals = np.concatenate([naive_vals, expert_vals])
+            ymax = np.nanmax(all_vals)
+            ymin = np.nanmin(all_vals)
+            yr   = max(abs(ymax - ymin), 1)
+            yb   = ymax + 0.08 * yr
+
+            ax.plot([x_n, x_n, x_e, x_e],
+                    [yb, yb + 0.03*yr, yb + 0.03*yr, yb],
+                    color='k', linewidth=1.2)
+            ax.text((x_n + x_e) / 2, yb + 0.05*yr,
+                    f"{star}  {stat_text}",
+                    ha='center', va='bottom',
+                    fontsize=10, fontweight='bold')
+        else:
+            stat_text = (f"n_Naive={len(naive_vals)}, "
+                         f"n_Expert={len(expert_vals)}")
+
+        ax.set_xticks([x_n, x_e])
+        ax.set_xticklabels([f'Naïve\n(n={len(naive_vals)})',
+                            f'Expert\n(n={len(expert_vals)})'],
+                           fontsize=10)
+        ax.set_xlim(0.15, 0.85)
+        ax.set_ylabel(ylabel, fontweight='bold')
+        ax.set_title(f'{ctype}', fontweight='bold', color=color)
+        ax.axhline(0, color='k', linewidth=0.8, alpha=0.4)
+        sns.despine(ax=ax)
+
+    fig.suptitle(title, fontweight='bold', fontsize=13)
+    save_figure_multi(fig, save_dir, save_name_base,
+                      save_figures, save_svg, save_png, png_dpi)
+    if preview:
+        plt.show(block=True)
+    plt.close(fig)
