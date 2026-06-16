@@ -1,0 +1,552 @@
+# -*- coding: utf-8 -*-
+"""
+analysis_helpers.py
+
+Math, stats, and data-wrangling helpers for the Go/NoGo cell-level pipeline.
+No matplotlib calls here — keep this module pure data/numerics so it can be
+reused and unit-tested independently of any figure code.
+"""
+import os
+import numpy as np
+from scipy.stats import mannwhitneyu, sem
+
+from sippylab_analysis.ephys_processing import find_ap_peaks
+
+
+# =========================================================
+# ANALYSIS WINDOWS  (single source of truth)
+# =========================================================
+ANALYSIS_WINDOWS = {
+    'baseline': (-0.200, 0.000),
+    'slope':    (0.020, 0.030),
+    'early':    (0.020, 0.050),
+    'mid':      (0.050, 0.150),
+    'late':     (0.250, 1.000),
+    'fr':       (0.000, 1.000),
+}
+
+
+def _ms_label(window):
+    """Format a time window as a string like '20-50 ms'."""
+    start_ms = int(window[0] * 1000)
+    end_ms = int(window[1] * 1000)
+    return f"{start_ms}-{end_ms} ms"
+
+
+# Build METRICS with auto-generated time labels
+METRICS = [
+    ('early',       'EarlyDVm',    f'Early ΔVm ({_ms_label(ANALYSIS_WINDOWS["early"])})',          'ΔVm (mV)'),
+    ('earlySlope',  'EarlySlope',  f'Early slope ({_ms_label(ANALYSIS_WINDOWS["slope"])}, mV/ms)', 'Slope (mV/ms)'),
+    ('mid',         'MidDVm',      f'Mid ΔVm ({_ms_label(ANALYSIS_WINDOWS["mid"])})',              'ΔVm (mV)'),
+    ('midAUC',      'MidAUC',      f'Mid AUC ({_ms_label(ANALYSIS_WINDOWS["mid"])}, mV·ms)',       'AUC (mV·ms)'),
+    ('late',        'LateDVm',     f'Late ΔVm ({_ms_label(ANALYSIS_WINDOWS["late"])})',            'ΔVm (mV)'),
+    ('lateAUC',     'LateAUC',     f'Late AUC ({_ms_label(ANALYSIS_WINDOWS["late"])}, mV·ms)',     'AUC (mV·ms)'),
+    ('fr',          'FR',          f'Firing Rate ({_ms_label(ANALYSIS_WINDOWS["fr"])})',           'AP (Hz)'),
+]
+
+METRIC_KEY_MAP = {
+    'early':      'early_dVm',
+    'earlySlope': 'early_slope',
+    'earlyAUC':   'early_auc',
+    'mid':        'mid_dVm',
+    'midAUC':     'mid_auc',
+    'late':       'late_dVm',
+    'lateAUC':    'late_auc',
+    'fr':         'firing_rate',
+}
+
+OUTCOME_SUFFIX = {
+    'Hit':              'Hit',
+    'Miss':             'Miss',
+    'Timeout':          'Timeout',
+    'CorrectRejection': 'CR',
+}
+
+
+# =========================================================
+# BASIC HELPERS
+# =========================================================
+def safe_array_list(x):
+    """Return a clean list of 1D numpy arrays from heterogeneous input."""
+    if isinstance(x, list):
+        return [np.asarray(i) for i in x
+                if isinstance(i, (list, np.ndarray)) and len(i) > 0]
+    elif isinstance(x, np.ndarray):
+        if x.ndim == 2:
+            return [np.asarray(i) for i in x if len(i) > 0]
+        elif x.ndim == 1 and len(x) > 0:
+            return [x]
+    return []
+
+
+def save_figure_multi(fig, save_dir, save_name_base,
+                      save_figures=True, save_svg=True, save_png=True,
+                      png_dpi=300):
+    """Save a figure as SVG and/or PNG with sensible defaults."""
+    if not save_figures or save_dir is None or save_name_base is None:
+        return
+    if save_svg:
+        fig.savefig(os.path.join(save_dir, f"{save_name_base}.svg"),
+                    format='svg', transparent=True)
+    if save_png:
+        fig.savefig(os.path.join(save_dir, f"{save_name_base}.png"),
+                    format='png', dpi=png_dpi, transparent=True)
+
+
+# =========================================================
+# LICK DETECTION
+# =========================================================
+def detect_lick_events(lick_trace, fs, threshold=0.1, min_ili_sec=0.05):
+    lick_trace = np.asarray(lick_trace)
+    if lick_trace.size == 0:
+        return np.array([], dtype=int)
+    above = lick_trace >= threshold
+    rising = np.where(np.diff(above.astype(int)) == 1)[0] + 1
+    if len(rising) == 0:
+        return np.array([], dtype=int)
+    min_samples = int(min_ili_sec * fs)
+    keep = [rising[0]]
+    for idx in rising[1:]:
+        if idx - keep[-1] >= min_samples:
+            keep.append(idx)
+    return np.array(keep, dtype=int)
+
+
+def get_first_lick_index(lick_trace, fs, threshold=0.1, min_ili_sec=0.05,
+                         tone_baseline_sec=1.0, response_window_sec=1.0):
+    lick_trace = np.asarray(lick_trace)
+    if lick_trace.size == 0:
+        return None
+    tone_idx = int(tone_baseline_sec * fs)
+    window_end_idx = int((tone_baseline_sec + response_window_sec) * fs)
+    events = detect_lick_events(lick_trace, fs=fs,
+                                 threshold=threshold, min_ili_sec=min_ili_sec)
+    valid = events[(events >= tone_idx) & (events < window_end_idx)]
+    return int(valid[0]) if len(valid) else None
+
+
+def first_lick_probability_psth(lick_trials, fs, threshold=0.1,
+                                min_ili_sec=0.05, tone_baseline_sec=1.0,
+                                response_window_sec=1.0,
+                                total_window_sec=(-1.0, 2.0), bin_ms=50):
+    lick_trials = safe_array_list(lick_trials)
+    if len(lick_trials) == 0:
+        return None, None, 0, np.array([])
+    n_trials = len(lick_trials)
+    start_sec, end_sec = total_window_sec
+    bin_edges = np.arange(start_sec, end_sec + bin_ms / 1000, bin_ms / 1000)
+    counts = np.zeros(len(bin_edges) - 1, dtype=float)
+    first_lick_times = []
+    for tr in lick_trials:
+        first_idx = get_first_lick_index(
+            tr, fs=fs, threshold=threshold, min_ili_sec=min_ili_sec,
+            tone_baseline_sec=tone_baseline_sec,
+            response_window_sec=response_window_sec)
+        if first_idx is not None:
+            first_lick_times.append(first_idx / fs - tone_baseline_sec)
+    first_lick_times = np.array(first_lick_times, dtype=float)
+    if len(first_lick_times) > 0:
+        counts, _ = np.histogram(first_lick_times, bins=bin_edges)
+    prob = counts / n_trials
+    bin_centers = (bin_edges[:-1] + bin_edges[1:]) / 2
+    return bin_centers, prob, n_trials, first_lick_times
+
+
+# =========================================================
+# PSTH / TRACE STATISTICS
+# =========================================================
+def firing_rate_psth(vm_trials, cell_type, fs=20000, bin_ms=50,
+                     baseline_sec=1.0):
+    vm_trials = safe_array_list(vm_trials)
+    if len(vm_trials) == 0:
+        return None, None, 0
+    n_samples = len(vm_trials[0])
+    bin_samples = int((bin_ms / 1000) * fs)
+    n_bins = n_samples // bin_samples
+    if n_bins == 0:
+        return None, None, 0
+    counts = np.zeros((len(vm_trials), n_bins), dtype=float)
+    for i, tr in enumerate(vm_trials):
+        if len(tr) != n_samples:
+            continue
+        peaks = find_ap_peaks(v_data=tr, sampling_rate=fs,
+                              cell_type=cell_type, custom_threshold=None)
+        for p in peaks:
+            b = p // bin_samples
+            if b < n_bins:
+                counts[i, b] += 1
+    rate_hz = counts / (bin_samples / fs)
+    mean_rate = np.mean(rate_hz, axis=0)
+    bin_centers = (np.arange(n_bins) * bin_samples
+                   + bin_samples / 2) / fs - baseline_sec
+    return bin_centers, mean_rate, len(vm_trials)
+
+
+def trace_mean_sem(list_of_trials):
+    trials = safe_array_list(list_of_trials)
+    if len(trials) == 0:
+        return None, None, 0
+    stacked = np.vstack(trials)
+    return (np.mean(stacked, axis=0),
+            sem(stacked, axis=0, nan_policy='omit'),
+            stacked.shape[0])
+
+
+# =========================================================
+# CELL-LEVEL METRICS
+# =========================================================
+def compute_cell_metrics(trials, cell_type, fs=20000, baseline_sec=1.0,
+                         baseline_window=None, slope_window=None,
+                         early_window=None, mid_window=None,
+                         late_window=None, fr_window=None):
+    """Compute Vm/AP metrics from a list of single-trial Vm traces."""
+    baseline_window = baseline_window or ANALYSIS_WINDOWS['baseline']
+    slope_window    = slope_window    or ANALYSIS_WINDOWS['slope']
+    early_window    = early_window    or ANALYSIS_WINDOWS['early']
+    mid_window      = mid_window      or ANALYSIS_WINDOWS['mid']
+    late_window     = late_window     or ANALYSIS_WINDOWS['late']
+    fr_window       = fr_window       or ANALYSIS_WINDOWS['fr']
+
+    trials = safe_array_list(trials)
+    if len(trials) == 0:
+        return None
+    stacked = np.vstack(trials)
+    mean_trace = np.mean(stacked, axis=0)
+    time_x = np.arange(len(mean_trace)) / fs - baseline_sec
+
+    base_idx  = np.where((time_x >= baseline_window[0]) & (time_x < baseline_window[1]))[0]
+    slope_idx = np.where((time_x >= slope_window[0])    & (time_x < slope_window[1]))[0]
+    early_idx = np.where((time_x >= early_window[0])    & (time_x < early_window[1]))[0]
+    mid_idx   = np.where((time_x >= mid_window[0])      & (time_x < mid_window[1]))[0]
+    late_idx  = np.where((time_x >= late_window[0])     & (time_x < late_window[1]))[0]
+    if not all(len(x) for x in (base_idx, slope_idx, early_idx, mid_idx, late_idx)):
+        return None
+
+    baseline_mean = np.mean(mean_trace[base_idx])
+
+    slope_t = time_x[slope_idx]
+    slope_y = mean_trace[slope_idx]
+    early_slope = (np.polyfit(slope_t * 1000, slope_y, 1)[0]
+                   if len(slope_t) >= 2 else np.nan)
+
+    early_dvm = np.max(mean_trace[early_idx]) - baseline_mean
+    early_auc = np.trapz(mean_trace[early_idx] - baseline_mean,
+                          time_x[early_idx] * 1000)
+
+    mid_dvm = np.mean(mean_trace[mid_idx]) - baseline_mean
+    mid_auc = np.trapz(mean_trace[mid_idx] - baseline_mean,
+                        time_x[mid_idx] * 1000)
+
+    late_dvm = np.mean(mean_trace[late_idx]) - baseline_mean
+    late_auc = np.trapz(mean_trace[late_idx] - baseline_mean,
+                         time_x[late_idx] * 1000)
+
+    fr_idx = np.where((time_x >= fr_window[0]) & (time_x < fr_window[1]))[0]
+    if len(fr_idx) == 0:
+        return None
+    fr_t0, fr_t1 = fr_idx[0], fr_idx[-1]
+    fr_vals = []
+    for tr in trials:
+        peaks = find_ap_peaks(v_data=tr, sampling_rate=fs,
+                              cell_type=cell_type, custom_threshold=None)
+        spike_n = np.sum((peaks >= fr_t0) & (peaks <= fr_t1))
+        fr_vals.append(spike_n / (fr_window[1] - fr_window[0]))
+
+    return {
+        "mean_trace":  mean_trace,
+        "early_dVm":   early_dvm,
+        "early_slope": early_slope,
+        "early_auc":   early_auc,
+        "mid_dVm":     mid_dvm,
+        "mid_auc":     mid_auc,
+        "late_dVm":    late_dvm,
+        "late_auc":    late_auc,
+        "firing_rate": np.mean(fr_vals),
+        "n_trials":    len(trials),
+    }
+
+
+# =========================================================
+# STATISTICS
+# =========================================================
+def per_bin_mannwhitney(traces_a, traces_b, fs, bin_ms=10, baseline_sec=1.0):
+    """Per-time-bin Mann-Whitney U test comparing two groups of cell-level
+    mean Vm traces, returning one p-value per bin."""
+    a = safe_array_list(traces_a)
+    b = safe_array_list(traces_b)
+    if len(a) == 0 or len(b) == 0:
+        return None, None
+    arr_a = np.vstack(a)
+    arr_b = np.vstack(b)
+    n_samples = min(arr_a.shape[1], arr_b.shape[1])
+    arr_a = arr_a[:, :n_samples]
+    arr_b = arr_b[:, :n_samples]
+
+    bin_size = max(1, int((bin_ms / 1000.0) * fs))
+    n_bins = n_samples // bin_size
+    if n_bins == 0:
+        return None, None
+
+    pvals = np.full(n_bins, np.nan)
+    for i in range(n_bins):
+        s = i * bin_size
+        e = s + bin_size
+        ya = np.mean(arr_a[:, s:e], axis=1)
+        yb = np.mean(arr_b[:, s:e], axis=1)
+        ya = ya[~np.isnan(ya)]
+        yb = yb[~np.isnan(yb)]
+        if len(ya) >= 2 and len(yb) >= 2:
+            try:
+                _, p = mannwhitneyu(ya, yb, alternative='two-sided')
+                pvals[i] = p
+            except ValueError:
+                pvals[i] = np.nan
+
+    bin_centers_samp = np.arange(n_bins) * bin_size + bin_size / 2.0
+    bin_centers_s = bin_centers_samp / fs - baseline_sec
+    return bin_centers_s, pvals
+
+
+def stars_from_p(p):
+    if np.isnan(p): return "n/a"
+    if p < 0.001:   return "***"
+    if p < 0.01:    return "**"
+    if p < 0.05:    return "*"
+    return "ns"
+
+
+# =========================================================
+# DATAFRAME UTILITIES
+# =========================================================
+def filter_cells(df, outcome_col, min_trials=5, group_cat=None):
+    out = df.copy()
+    if group_cat is not None:
+        out = out.loc[out['Behavior_Category'] == group_cat].copy()
+    return out.loc[out[outcome_col] >= min_trials].copy()
+
+
+def count_trials(df, col_name):
+    return sum(len(x) for x in df[col_name] if isinstance(x, list))
+
+
+def add_metrics_to_row(row_dict, outcome_label, suffix, metrics):
+    """Populate row_dict in-place with metric columns built from a metrics
+    dict (the output of compute_cell_metrics)."""
+    for col_suffix, _, _, _ in METRICS:
+        col_name = f"{col_suffix}_{suffix}"
+        row_dict[col_name] = (None if metrics is None
+                              else metrics[METRIC_KEY_MAP[col_suffix]])
+        
+        
+# =========================================================
+# BEHAVIORAL METRICS (panels D-F style)
+# =========================================================
+def dprime(hit_rate, fa_rate, n_go=None, n_nogo=None):
+    """Signal-detection d' = Z(hit) - Z(FA), with Macmillan-Creelman
+    edge correction when rates are exactly 0 or 1 and trial counts are
+    provided (replaces 0 with 1/(2N) and 1 with 1 - 1/(2N))."""
+    from scipy.stats import norm
+    if np.isnan(hit_rate) or np.isnan(fa_rate):
+        return np.nan
+    h, f = float(hit_rate), float(fa_rate)
+    if n_go is not None and n_go > 0:
+        if h == 0: h = 1.0 / (2 * n_go)
+        if h == 1: h = 1 - 1.0 / (2 * n_go)
+    else:
+        h = min(max(h, 1e-4), 1 - 1e-4)
+    if n_nogo is not None and n_nogo > 0:
+        if f == 0: f = 1.0 / (2 * n_nogo)
+        if f == 1: f = 1 - 1.0 / (2 * n_nogo)
+    else:
+        f = min(max(f, 1e-4), 1 - 1e-4)
+    return float(norm.ppf(h) - norm.ppf(f))
+
+
+def mean_response_time(lick_trials, fs, threshold=0.1, min_ili_sec=0.05,
+                       tone_baseline_sec=1.0, response_window_sec=1.0,
+                       summary='mean'):
+    """Mean (or median) first-lick latency from tone onset, in seconds,
+    across Hit trials for one cell. Returns NaN if no valid first licks."""
+    lick_trials = safe_array_list(lick_trials)
+    if len(lick_trials) == 0:
+        return np.nan
+    latencies = []
+    for tr in lick_trials:
+        idx = get_first_lick_index(
+            tr, fs=fs, threshold=threshold, min_ili_sec=min_ili_sec,
+            tone_baseline_sec=tone_baseline_sec,
+            response_window_sec=response_window_sec)
+        if idx is not None:
+            latencies.append(idx / fs - tone_baseline_sec)
+    if len(latencies) == 0:
+        return np.nan
+    return float(np.median(latencies)) if summary == 'median' else float(np.mean(latencies))
+
+# =========================================================
+# INTRINSIC CHARACTERIZATION HELPERS
+# =========================================================
+
+def _scalar(x):
+    """Return a Python float or np.nan from whatever the H5 loader gives."""
+    if x is None:
+        return np.nan
+    if isinstance(x, (list, np.ndarray)):
+        arr = np.asarray(x, dtype=float).ravel()
+        return float(arr[0]) if len(arr) == 1 else np.nan
+    try:
+        v = float(x)
+        return v if np.isfinite(v) else np.nan
+    except (TypeError, ValueError):
+        return np.nan
+
+
+def _compute_baseline_ap_rate(cell_char_df, fs, baseline_sec=0.5,
+                               cell_type='MSN'):
+    """
+    Mean spontaneous AP rate (Hz) during the pre-step baseline window
+    across all characterization sweeps for one cell.
+
+    Parameters
+    ----------
+    cell_char_df : DataFrame
+        All characterization rows for a single cell.
+    fs : int
+        Sampling rate (Hz).
+    baseline_sec : float
+        Duration of the pre-step baseline window (seconds).
+    cell_type : str
+        Cell-type string forwarded to find_ap_peaks.
+    """
+    baseline_samples = int(baseline_sec * fs)
+    rates = []
+    for _, sweep_row in cell_char_df.iterrows():
+        vm_raw = sweep_row.get('Sweep_ws_Vm')
+        if vm_raw is None:
+            continue
+        vm = np.asarray(vm_raw, dtype=float).ravel()
+        if len(vm) < baseline_samples:
+            continue
+        baseline_trace = vm[:baseline_samples]
+        peaks = find_ap_peaks(
+            v_data=baseline_trace,
+            sampling_rate=fs,
+            cell_type=str(cell_type) if cell_type else 'MSN',
+            custom_threshold=None,
+        )
+        rates.append(len(peaks) / baseline_sec)
+    return float(np.mean(rates)) if rates else np.nan
+
+
+def _parse_fi(fi_raw):
+    """
+    Parse F-I_curve as saved by F_I_Curved() in run_intermediate_structure.py.
+
+    F_I_Curved() returns {25: rate, 50: rate, ..., 200: rate}.
+    The HDF5 saver discards dict keys and saves only the values as a flat
+    float array of length 8.  The current axis is reconstructed from the
+    hardcoded i_list = range(25, 225, 25) in F_I_Curved().
+
+    Returns (currents_pA, rates_hz) as sorted 1-D numpy arrays,
+    or (None, None) if parsing fails.
+    """
+    if fi_raw is None:
+        return None, None
+
+    # Case A: dict still intact (not yet HDF5 round-tripped)
+    if isinstance(fi_raw, dict):
+        try:
+            currents = np.array([float(k) for k in fi_raw.keys()])
+            rates    = np.array([float(v) for v in fi_raw.values()])
+            order    = np.argsort(currents)
+            return currents[order], rates[order]
+        except (TypeError, ValueError):
+            return None, None
+
+    # Case B: flat list or 1-D array of N floats (rates only after HDF5 save)
+    if isinstance(fi_raw, (list, np.ndarray)):
+        rates = np.asarray(fi_raw, dtype=float).ravel()
+        n = len(rates)
+        if n == 0:
+            return None, None
+        # Reconstruct current steps from the hardcoded i_list
+        expected_currents = np.array(
+            list(range(25, 25 * (n + 1), 25)), dtype=float)
+        if len(expected_currents) != n:
+            return None, None
+        return expected_currents, rates
+
+    return None, None
+
+
+def _recompute_fi_from_sweeps(char_row, fs, baseline_sec=0.5):
+    """
+    Recompute F-I relationship from the raw Vm and current-injection arrays
+    stored per sweep in the characterization row (fallback when stored
+    F-I_curve is unrecoverable).
+
+    Returns (currents_pA, rates_hz) sorted by current, or (None, None).
+    """
+    vm_raw  = char_row.get('Sweep_ws_Vm')
+    cur_raw = char_row.get('Sweep_ws_Currentinjection')
+    if vm_raw is None or cur_raw is None:
+        return None, None
+
+    vm_list  = safe_array_list(vm_raw)  if not isinstance(vm_raw,  list) else vm_raw
+    cur_list = safe_array_list(cur_raw) if not isinstance(cur_raw, list) else cur_raw
+    if len(vm_list) == 0 or len(cur_list) == 0:
+        return None, None
+
+    n_sweeps = min(len(vm_list), len(cur_list))
+    inject_start = int(baseline_sec * fs)
+    currents, rates = [], []
+
+    for k in range(n_sweeps):
+        vm  = np.asarray(vm_list[k],  dtype=float).ravel()
+        cur = np.asarray(cur_list[k], dtype=float).ravel()
+        if len(cur) == 0:
+            continue
+        step_cur = np.mean(cur[inject_start:]) * 1e12   # A -> pA
+        cell_type = str(char_row.get('Cell_type_raw', 'MSN'))
+        peaks = find_ap_peaks(v_data=vm, sampling_rate=fs,
+                              cell_type=cell_type, custom_threshold=None)
+        record_sec = (len(vm) - inject_start) / fs
+        rate_hz = len(peaks) / record_sec if record_sec > 0 else 0.0
+        currents.append(step_cur)
+        rates.append(rate_hz)
+
+    if len(currents) == 0:
+        return None, None
+    order = np.argsort(currents)
+    return np.array(currents)[order], np.array(rates)[order]
+
+
+def pairwise_stats(groups_dict, celltype_order):
+    """
+    All pairwise Mann-Whitney U tests between groups in groups_dict.
+
+    Parameters
+    ----------
+    groups_dict : dict {label: np.ndarray}
+    celltype_order : list[str]
+        Determines which pairs are tested (only labels present in both
+        groups_dict and celltype_order).
+
+    Returns
+    -------
+    list of (labelA, labelB, p, star) tuples
+    """
+    from itertools import combinations
+    results = []
+    labels = [l for l in celltype_order if l in groups_dict]
+    for la, lb in combinations(labels, 2):
+        a = groups_dict[la][~np.isnan(groups_dict[la])]
+        b = groups_dict[lb][~np.isnan(groups_dict[lb])]
+        if len(a) >= 2 and len(b) >= 2:
+            try:
+                _, p = mannwhitneyu(a, b, alternative='two-sided')
+            except ValueError:
+                p = np.nan
+        else:
+            p = np.nan
+        results.append((la, lb, p, stars_from_p(p)))
+    return results

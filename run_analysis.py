@@ -1,48 +1,596 @@
 # -*- coding: utf-8 -*-
 """
-run_analysis.py  -  MAIN ANALYSIS entry point.
+run_analysis_opus.py  -  COMBINED MAIN ANALYSIS entry point.
 
-Replaces the top (function-definition) part of Individual_analysis_v2_06032026.py.
-Develop your ongoing analysis HERE, calling the package functions.
+Sections
+--------
+1. Load .h5 metadata (shared between behavioral and intrinsic analyses)
+2. Build pooled cell-level dataset (GoNoGo sweeps)
+3. Standalone behavioral characterization  (panels D–F)
+4. Vm / AP analysis by selected cell types
+5. Intrinsic characterization (panels D, E, F, G, I, K)
+   - Runs automatically after pooled_cell_level_summary.csv is saved
+   - Uses the same h5 files already loaded in step 1
+   - Includes only cells that appear in the CSV
 """
 import os
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-import h5py
-from PyQt5.QtWidgets import  QApplication, QFileDialog
 import seaborn as sns
+from itertools import combinations
+from scipy.stats import mannwhitneyu, wilcoxon, sem
+from PyQt5.QtWidgets import QApplication, QFileDialog
 
 from sippylab_analysis.config import *
-from sippylab_analysis.io_utils import merge_h5_files, select_h5_files, normalize_bonsai_dataframe
-from sippylab_analysis.ephys_processing import remove_aps_and_interpolate, find_ap_peaks, combine_and_average
-from sippylab_analysis.behavior_alignment import (process_behavior_and_ephys, extract_trial_epochs,
-    extract_whitenoise_epochs, normalize_epoch_data, Datanormalizer, align_to_first_response_lick)
-from sippylab_analysis.dlc_kinematics import (compute_whisker_kinematics, detect_movement_onsets,
-                                              filter_spontaneous_movements)
-from sippylab_analysis.lfp_spectral import (bandpass_filter_lfp, calculate_welch_psd,
-                                            calculate_raw_fft, compute_band_power)
-from sippylab_analysis.plotting import classify_expertise, get_mean_sem_n, safe_sem, dataplotting
+from sippylab_analysis.io_utils import merge_h5_files, normalize_bonsai_dataframe
+from sippylab_analysis.ephys_processing import find_ap_peaks
+from sippylab_analysis.behavior_alignment import extract_trial_epochs, Datanormalizer
+from sippylab_analysis.plotting import classify_expertise
+from sippylab_analysis.analysis_helpers import (
+    safe_array_list, save_figure_multi,
+    detect_lick_events, get_first_lick_index,
+    first_lick_probability_psth, firing_rate_psth,
+    trace_mean_sem, compute_cell_metrics,
+    per_bin_mannwhitney, stars_from_p,
+    filter_cells, count_trials, add_metrics_to_row,
+    dprime, mean_response_time,
+    # intrinsic helpers
+    _scalar, _compute_baseline_ap_rate, _parse_fi,
+    _recompute_fi_from_sweeps, pairwise_stats,
+    ANALYSIS_WINDOWS, METRICS, METRIC_KEY_MAP, OUTCOME_SUFFIX,
+)
+from sippylab_analysis.analysis_plotting import (
+    plot_vm_ap_lick_panel, paired_plot, unpaired_plot,
+    behavior_summary_plot, behavior_metric_plot,
+    run_behavioral_characterization,
+    # intrinsic plots
+    scatter_with_mean, plot_fi_curve,
+)
 
-# ===========================================================================
-# >>> PASTE YOUR ANALYSIS LOOP HERE <<<
-# It is the PROCEDURAL part of Individual_analysis_v2_06032026.py
-# (everything AFTER the function definitions, ~line 1133 to the end).
-# Delete the duplicate `def ...` lines you copied - they're imported above now.
-#
-# DEVELOP-HERE markers for the parts you said are unfinished:
-#   * Multi-sweep averaging: your `sweep_analysis = False` currently breaks after
-#     the first sweep. Implement the multi-sweep loop in THIS file.
-#   * Statistics (permutation / cluster tests): add as new functions in
-#     sippylab_analysis/plotting.py, then call them here.
-# ===========================================================================
-#%% 
-# Load the entire file into memory as a dictionary
-app = QApplication([])
 
-h5filepath, _ = QFileDialog.getOpenFileNames(None, "Select File", r"\\research-cifs.nyumc.org\Research\sippylab\sippyt01labspace\Individual Folders\Mao-Ting\Go_NoGo\Metadata", "H5 Files (*.h5);;All Files (*.*)")
+# =========================================================
+# USER SETTINGS
+# =========================================================
+app = QApplication.instance() or QApplication([])
 
+print("Select the per-mouse .h5 metadata file(s)...")
+h5filepath, _ = QFileDialog.getOpenFileNames(
+    None, "Select H5 Metadata File(s)",
+    r"\\research-cifs.nyumc.org\Research\sippylab\sippyt01labspace\Individual Folders\Mao-Ting\Go_NoGo\Metadata",
+    "H5 Files (*.h5);;All Files (*.*)"
+)
 final_master_dataset = merge_h5_files(h5filepath)
+
+#%%
+base_savedir   = r"C:\Users\maoting\OneDrive - NYU Langone Health\Desktop"
+analysis_folder = os.path.join(base_savedir, "GoNoGo_ExpertNaive_Analysis")
+os.makedirs(analysis_folder, exist_ok=True)
+
+ws_fs             = 20000
+baseline          = 1.0
+recording         = 2.0
+baseline_sec      = 1.0
+recording_sec     = 2.0
+lick_threshold    = 0.1
+min_ili_sec       = 0.05
+min_trials_per_cell = 5
+
+vm_xlim   = (-0.2, 1.0)
+vm_ylim   = (-5,  10)
+lick_ylim = (0,   0.2)
+ap_ylim   = None
+
+save_answer  = input("Save figures? (YES/NO): ").strip().upper()
+save_figures = (save_answer == 'YES')
+save_svg  = input("SVG? (YES/NO): ").strip().upper() == 'YES' if save_figures else False
+save_png  = input("PNG? (YES/NO): ").strip().upper() == 'YES' if save_figures else False
+preview_figures = input("Preview figures? (YES/NO): ").strip().upper() == 'YES'
+png_dpi   = 300
+
+SAVE_KW = dict(save_figures=save_figures, save_svg=save_svg,
+               save_png=save_png, png_dpi=png_dpi)
+
+NAIVE_COLOR  = '#2ca02c'
+EXPERT_COLOR = '#1f77b4'
+
+# Intrinsic cell-type scheme — kept as raw labels (D1, D2, CIN)
+CELLTYPE_COLOR = {
+    'D1':  '#d62728',
+    'D2':  '#2ca02c',
+    'CIN': '#1f77b4',
+}
+CELLTYPE_ORDER = ['D1', 'D2', 'CIN']
+
+# F-I unit correction (F_I_Curved stores counts/(pulse*fs), not Hz)
+FI_RATE_SCALE    = ws_fs   # multiply to get Hz
+FI_CURRENT_SCALE = 1.0     # keys already in pA
+
+sns.set_theme(style="ticks", context="talk")
+plt.rcParams['svg.fonttype'] = 'none'
+
+# Intrinsic characterization settings
+CHAR_BASELINE_SEC = 0.5   # pre-step window used in F_I_Curved / Intrinsic_property_analyzer
+
+
+def _ms_label(window):
+    return f"{int(window[0]*1000)}-{int(window[1]*1000)} ms"
+
+
+# =========================================================
+# CONFIG: COMPARISONS
+# =========================================================
+COMPARISONS = [
+    {
+        'kind': 'unpaired', 'name': 'Hit', 'outcome': 'Hit',
+        'metric_suffix': 'Hit', 'group_a': 'Naive', 'group_b': 'Expert',
+        'color_a': 'black', 'color_b': 'red', 'lick_panel': True,
+    },
+    {
+        'kind': 'unpaired', 'name': 'Miss', 'outcome': 'Miss',
+        'metric_suffix': 'Miss', 'group_a': 'Naive', 'group_b': 'Expert',
+        'color_a': 'black', 'color_b': 'red', 'lick_panel': False,
+    },
+    {
+        'kind': 'paired', 'name': 'Expert_Timeout_vs_CR',
+        'outcome_a': 'Timeout', 'outcome_b': 'CorrectRejection',
+        'metric_suffix_a': 'Timeout', 'metric_suffix_b': 'CR',
+        'label_a': 'Timeout', 'label_b': 'CorrectRejection',
+        'color_a': '#d62728', 'color_b': '#1f77b4', 'lick_panel': False,
+    },
+]
+
+
+# =========================================================
+# SECTION 1 — BUILD POOLED CELL-LEVEL DATASET  (GoNoGo)
+# =========================================================
+#%%
+go_data = final_master_dataset.loc[
+    final_master_dataset['Sweep_type'] == 'GoNoGo'
+].reset_index(drop=True)
+
+cell_rows = []
+
+for mouse in go_data['Mouse_ID'].dropna().unique():
+    m_data = go_data.loc[go_data['Mouse_ID'] == mouse].reset_index(drop=True)
+    for c_counter in m_data['Cell_counter'].dropna().unique():
+        c_data = m_data.loc[m_data['Cell_counter'] == c_counter].reset_index(drop=True)
+        if c_data.empty:
+            continue
+
+        pooled = {oc: {'vm': [], 'lfp': [], 'lick': []}
+                  for oc in ['Hit', 'Miss', 'Timeout', 'CorrectRejection',
+                              'CatchHit', 'CatchMiss']}
+        cell_meta = c_data.iloc[0]
+
+        for sweep in c_data['Sweep_counter'].dropna().unique():
+            s_data = c_data.loc[c_data['Sweep_counter'] == sweep].reset_index(drop=True)
+            if s_data.empty:
+                continue
+            row = s_data.iloc[0]
+            trimmedtime = row.get('Trimmed_time')
+            vm   = row.get('Sweep_ws_Vm')
+            lfp  = row.get('Sweep_ws_LFP')
+            lick = row.get('Sweep_ws_licks')
+            if trimmedtime is None or vm is None or lick is None:
+                continue
+            ws_data = {'Vm': vm, 'Licks': lick}
+            if isinstance(lfp, (list, np.ndarray)):
+                ws_data['LFP'] = lfp
+
+            bonsai = row['Bonsai_StateTransitions'][0]
+            bon_pd = normalize_bonsai_dataframe(bonsai)
+            epochs = extract_trial_epochs(
+                ws_data=ws_data,
+                timeframe=[trimmedtime[0], trimmedtime[1]],
+                result_dict=bon_pd, sampling_rate=ws_fs,
+                baseline=baseline, record=recording)
+            normalized_data = Datanormalizer(
+                data_dict=epochs, timerange=[-baseline, recording],
+                ws_fs=ws_fs, cell_type=row['Cell_type'])
+
+            for outcome in pooled.keys():
+                pooled[outcome]['vm'].extend(
+                    safe_array_list(normalized_data[outcome]['vm']))
+                pooled[outcome]['lick'].extend(
+                    safe_array_list(epochs[outcome]['lick']))
+                if 'lfp' in normalized_data[outcome]:
+                    pooled[outcome]['lfp'].extend(
+                        safe_array_list(normalized_data[outcome]['lfp']))
+
+        cell_type = cell_meta['Cell_type']
+        row_dict = {
+            'Mouse_ID':          cell_meta['Mouse_ID'],
+            'Mouse_sex':         cell_meta['Mouse_sex'],
+            'Group':             cell_meta['Group'],
+            'Behavior_Category': classify_expertise(cell_meta['Group']),
+            'Brain_Region':      cell_meta['Brain_Region'],
+            'Cell_counter':      int(c_counter),
+            'Cell_type':         cell_type,
+            'Treatment':         cell_meta['Treatment'],
+            'Administration':    cell_meta['Administration'],
+            'Dose':              cell_meta['Dose'],
+        }
+
+        for outcome, suffix in OUTCOME_SUFFIX.items():
+            row_dict[f'Vm_{outcome}_all']   = pooled[outcome]['vm']
+            row_dict[f'Lick_{outcome}_all'] = pooled[outcome]['lick']
+            row_dict[f'{outcome}_trial']    = len(pooled[outcome]['vm'])
+
+        for outcome, suffix in OUTCOME_SUFFIX.items():
+            metrics = compute_cell_metrics(
+                pooled[outcome]['vm'], cell_type, fs=ws_fs)
+            add_metrics_to_row(row_dict, outcome, suffix, metrics)
+
+        n_hit  = len(pooled['Hit']['vm'])
+        n_miss = len(pooled['Miss']['vm'])
+        n_to   = len(pooled['Timeout']['vm'])
+        n_cr   = len(pooled['CorrectRejection']['vm'])
+
+        hit_rate = (n_hit / (n_hit + n_miss)
+                    if (n_hit + n_miss) >= min_trials_per_cell else np.nan)
+        fa_rate  = (n_to  / (n_to  + n_cr)
+                    if (n_to  + n_cr)  >= min_trials_per_cell else np.nan)
+
+        row_dict['Hit_rate']     = hit_rate
+        row_dict['FA_rate']      = fa_rate
+        row_dict['n_Go_total']   = n_hit + n_miss
+        row_dict['n_NoGo_total'] = n_to  + n_cr
+        row_dict['dprime']       = dprime(
+            hit_rate=hit_rate, fa_rate=fa_rate,
+            n_go=(n_hit + n_miss) if (n_hit + n_miss) > 0 else None,
+            n_nogo=(n_to  + n_cr)  if (n_to  + n_cr)  > 0 else None,
+        )
+        row_dict['response_time_s'] = mean_response_time(
+            pooled['Hit']['lick'], fs=ws_fs,
+            threshold=lick_threshold, min_ili_sec=min_ili_sec,
+            tone_baseline_sec=baseline_sec, response_window_sec=1.0,
+            summary='mean',
+        )
+        cell_rows.append(row_dict)
+
+dataset_cells = pd.DataFrame(cell_rows)
+print(f"Built pooled cell-level dataset: {len(dataset_cells)} cells")
+
+available_cell_types = sorted(
+    dataset_cells['Cell_type'].dropna().unique().tolist())
+print("Available cell types:", available_cell_types)
+
+user_celltype = input(
+    "Enter cell type(s) to analyze (e.g. D1 or D1,D2,CIN or ALL): ").strip()
+cell_types_final = (available_cell_types if user_celltype.upper() == 'ALL'
+                    else [x.strip() for x in user_celltype.split(',')
+                          if x.strip() in available_cell_types])
+print(f"Analyzing cell types: {cell_types_final}")
+
+
+
+# =========================================================
+# SECTION 2 — Vm / AP ANALYSIS BY CELL TYPE
+# =========================================================
+#%%
+for ctype in cell_types_final:
+    print(f"\n{'='*30}\nAnalyzing Cell Type: {ctype}\n{'='*30}")
+    celltype_savedir = os.path.join(analysis_folder, ctype)
+    os.makedirs(celltype_savedir, exist_ok=True)
+    df_ct = dataset_cells.loc[dataset_cells['Cell_type'] == ctype].copy()
+
+    for comp in COMPARISONS:
+        if comp['kind'] == 'unpaired':
+            outcome = comp['outcome']
+            suffix  = comp['metric_suffix']
+            ga, gb  = comp['group_a'], comp['group_b']
+            ca, cb  = comp['color_a'], comp['color_b']
+            df_a = filter_cells(df_ct, f'{outcome}_trial',
+                                min_trials_per_cell, group_cat=ga)
+            df_b = filter_cells(df_ct, f'{outcome}_trial',
+                                min_trials_per_cell, group_cat=gb)
+            n_a, n_b = len(df_a), len(df_b)
+            t_a = count_trials(df_a, f'Vm_{outcome}_all')
+            t_b = count_trials(df_b, f'Vm_{outcome}_all')
+            print(f"{ctype} | {ga} {outcome}: {n_a} cells  |  "
+                  f"{gb} {outcome}: {n_b} cells")
+
+            if n_a > 0 or n_b > 0:
+                lick_tag = '_withFirstLickPSTH' if comp['lick_panel'] else ''
+                bin_centers_s, pvals = plot_vm_ap_lick_panel(
+                    df_a=df_a, df_b=df_b,
+                    outcome_a=outcome, outcome_b=outcome,
+                    label_a=f'{ga} {outcome}', label_b=f'{gb} {outcome}',
+                    color_a=ca, color_b=cb,
+                    title=f'{ctype}: {ga} vs {gb} {outcome}',
+                    lick_panel=comp['lick_panel'],
+                    lick_outcomes=(outcome, outcome),
+                    lick_labels=(f'{ga} first lick', f'{gb} first lick'),
+                    ws_fs=ws_fs, baseline_sec=baseline_sec,
+                    recording_sec=recording_sec,
+                    vm_xlim=vm_xlim, vm_ylim=vm_ylim,
+                    lick_ylim=lick_ylim, ap_ylim=ap_ylim,
+                    lick_threshold=lick_threshold, min_ili_sec=min_ili_sec,
+                    save_dir=celltype_savedir,
+                    save_name_base=(
+                        f'{ctype}_{ga}_vs_{gb}_{outcome}{lick_tag}_'
+                        f'{ga[:3]}Cells_{n_a}_{gb[:3]}Cells_{n_b}_'
+                        f'{ga[:3]}Trials_{t_a}_{gb[:3]}Trials_{t_b}'
+                    ),
+                    preview=preview_figures, **SAVE_KW,
+                )
+                if pvals is not None and bin_centers_s is not None:
+                    pd.DataFrame({'time_s': bin_centers_s,
+                                  'p_value': pvals}).to_csv(
+                        os.path.join(
+                            celltype_savedir,
+                            f'{ctype}_{ga}_vs_{gb}_{outcome}_perbin_pvalues.csv'),
+                        index=False)
+
+            if n_a > 0 and n_b > 0:
+                for col_suffix, file_tag, plot_title, ylabel in METRICS:
+                    col = f'{col_suffix}_{suffix}'
+                    unpaired_plot(
+                        df_a, df_b, col, ga, gb,
+                        f'{ctype} {plot_title} ({outcome})', ylabel=ylabel,
+                        color_a=ca, color_b=cb,
+                        save_dir=celltype_savedir,
+                        save_name_base=(
+                            f'{ctype}_{ga}_vs_{gb}_{outcome}_{file_tag}_'
+                            f'{ga[:3]}Cells_{n_a}_{gb[:3]}Cells_{n_b}'
+                        ),
+                        preview=preview_figures, **SAVE_KW,
+                    )
+
+        elif comp['kind'] == 'paired':
+            oc_a, oc_b = comp['outcome_a'],       comp['outcome_b']
+            sx_a, sx_b = comp['metric_suffix_a'], comp['metric_suffix_b']
+            la,   lb   = comp['label_a'],          comp['label_b']
+            ca,   cb   = comp['color_a'],          comp['color_b']
+            df_pair = df_ct[
+                (df_ct['Behavior_Category'] == 'Expert') &
+                (df_ct[f'{oc_a}_trial'] >= min_trials_per_cell) &
+                (df_ct[f'{oc_b}_trial'] >= min_trials_per_cell)
+            ].copy()
+            n_pair = len(df_pair)
+            t_a = count_trials(df_pair, f'Vm_{oc_a}_all')
+            t_b = count_trials(df_pair, f'Vm_{oc_b}_all')
+            print(f"{ctype} | Expert {oc_a}/{oc_b} paired: {n_pair} cells")
+
+            if n_pair > 0:
+                bin_centers_s, pvals = plot_vm_ap_lick_panel(
+                    df_a=df_pair, df_b=df_pair,
+                    outcome_a=oc_a, outcome_b=oc_b,
+                    label_a=la, label_b=lb, color_a=ca, color_b=cb,
+                    title=f'{ctype}: Expert {la} vs {lb}',
+                    lick_panel=comp['lick_panel'],
+                    ws_fs=ws_fs, baseline_sec=baseline_sec,
+                    recording_sec=recording_sec,
+                    vm_xlim=vm_xlim, vm_ylim=vm_ylim,
+                    lick_ylim=lick_ylim, ap_ylim=ap_ylim,
+                    lick_threshold=lick_threshold, min_ili_sec=min_ili_sec,
+                    save_dir=celltype_savedir,
+                    save_name_base=(
+                        f'{ctype}_Expert_{oc_a}_vs_{sx_b}_'
+                        f'Cells_{n_pair}_{oc_a}Trials_{t_a}_{sx_b}Trials_{t_b}'
+                    ),
+                    preview=preview_figures, **SAVE_KW,
+                )
+                if pvals is not None and bin_centers_s is not None:
+                    pd.DataFrame({'time_s': bin_centers_s,
+                                  'p_value': pvals}).to_csv(
+                        os.path.join(
+                            celltype_savedir,
+                            f'{ctype}_Expert_{oc_a}_vs_{sx_b}_perbin_pvalues.csv'),
+                        index=False)
+
+            if n_pair >= 1:
+                for col_suffix, file_tag, plot_title, ylabel in METRICS:
+                    paired_plot(
+                        df_pair, f'{col_suffix}_{sx_a}', f'{col_suffix}_{sx_b}',
+                        la, lb, f'{ctype} {plot_title}', ylabel=ylabel,
+                        color_a=ca, color_b=cb,
+                        save_dir=celltype_savedir,
+                        save_name_base=(
+                            f'{ctype}_Expert_{oc_a}_vs_{sx_b}_'
+                            f'{file_tag}_Cells_{n_pair}'
+                        ),
+                        preview=preview_figures, **SAVE_KW,
+                    )
+
+            if n_pair < 2:
+                print(f"{ctype}: only {n_pair} paired cells — "
+                      f"Wilcoxon stats not valid.")
+
+
+# =========================================================
+# WRAP-UP: save CSV  (intrinsic section reads this)
+# =========================================================
+print("\n✅ Behavioral / Vm analysis complete.")
+print(f"✅ dataset_cells shape: {dataset_cells.shape}")
+summary_csv = os.path.join(analysis_folder, "pooled_cell_level_summary.csv")
+dataset_cells.to_csv(summary_csv, index=False)
+print(f"✅ Saved summary CSV: {summary_csv}")
+
+# Build whitelist directly from dataset_cells already in memory
+# — shared by both the behavioral characterization and intrinsic sections
+included_keys = set(
+    zip(dataset_cells['Mouse_ID'].astype(str),
+        dataset_cells['Cell_counter'].astype(int))
+)
+print(f"Included cells (from dataset_cells): {len(included_keys)}")
+
+# Filter dataset_cells to only included cells
+# (identity filter here — all rows in dataset_cells ARE the included cells,
+# but kept explicit so the pattern matches the intrinsic section exactly)
+dataset_cells_filtered = dataset_cells[
+    dataset_cells.apply(
+        lambda r: (str(r['Mouse_ID']), int(r['Cell_counter'])) in included_keys,
+        axis=1
+    )
+].copy()
+print(f"Cells after whitelist filter: {len(dataset_cells_filtered)}")
+
+
+# =========================================================
+# STANDALONE BEHAVIORAL CHARACTERIZATION  (panels D–F)
+# Runs after Go/NoGo analysis.
+# Uses included_keys built from dataset_cells — same whitelist
+# as the intrinsic analysis below. No CSV re-read needed.
+# =========================================================
+
+# =========================================================
+# SECTION 3 — BEHAVIORAL CHARACTERIZATION  (panels D–F)
+# =========================================================
+#%%
+behavior_tables = {}
+for ctype in cell_types_final:
+    behavior_tables[ctype] = run_behavioral_characterization(
+        dataset_cells_filtered, analysis_folder,
+        restrict_to=[ctype],
+        min_trials=None,           # whitelist replaces min_trials filter
+        behavior_level='cell',
+        run_per_celltype=False,
+        color_naive=NAIVE_COLOR, color_expert=EXPERT_COLOR,
+        preview=preview_figures, **SAVE_KW,
+    )
+
+
+# =========================================================
+# SECTION 4 — INTRINSIC CHARACTERIZATION  (panels D, E, F, G, I, K)
+# =========================================================
+#%%
+print("\n" + "="*60)
+print("Starting Intrinsic Characterization Analysis …")
+print("="*60)
+
+intr_savedir = os.path.join(analysis_folder, "Intrinsic_Characterization")
+os.makedirs(intr_savedir, exist_ok=True)
+
+# --- Pull Characterization rows ---
+char_data = final_master_dataset.loc[
+    final_master_dataset['Sweep_type'] == 'Characterization'
+].reset_index(drop=True)
+print(f"Characterization rows in master dataset: {len(char_data)}")
+
+# --- Build one intrinsic row per cell ---
+intrinsic_rows = []
+for mouse in char_data['Mouse_ID'].dropna().unique():
+    m_df = char_data.loc[char_data['Mouse_ID'] == mouse]
+    for cell_counter in m_df['Cell_counter'].dropna().unique():
+        key = (str(mouse), int(cell_counter))
+        if key not in included_keys:
+            continue
+        c_df = m_df.loc[m_df['Cell_counter'] == cell_counter].reset_index(drop=True)
+        row  = c_df.iloc[-1]
+
+        raw_type = row.get('Cell_type')
+
+        resting_vm   = _scalar(row.get('Resting_Membrane_Potential_mV'))
+        rheobase     = _scalar(row.get('Rheobase_pA'))
+        sag          = _scalar(row.get('Voltage_Sag_mV'))
+        ap_halfwidth = _scalar(row.get('AP_1_2_width_ms'))
+        fi_curve     = row.get('F-I_curve')
+
+        baseline_ap_hz = _compute_baseline_ap_rate(
+            c_df, fs=ws_fs, baseline_sec=CHAR_BASELINE_SEC,
+            cell_type=raw_type)
+
+        intrinsic_rows.append({
+            'Mouse_ID':        mouse,
+            'Cell_counter':    int(cell_counter),
+            'Cell_type_raw':   raw_type,
+            'Cell_type':       str(raw_type).strip() if raw_type else 'Unknown',
+            'Resting_Vm_mV':   resting_vm,
+            'Rheobase_pA':     rheobase,
+            'Voltage_Sag_mV':  sag,
+            'AP_halfwidth_ms': ap_halfwidth,
+            'Baseline_AP_Hz':  baseline_ap_hz,
+            'FI_curve':        fi_curve,
+        })
+
+df_intr = pd.DataFrame(intrinsic_rows)
+print(f"Intrinsic rows after whitelist filter: {len(df_intr)}")
+print(df_intr['Cell_type'].value_counts())
+
+
+# Helper: extract per-group value arrays
+def group_vals(col):
+    out = {}
+    for lbl in CELLTYPE_ORDER:
+        sub = df_intr.loc[df_intr['Cell_type'] == lbl, col]
+        out[lbl] = sub.dropna().to_numpy(dtype=float)
+    return out
+
+
+# ---- Panel D — Baseline Vm ----
+fig, ax = plt.subplots(figsize=(4, 6), constrained_layout=True)
+scatter_with_mean(ax, group_vals('Resting_Vm_mV'),
+                  ylabel='$V_m$ (mV)', title='Baseline $V_m$',
+                  celltype_order=CELLTYPE_ORDER,
+                  celltype_color=CELLTYPE_COLOR)
+save_figure_multi(fig, intr_savedir, 'BaselineVm', **SAVE_KW)
+if preview_figures: plt.show(block=True)
+plt.close(fig)
+
+# ---- Panel E — Baseline AP rate ----
+fig, ax = plt.subplots(figsize=(4, 6), constrained_layout=True)
+scatter_with_mean(ax, group_vals('Baseline_AP_Hz'),
+                  ylabel='AP (Hz)', title='Baseline AP',
+                  celltype_order=CELLTYPE_ORDER,
+                  celltype_color=CELLTYPE_COLOR)
+save_figure_multi(fig, intr_savedir, 'BaselineAP', **SAVE_KW)
+if preview_figures: plt.show(block=True)
+plt.close(fig)
+
+# ---- Panel F — Rheobase ----
+fig, ax = plt.subplots(figsize=(4, 6), constrained_layout=True)
+scatter_with_mean(ax, group_vals('Rheobase_pA'),
+                  ylabel='Current (pA)', title='Rheobase',
+                  celltype_order=CELLTYPE_ORDER,
+                  celltype_color=CELLTYPE_COLOR)
+save_figure_multi(fig, intr_savedir, 'Rheobase', **SAVE_KW)
+if preview_figures: plt.show(block=True)
+plt.close(fig)
+
+# ---- Panel G — F-I curve ----
+plot_fi_curve(
+    df_intr,
+    celltype_order=CELLTYPE_ORDER,
+    celltype_color=CELLTYPE_COLOR,
+    fi_rate_scale=FI_RATE_SCALE,
+    fi_current_scale=FI_CURRENT_SCALE,
+    save_dir=intr_savedir,
+    save_name_base='FIcurve',
+    preview=preview_figures, **SAVE_KW,
+)
+
+# ---- Panel I — Voltage Sag ----
+fig, ax = plt.subplots(figsize=(4, 6), constrained_layout=True)
+scatter_with_mean(ax, group_vals('Voltage_Sag_mV'),
+                  ylabel='mV', title='Voltage sag',
+                  celltype_order=CELLTYPE_ORDER,
+                  celltype_color=CELLTYPE_COLOR)
+save_figure_multi(fig, intr_savedir, 'VoltageSag', **SAVE_KW)
+if preview_figures: plt.show(block=True)
+plt.close(fig)
+
+# ---- Panel K — AP ½ width ----
+fig, ax = plt.subplots(figsize=(4, 6), constrained_layout=True)
+scatter_with_mean(ax, group_vals('AP_halfwidth_ms'),
+                  ylabel='Time (ms)', title='AP 1/2 width',
+                  celltype_order=CELLTYPE_ORDER,
+                  celltype_color=CELLTYPE_COLOR)
+save_figure_multi(fig, intr_savedir, 'AP_halfwidth', **SAVE_KW)
+if preview_figures: plt.show(block=True)
+plt.close(fig)
+
+# ---- Save intrinsic summary table ----
+intr_cols = ['Mouse_ID', 'Cell_counter', 'Cell_type_raw', 'Cell_type',
+             'Resting_Vm_mV', 'Rheobase_pA', 'Voltage_Sag_mV',
+             'AP_halfwidth_ms', 'Baseline_AP_Hz']
+intr_csv = os.path.join(intr_savedir, 'intrinsic_characterization_summary.csv')
+df_intr[intr_cols].to_csv(intr_csv, index=False)
+
+print(f"\n✅ Intrinsic characterization complete.")
+print(f"✅ Intrinsic summary: {intr_csv}")
+print(f"✅ All figures saved to: {analysis_folder}")
 
 #%% Go/nogo aligned to tone
 
@@ -215,7 +763,7 @@ print("✅ Animal-level LFP averaging complete!")
 # Configuration & Filters
 # ---------------------------------------------------------
 
-behavioral_outcome = 'Timeout'  # Change to 'Miss', 'Timeout', etc.
+behavioral_outcome = 'Hit'  # Change to 'Miss', 'Timeout', etc.
 baseline_sec = 1
 recording_sec = 2
 

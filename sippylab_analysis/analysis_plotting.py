@@ -1,0 +1,748 @@
+# -*- coding: utf-8 -*-
+"""
+analysis_plotting.py
+
+Figure-making functions for the Go/NoGo cell-level pipeline.
+All figures use constrained_layout=True so inset colorbars and shared axes
+align correctly without the "Axes not compatible with tight_layout" warning.
+"""
+import os
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+from scipy.stats import mannwhitneyu, wilcoxon, sem
+
+from sippylab_analysis.analysis_helpers import (
+    safe_array_list,
+    save_figure_multi,
+    first_lick_probability_psth,
+    firing_rate_psth,
+    trace_mean_sem,
+    per_bin_mannwhitney,
+    stars_from_p,
+)
+
+
+def plot_vm_ap_lick_panel(df_a, df_b,
+                          outcome_a='Hit', outcome_b='Hit',
+                          label_a='Naive', label_b='Expert',
+                          color_a='black', color_b='red',
+                          title='', lick_panel=False,
+                          lick_outcomes=('Hit', 'Hit'),
+                          lick_labels=('Naive first lick',
+                                       'Expert first lick'),
+                          # axes / windows
+                          ws_fs=20000, baseline_sec=1.0, recording_sec=2.0,
+                          vm_xlim=(-0.2, 1.0), vm_ylim=(-5, 10),
+                          lick_ylim=(0, 0.2), ap_ylim=None,
+                          lick_threshold=0.1, min_ili_sec=0.05,
+                          # stats / colorbar
+                          pval_bin_ms=10, pval_clip=(0.001, 1.0),
+                          # save / preview
+                          save_dir=None, save_name_base=None,
+                          save_figures=True, save_svg=True, save_png=True,
+                          png_dpi=300, preview=True):
+    """Top: mean Vm +/- SEM for both groups, with per-bin Mann-Whitney
+    p-value heatmap directly beneath. Optional middle: first-lick PSTH.
+    Bottom: AP firing-rate PSTH."""
+    bin_centers_s, pvals = None, None
+
+    # Per-cell mean traces
+    cell_means_a = []
+    for trials in df_a[f'Vm_{outcome_a}_all']:
+        ts = safe_array_list(trials)
+        if ts:
+            cell_means_a.append(np.mean(np.vstack(ts), axis=0))
+    cell_means_b = []
+    for trials in df_b[f'Vm_{outcome_b}_all']:
+        ts = safe_array_list(trials)
+        if ts:
+            cell_means_b.append(np.mean(np.vstack(ts), axis=0))
+
+    n_lick = 1 if lick_panel else 0
+    height_ratios = [4, 0.4] + ([1.5] if lick_panel else []) + [1.5]
+    fig = plt.figure(figsize=(8, 9 if lick_panel else 7),
+                     constrained_layout=True)
+    fig.set_constrained_layout_pads(w_pad=0.04, h_pad=0.04,
+                                     wspace=0.02, hspace=0.03)
+
+    gs = fig.add_gridspec(nrows=2 + n_lick + 1, ncols=1,
+                          height_ratios=height_ratios)
+    ax_vm = fig.add_subplot(gs[0])
+    ax_pval = fig.add_subplot(gs[1], sharex=ax_vm)
+    if lick_panel:
+        ax_lick = fig.add_subplot(gs[2], sharex=ax_vm)
+        ax_ap = fig.add_subplot(gs[3], sharex=ax_vm)
+    else:
+        ax_lick = None
+        ax_ap = fig.add_subplot(gs[2], sharex=ax_vm)
+
+    # Top: mean +/- SEM
+    for df, oc, color, label in [(df_a, outcome_a, color_a, label_a),
+                                  (df_b, outcome_b, color_b, label_b)]:
+        traces = []
+        for x in df[f'Vm_{oc}_all']:
+            traces.extend(safe_array_list(x))
+        vm_mean, vm_sem, _ = trace_mean_sem(traces)
+        if vm_mean is not None:
+            time_x = np.linspace(-baseline_sec, recording_sec, len(vm_mean))
+            ax_vm.plot(time_x, vm_mean, color=color, linewidth=2.5, label=label)
+            ax_vm.fill_between(time_x, vm_mean - vm_sem, vm_mean + vm_sem,
+                               color=color, alpha=0.2)
+    ax_vm.axvline(0, color='orange', linewidth=2)
+    ax_vm.set_ylabel('ΔVm (mV)', fontweight='bold')
+    ax_vm.set_title(title, fontweight='bold')
+    ax_vm.set_xlim(*vm_xlim); ax_vm.set_ylim(*vm_ylim)
+    ax_vm.legend(frameon=False, loc='upper right')
+    ax_vm.tick_params(labelbottom=False)
+
+    # p-value heatmap
+    bin_centers_s, pvals = per_bin_mannwhitney(
+        cell_means_a, cell_means_b, fs=ws_fs,
+        bin_ms=pval_bin_ms, baseline_sec=baseline_sec)
+    if pvals is not None and len(pvals) > 0:
+        from matplotlib.colors import LogNorm
+        from matplotlib.ticker import FixedLocator, FixedFormatter
+        from mpl_toolkits.axes_grid1.inset_locator import inset_axes
+
+        cmap = plt.cm.get_cmap('jet_r')
+        norm = LogNorm(vmin=pval_clip[0], vmax=pval_clip[1])
+        pvals_plot = np.where(np.isnan(pvals), pval_clip[1], pvals)
+        pvals_plot = np.clip(pvals_plot, pval_clip[0], pval_clip[1])
+        edges_s = np.concatenate(([bin_centers_s[0]
+                                   - (bin_centers_s[1] - bin_centers_s[0]) / 2],
+                                   bin_centers_s
+                                   + (bin_centers_s[1] - bin_centers_s[0]) / 2))
+        ax_pval.pcolormesh(edges_s, [0, 1], pvals_plot[np.newaxis, :],
+                           cmap=cmap, norm=norm, shading='flat')
+        ax_pval.set_yticks([])
+        ax_pval.tick_params(labelbottom=(not lick_panel and ax_ap is None))
+
+        cax = inset_axes(ax_vm, width="3%", height="35%",
+                         loc='upper left', borderpad=1.5)
+        sm = plt.cm.ScalarMappable(norm=norm, cmap=cmap); sm.set_array([])
+        boundaries = np.logspace(np.log10(pval_clip[0]),
+                                  np.log10(pval_clip[1]), 256)
+        cb = plt.colorbar(sm, cax=cax, orientation='vertical',
+                          boundaries=boundaries, extend='neither')
+        cax.set_title('p value', fontsize=10, pad=4, fontweight='bold')
+        cb.ax.yaxis.set_major_locator(FixedLocator([0.001, 0.01, 0.05]))
+        cb.ax.yaxis.set_major_formatter(FixedFormatter(['0.001', '0.01', '0.05']))
+        cb.ax.minorticks_off()
+        cb.ax.tick_params(labelsize=7)
+    ax_pval.axvline(0, color='orange', linewidth=2)
+
+    # Optional first-lick PSTH
+    if lick_panel and ax_lick is not None:
+        for df, oc, color, llabel in [(df_a, lick_outcomes[0], color_a, lick_labels[0]),
+                                       (df_b, lick_outcomes[1], color_b, lick_labels[1])]:
+            trials = []
+            for x in df[f'Lick_{oc}_all']:
+                trials.extend(safe_array_list(x))
+            lt, lp, _, _ = first_lick_probability_psth(
+                trials, fs=ws_fs, threshold=lick_threshold,
+                min_ili_sec=min_ili_sec,
+                tone_baseline_sec=baseline_sec, response_window_sec=1.0,
+                total_window_sec=(-baseline_sec, recording_sec), bin_ms=50)
+            if lt is not None:
+                width = np.mean(np.diff(lt)) if len(lt) > 1 else 0.05
+                ax_lick.bar(lt, lp, width=width, color=color, alpha=0.6, label=llabel)
+        ax_lick.axvline(0, color='orange', linewidth=2)
+        ax_lick.set_ylabel('P(first lick/bin)', fontweight='bold')
+        ax_lick.set_ylim(*lick_ylim)
+        ax_lick.legend(frameon=False, loc='upper right')
+        ax_lick.tick_params(labelbottom=False)
+
+    # AP PSTH
+    for df, oc, color, label in [(df_a, outcome_a, color_a, label_a),
+                                  (df_b, outcome_b, color_b, label_b)]:
+        vm_trials = []
+        for _, r in df.iterrows():
+            vm_trials.extend(safe_array_list(r[f'Vm_{oc}_all']))
+        ct = df['Cell_type'].dropna().iloc[0] if len(df) else 'MSN'
+        ap_t, ap_r, _ = firing_rate_psth(vm_trials, ct, fs=ws_fs,
+                                          bin_ms=50, baseline_sec=baseline_sec)
+        if ap_t is not None:
+            width = np.mean(np.diff(ap_t)) if len(ap_t) > 1 else 0.05
+            ax_ap.bar(ap_t, ap_r, width=width, color=color, alpha=0.9, label=label)
+    ax_ap.axvline(0, color='orange', linewidth=2)
+    ax_ap.set_ylabel('AP (Hz)', fontweight='bold')
+    ax_ap.set_xlabel('Time from Tone (s)', fontweight='bold')
+    if ap_ylim is not None:
+        ax_ap.set_ylim(*ap_ylim)
+    ax_ap.legend(frameon=False, loc='upper right')
+
+    sns.despine()
+    save_figure_multi(fig, save_dir, save_name_base,
+                      save_figures, save_svg, save_png, png_dpi)
+    if preview:
+        plt.show(block=True)
+    plt.close(fig)
+    return bin_centers_s, pvals
+
+
+def paired_plot(df, col_a, col_b, label_a, label_b, title, ylabel='Value',
+                color_a='black', color_b='red',
+                save_dir=None, save_name_base=None,
+                save_figures=True, save_svg=True, save_png=True, png_dpi=300,
+                preview=True):
+    sub = df[[col_a, col_b]].dropna().copy()
+    if sub.empty:
+        print(f"No paired data for {title}")
+        return
+    fig, ax = plt.subplots(figsize=(4, 6), constrained_layout=True)
+    fig.set_constrained_layout_pads(w_pad=0.05, h_pad=0.05)
+    x1, x2 = 0.35, 0.65
+    mean_a, mean_b = sub[col_a].mean(), sub[col_b].mean()
+    sem_a = sub[col_a].sem() if len(sub) > 1 else 0
+    sem_b = sub[col_b].sem() if len(sub) > 1 else 0
+    jitter_a = np.random.normal(0, 0.012, size=len(sub))
+    jitter_b = np.random.normal(0, 0.012, size=len(sub))
+    ax.scatter(np.full(len(sub), x1) + jitter_a, sub[col_a], color='0.7', alpha=0.8, zorder=2)
+    ax.scatter(np.full(len(sub), x2) + jitter_b, sub[col_b], color='0.7', alpha=0.8, zorder=2)
+    ax.errorbar(x1, mean_a, yerr=sem_a, fmt='o', color=color_a, capsize=4,
+                markersize=8, linewidth=2, zorder=3)
+    ax.errorbar(x2, mean_b, yerr=sem_b, fmt='o', color=color_b, capsize=4,
+                markersize=8, linewidth=2, zorder=3)
+
+    if len(sub) < 2:
+        p, stat_text, star = np.nan, "n < 2, no stats", "n/a"
+    else:
+        try:
+            _, p = wilcoxon(sub[col_a], sub[col_b])
+            star = stars_from_p(p)
+            stat_text = f"Wilcoxon p = {p:.3g}"
+        except ValueError:
+            p, stat_text, star = np.nan, "stats failed", "n/a"
+
+    ymax = np.nanmax(sub[[col_a, col_b]].to_numpy())
+    ymin = np.nanmin(sub[[col_a, col_b]].to_numpy())
+    yr = max(ymax - ymin, 1)
+    yb = ymax + 0.1 * yr
+    ax.plot([x1, x1, x2, x2], [yb, yb + 0.03*yr, yb + 0.03*yr, yb],
+            color='k', linewidth=1.5)
+    ax.text((x1 + x2) / 2, yb + 0.05*yr, star, ha='center', va='bottom', fontsize=16)
+    ax.set_xticks([x1, x2]); ax.set_xticklabels([label_a, label_b], rotation=20)
+    ax.set_xlim(0.2, 0.8); ax.set_ylabel(ylabel, fontweight='bold')
+    ax.set_title(f"{title}\n{stat_text}", fontweight='bold')
+    sns.despine()
+    save_figure_multi(fig, save_dir, save_name_base,
+                      save_figures, save_svg, save_png, png_dpi)
+    if preview:
+        plt.show(block=True)
+    plt.close(fig)
+
+
+def unpaired_plot(df_a, df_b, col, label_a, label_b, title, ylabel='Value',
+                  color_a='black', color_b='red',
+                  save_dir=None, save_name_base=None,
+                  save_figures=True, save_svg=True, save_png=True, png_dpi=300,
+                  preview=True):
+    a = df_a[col].dropna().to_numpy()
+    b = df_b[col].dropna().to_numpy()
+    if len(a) == 0 or len(b) == 0:
+        print(f"No unpaired data for {title}")
+        return
+    fig, ax = plt.subplots(figsize=(4, 6), constrained_layout=True)
+    fig.set_constrained_layout_pads(w_pad=0.05, h_pad=0.05)
+    x1, x2 = 0.35, 0.65
+    jitter_a = np.random.normal(0, 0.015, size=len(a))
+    jitter_b = np.random.normal(0, 0.015, size=len(b))
+    ax.scatter(np.full(len(a), x1) + jitter_a, a, color='0.7', alpha=0.8, zorder=2)
+    ax.scatter(np.full(len(b), x2) + jitter_b, b, color='0.7', alpha=0.8, zorder=2)
+    ax.errorbar(x1, np.mean(a), yerr=sem(a), fmt='o', color=color_a, capsize=4,
+                markersize=8, linewidth=2, zorder=3)
+    ax.errorbar(x2, np.mean(b), yerr=sem(b), fmt='o', color=color_b, capsize=4,
+                markersize=8, linewidth=2, zorder=3)
+    _, p = mannwhitneyu(a, b, alternative='two-sided')
+    star = stars_from_p(p)
+    ymax = np.nanmax(np.concatenate([a, b]))
+    ymin = np.nanmin(np.concatenate([a, b]))
+    yr = max(ymax - ymin, 1)
+    yb = ymax + 0.1 * yr
+    ax.plot([x1, x1, x2, x2], [yb, yb + 0.03*yr, yb + 0.03*yr, yb],
+            color='k', linewidth=1.5)
+    ax.text((x1 + x2) / 2, yb + 0.05*yr, star, ha='center', va='bottom', fontsize=16)
+    ax.set_xticks([x1, x2]); ax.set_xticklabels([label_a, label_b], rotation=20)
+    ax.set_xlim(0.2, 0.8); ax.set_ylabel(ylabel, fontweight='bold')
+    ax.set_title(f"{title}\nMann-Whitney p = {p:.3g}", fontweight='bold')
+    sns.despine()
+    save_figure_multi(fig, save_dir, save_name_base,
+                      save_figures, save_svg, save_png, png_dpi)
+    if preview:
+        plt.show(block=True)
+    plt.close(fig)
+
+
+def behavior_summary_plot(df, hit_col='Hit_rate', fa_col='FA_rate',
+                          title='Behavioral performance',
+                          save_dir=None, save_name_base=None,
+                          save_figures=True, save_svg=True, save_png=True,
+                          png_dpi=300, preview=True):
+    """Side-by-side Hit rate vs FA rate for one group (typically Expert)."""
+    hit_vals = df[hit_col].dropna().to_numpy()
+    fa_vals  = df[fa_col].dropna().to_numpy()
+    if len(hit_vals) == 0 and len(fa_vals) == 0:
+        print(f"No data for {title}")
+        return
+    fig, ax = plt.subplots(figsize=(5, 6), constrained_layout=True)
+    fig.set_constrained_layout_pads(w_pad=0.05, h_pad=0.05)
+    x_hit, x_fa = 0.35, 0.65
+
+    if len(hit_vals) > 0:
+        jitter = np.random.normal(0, 0.012, size=len(hit_vals))
+        ax.scatter(np.full(len(hit_vals), x_hit) + jitter, hit_vals,
+                   color='0.7', alpha=0.8, zorder=2)
+        ax.errorbar(x_hit, np.mean(hit_vals),
+                    yerr=sem(hit_vals) if len(hit_vals) > 1 else 0,
+                    fmt='o', color='#2ca02c', capsize=4, markersize=10,
+                    linewidth=2, zorder=3)
+    if len(fa_vals) > 0:
+        jitter = np.random.normal(0, 0.012, size=len(fa_vals))
+        ax.scatter(np.full(len(fa_vals), x_fa) + jitter, fa_vals,
+                   color='0.7', alpha=0.8, zorder=2)
+        ax.errorbar(x_fa, np.mean(fa_vals),
+                    yerr=sem(fa_vals) if len(fa_vals) > 1 else 0,
+                    fmt='o', color='#d62728', capsize=4, markersize=10,
+                    linewidth=2, zorder=3)
+
+    ax.axhline(0.5, color='gray', linestyle=':', alpha=0.7, label='chance (0.5)')
+    ax.axhline(1.0, color='lightgray', linestyle='--', alpha=0.5)
+    ax.axhline(0.0, color='lightgray', linestyle='--', alpha=0.5)
+
+    sub = df[[hit_col, fa_col]].dropna()
+    if len(sub) >= 2:
+        try:
+            _, p = wilcoxon(sub[hit_col], sub[fa_col])
+            star = stars_from_p(p)
+            ymax = 1.0
+            ax.plot([x_hit, x_hit, x_fa, x_fa],
+                    [ymax + 0.02, ymax + 0.05, ymax + 0.05, ymax + 0.02],
+                    color='k', linewidth=1.5)
+            ax.text((x_hit + x_fa) / 2, ymax + 0.07, star,
+                    ha='center', va='bottom', fontsize=16)
+            stat_text = f"Wilcoxon p = {p:.3g}"
+        except ValueError:
+            stat_text = "stats failed"
+    else:
+        stat_text = f"n_Hit={len(hit_vals)}, n_FA={len(fa_vals)}"
+
+    ax.set_xticks([x_hit, x_fa])
+    ax.set_xticklabels([f'Hit rate\n(n={len(hit_vals)})',
+                        f'FA rate\n(n={len(fa_vals)})'], rotation=0)
+    ax.set_xlim(0.15, 0.85)
+    ax.set_ylim(-0.05, 1.20)
+    ax.set_ylabel('Probability', fontweight='bold')
+    ax.set_title(f"{title}\n{stat_text}", fontweight='bold')
+    ax.legend(frameon=False, loc='lower left', fontsize=10)
+    sns.despine()
+    save_figure_multi(fig, save_dir, save_name_base,
+                      save_figures, save_svg, save_png, png_dpi)
+    if preview:
+        plt.show(block=True)
+    plt.close(fig)
+    
+    
+def behavior_metric_plot(df_naive, df_expert, col,
+                         title='', ylabel='Probability',
+                         color_naive='#2ca02c', color_expert='#1f77b4',
+                         ylim=None, hline=None,
+                         save_dir=None, save_name_base=None,
+                         save_figures=True, save_svg=True, save_png=True,
+                         png_dpi=300, preview=True):
+    """Open circles for individual cells, closed circle + SEM for the mean.
+    Mann-Whitney p-value annotated above. Matches Berhanu-Tessema et al.
+    panel D/E/F style: Naive (green, left) vs Expert (blue, right)."""
+    a = df_naive[col].dropna().to_numpy()
+    b = df_expert[col].dropna().to_numpy()
+    if len(a) == 0 and len(b) == 0:
+        print(f"No data for {title}")
+        return
+
+    fig, ax = plt.subplots(figsize=(4, 6), constrained_layout=True)
+    fig.set_constrained_layout_pads(w_pad=0.05, h_pad=0.05)
+    x_n, x_e = 0.35, 0.65
+
+    # Open-circle scatter (facecolors='none' to keep it open like the paper)
+    if len(a) > 0:
+        jitter = np.random.normal(0, 0.015, size=len(a))
+        ax.scatter(np.full(len(a), x_n) + jitter, a,
+                   facecolors='none', edgecolors=color_naive,
+                   linewidth=1.5, s=60, alpha=0.9, zorder=2)
+        ax.errorbar(x_n + 0.06, np.mean(a),
+                    yerr=sem(a) if len(a) > 1 else 0,
+                    fmt='o', color=color_naive,
+                    markerfacecolor=color_naive, markeredgecolor=color_naive,
+                    capsize=4, markersize=10, linewidth=2, zorder=3)
+    if len(b) > 0:
+        jitter = np.random.normal(0, 0.015, size=len(b))
+        ax.scatter(np.full(len(b), x_e) + jitter, b,
+                   facecolors='none', edgecolors=color_expert,
+                   linewidth=1.5, s=60, alpha=0.9, zorder=2)
+        ax.errorbar(x_e + 0.06, np.mean(b),
+                    yerr=sem(b) if len(b) > 1 else 0,
+                    fmt='o', color=color_expert,
+                    markerfacecolor=color_expert, markeredgecolor=color_expert,
+                    capsize=4, markersize=10, linewidth=2, zorder=3)
+
+    # Optional reference line (e.g. d'=0 or chance=0.5)
+    if hline is not None:
+        ax.axhline(hline, color='gray', linestyle=':', alpha=0.7)
+
+    # Stats
+    if len(a) > 0 and len(b) > 0:
+        try:
+            _, p = mannwhitneyu(a, b, alternative='two-sided')
+            star = stars_from_p(p)
+            stat_text = f"p = {p:.2g}"
+        except ValueError:
+            p, star, stat_text = np.nan, "n/a", "stats failed"
+        if ylim is not None:
+            yb = ylim[1] - 0.08 * (ylim[1] - ylim[0])
+            yr = ylim[1] - ylim[0]
+        else:
+            ymax = np.nanmax(np.concatenate([a, b]))
+            ymin = np.nanmin(np.concatenate([a, b]))
+            yr = max(ymax - ymin, 1)
+            yb = ymax + 0.08 * yr
+        ax.plot([x_n, x_n, x_e, x_e],
+                [yb, yb + 0.03*yr, yb + 0.03*yr, yb],
+                color='k', linewidth=1.5)
+        ax.text((x_n + x_e) / 2, yb + 0.05*yr, f"{star}  {stat_text}",
+                ha='center', va='bottom', fontsize=12, fontweight='bold')
+
+    ax.set_xticks([x_n, x_e])
+    ax.set_xticklabels([f'Naïve\n(n={len(a)})',
+                        f'Expert\n(n={len(b)})'])
+    ax.set_xlim(0.15, 0.85)
+    if ylim is not None:
+        ax.set_ylim(*ylim)
+    ax.set_ylabel(ylabel, fontweight='bold')
+    ax.set_title(title, fontweight='bold')
+    sns.despine()
+    save_figure_multi(fig, save_dir, save_name_base,
+                      save_figures, save_svg, save_png, png_dpi)
+    if preview:
+        plt.show(block=True)
+    plt.close(fig)
+
+def run_behavioral_characterization(
+        dataset_cells, analysis_folder,
+        restrict_to=None, min_trials=None,
+        behavior_level='cell', run_per_celltype=False,
+        color_naive='#2ca02c', color_expert='#1f77b4',
+        preview=True,
+        save_figures=True, save_svg=True, save_png=True, png_dpi=300):
+    """Standalone behavioral characterization session (panels D-F).
+
+    Naive (green) vs Expert (blue): Hit rate, FA rate, d', response time.
+    Runs once across *all* cell types by default (restrict_to=None); pass a
+    list of cell types to restrict. Re-uses ``dataset_cells`` (the columns
+    Hit_rate, FA_rate, dprime and response_time_s must already be present per
+    cell), so there is no heavy recomputation here.
+
+    Parameters
+    ----------
+    dataset_cells : pandas.DataFrame
+        One row per cell, with the behavioral metric columns already filled in.
+    analysis_folder : str
+        Root output folder; figures/CSV go in a "Behavioral_Characterization"
+        subfolder beneath it.
+    restrict_to : list[str] | None
+        None -> use every cell type. A list -> keep only those cell types.
+    min_trials : int | None
+        If given, keep only cells that reached at least this many trials in at
+        least one trial type (n_Go_total for Hit rate, n_NoGo_total for FA
+        rate). This makes the reported n / filename tag reflect cells that
+        actually qualified for behavioral characterization. None disables the
+        extra filter and relies on the per-column NaN handling baked in during
+        dataset building.
+    behavior_level : {'cell', 'mouse'}
+        'cell'  -> one open circle per recorded cell (matches this pipeline).
+        'mouse' -> collapse to one row per mouse via groupby('Mouse_ID').mean()
+        (matches the paper's mouse-level n).
+    run_per_celltype : bool
+        If True, also emit a per-cell-type breakdown into subfolders.
+    color_naive, color_expert : str
+        Marker colors for the two groups.
+    preview : bool
+        Show each figure interactively.
+    save_figures, save_svg, save_png, png_dpi
+        Forwarded to behavior_metric_plot / save_figure_multi.
+
+    Returns
+    -------
+    df_behavior : pandas.DataFrame
+        The (possibly mouse-collapsed) dataframe used for the plots.
+    """
+    save_kw = dict(save_figures=save_figures, save_svg=save_svg,
+                   save_png=save_png, png_dpi=png_dpi)
+
+    behavior_savedir = os.path.join(analysis_folder, "Behavioral_Characterization")
+    os.makedirs(behavior_savedir, exist_ok=True)
+
+    df_behavior = dataset_cells.copy()
+    if restrict_to is not None:
+        df_behavior = df_behavior[
+            df_behavior['Cell_type'].isin(restrict_to)].copy()
+
+    # Keep only cells that reached `min_trials` in at least one trial type
+    # (Go for Hit rate, NoGo for FA rate). Done before any mouse collapse so it
+    # acts on per-cell trial counts.
+    if (min_trials is not None
+            and {'n_Go_total', 'n_NoGo_total'} <= set(df_behavior.columns)):
+        keep = ((df_behavior['n_Go_total'].fillna(0)  >= min_trials) |
+                (df_behavior['n_NoGo_total'].fillna(0) >= min_trials))
+        df_behavior = df_behavior[keep].copy()
+
+    if behavior_level == 'mouse':
+        agg_cols = ['Hit_rate', 'FA_rate', 'dprime', 'response_time_s',
+                    'n_Go_total', 'n_NoGo_total']
+        keep_first = ['Behavior_Category', 'Cell_type']
+        df_behavior = (
+            df_behavior
+            .groupby('Mouse_ID', as_index=False)
+            .agg({**{c: 'mean'  for c in agg_cols if c in df_behavior.columns},
+                  **{c: 'first' for c in keep_first if c in df_behavior.columns}})
+        )
+
+    naive_df  = df_behavior.loc[df_behavior['Behavior_Category'] == 'Naive'].copy()
+    expert_df = df_behavior.loc[df_behavior['Behavior_Category'] == 'Expert'].copy()
+    n_naive   = len(naive_df)
+    n_expert  = len(expert_df)
+
+    scope = "AllCellTypes" if restrict_to is None else "_".join(restrict_to)
+    trials_sfx = "" if min_trials is None else f"_min{min_trials}"
+    level_sfx = "" if behavior_level == 'cell' else f"_{behavior_level}level"
+    behavior_tag = f"{scope}_Nai{n_naive}_Exp{n_expert}{trials_sfx}{level_sfx}"
+
+    print(f"\n{'='*60}\nBehavioral characterization ({behavior_tag})")
+    print(f"Naive cells: {n_naive}  |  Expert cells: {n_expert}\n{'='*60}")
+
+    # (column, title, ylabel, ylim, hline, filename-base)
+    panels = [
+        ('Hit_rate',        'Hit rate',                   'P(Lick)',            (-0.02, 1.05), None, 'Hit'),
+        ('FA_rate',         'False alarm rate',           'P(Lick)',            (-0.02, 1.05), None, 'FA'),
+        ('dprime',          "d' (discriminability)",      "d'",                 None,          0,    'dprime'),
+        ('response_time_s', 'Response time (Hit trials)', 'Time from tone (s)', None,          None, 'RT'),
+    ]
+    for col, ttl, ylab, ylim_, hline_, fbase in panels:
+        behavior_metric_plot(
+            df_naive=naive_df, df_expert=expert_df, col=col,
+            title=ttl, ylabel=ylab,
+            color_naive=color_naive, color_expert=color_expert,
+            ylim=ylim_, hline=hline_,
+            save_dir=behavior_savedir,
+            save_name_base=f'{fbase}_{behavior_tag}',
+            preview=preview, **save_kw,
+        )
+
+    # ---- Save behavioral summary table ----
+    behavior_cols = [c for c in ['Mouse_ID', 'Cell_counter', 'Cell_type',
+                                 'Behavior_Category', 'n_Go_total', 'n_NoGo_total',
+                                 'Hit_rate', 'FA_rate', 'dprime', 'response_time_s']
+                     if c in df_behavior.columns]
+    behavior_csv = os.path.join(behavior_savedir,
+                                f'behavioral_metrics_{behavior_tag}.csv')
+    df_behavior[behavior_cols].to_csv(behavior_csv, index=False)
+    print(f"\u2705 Saved behavioral table: {behavior_csv}")
+
+    # ---- Optional per-cell-type breakdown ----
+    if run_per_celltype:
+        for ctype in df_behavior['Cell_type'].dropna().unique():
+            ctype_dir = os.path.join(behavior_savedir, ctype)
+            os.makedirs(ctype_dir, exist_ok=True)
+            nai = naive_df[naive_df['Cell_type'] == ctype]
+            exp = expert_df[expert_df['Cell_type'] == ctype]
+            if len(nai) == 0 and len(exp) == 0:
+                continue
+            for col, ttl, ylab, ylim_, hline_, _ in panels:
+                behavior_metric_plot(
+                    df_naive=nai, df_expert=exp, col=col,
+                    title=f'{ctype}: {ttl}', ylabel=ylab,
+                    color_naive=color_naive, color_expert=color_expert,
+                    ylim=ylim_, hline=hline_,
+                    save_dir=ctype_dir,
+                    save_name_base=f'{ctype}_{ttl.replace(" ", "_")}_'
+                                   f'Nai_{len(nai)}_Exp_{len(exp)}',
+                    preview=preview, **save_kw,
+                )
+
+    return df_behavior
+# =========================================================
+# INTRINSIC CHARACTERIZATION PLOTS
+# =========================================================
+from sippylab_analysis.analysis_helpers import (
+    pairwise_stats, _parse_fi, _recompute_fi_from_sweeps,
+    _compute_baseline_ap_rate, _scalar,
+)
+
+
+def _draw_brackets(ax, stats, groups_dict, x_positions):
+    """Draw pairwise significance brackets above a scatter cloud."""
+    all_vals = np.concatenate([
+        v[~np.isnan(v)] for v in groups_dict.values() if len(v) > 0
+    ])
+    if len(all_vals) == 0:
+        return
+    ymax = np.nanmax(all_vals)
+    ymin = np.nanmin(all_vals)
+    yr   = max(abs(ymax - ymin), 1)
+    step = 0.12 * yr
+
+    stats_sorted = sorted(
+        stats, key=lambda x: x[2] if not np.isnan(x[2]) else 1
+    )
+    current_top = ymax + 0.08 * yr
+    for la, lb, p, star in stats_sorted:
+        xa = x_positions.get(la)
+        xb = x_positions.get(lb)
+        if xa is None or xb is None:
+            continue
+        y = current_top + step
+        ax.plot([xa, xa, xb, xb],
+                [y - 0.02*yr, y, y, y - 0.02*yr],
+                color='k', linewidth=1.2)
+        p_str = f"p = {p:.2g}" if not np.isnan(p) else "n/a"
+        ax.text((xa + xb) / 2, y + 0.01*yr,
+                f"{star}  {p_str}",
+                ha='center', va='bottom', fontsize=10)
+        current_top = y + 0.04 * yr
+
+
+def scatter_with_mean(ax, groups_dict, ylabel, title,
+                      celltype_order, celltype_color,
+                      x_positions=None, show_stats=True):
+    """
+    Open-circle individual cells + closed mean ± SEM per group.
+    Pairwise Mann-Whitney brackets above.
+    Matches panel D / E / F / I / K style.
+
+    Parameters
+    ----------
+    ax : matplotlib Axes
+    groups_dict : dict {label: np.ndarray of values}
+    ylabel, title : str
+    celltype_order : list[str]
+    celltype_color : dict {label: hex color}
+    x_positions : dict {label: float} | None  (auto if None)
+    show_stats : bool
+    """
+    labels = [l for l in celltype_order if l in groups_dict]
+    if x_positions is None:
+        x_positions = {l: i for i, l in enumerate(labels)}
+
+    for label in labels:
+        vals = groups_dict[label]
+        vals = vals[~np.isnan(vals)]
+        x = x_positions[label]
+        color = celltype_color.get(label, 'gray')
+        if len(vals) == 0:
+            continue
+        jitter = np.random.normal(0, 0.08, size=len(vals))
+        ax.scatter(np.full(len(vals), x) + jitter, vals,
+                   facecolors='none', edgecolors=color,
+                   s=60, linewidths=1.5, alpha=0.9, zorder=2)
+        ax.errorbar(x, np.mean(vals),
+                    yerr=sem(vals) if len(vals) > 1 else 0,
+                    fmt='o', color=color,
+                    markerfacecolor=color, markeredgecolor=color,
+                    capsize=4, markersize=10, linewidth=2.5, zorder=3)
+
+    ax.axhline(0, color='k', linewidth=1.2, alpha=0.6)
+    ax.set_xticks([x_positions[l] for l in labels])
+    ax.set_xticklabels(labels)
+    ax.set_ylabel(ylabel, fontweight='bold')
+    ax.set_title(title, fontweight='bold')
+
+    if show_stats:
+        stats = pairwise_stats(groups_dict, celltype_order)
+        _draw_brackets(ax, stats, groups_dict, x_positions)
+
+    sns.despine(ax=ax)
+    return ax
+
+
+def plot_fi_curve(df_intr, celltype_order, celltype_color,
+                  fi_rate_scale=1.0, fi_current_scale=1.0,
+                  save_dir=None, save_name_base='PanelG_FIcurve',
+                  save_figures=True, save_svg=True, save_png=True,
+                  png_dpi=300, preview=True):
+    """
+    Panel G: F-I curve — mean ± SEM per cell type.
+    No individual cell spots.
+
+    Parameters
+    ----------
+    df_intr : DataFrame  (one row per cell, column 'FI_curve')
+    fi_rate_scale : float
+        Multiply stored rates by this to get Hz.
+        F_I_Curved() stores counts/(pulse*fs), so fi_rate_scale = ws_fs.
+    fi_current_scale : float
+        Multiply stored currents by this to get pA. Typically 1.0 because
+        F_I_Curved() already uses i_list in pA.
+    """
+    fig, ax = plt.subplots(figsize=(5, 5), constrained_layout=True)
+    fi_legend_handles = []
+
+    for lbl in celltype_order:
+        color = celltype_color.get(lbl, 'gray')
+        sub_df = df_intr.loc[df_intr['Cell_type'] == lbl]
+        if sub_df.empty:
+            continue
+
+        cell_fi_list = []
+        for _, r in sub_df.iterrows():
+            c_arr, rate_arr = _parse_fi(r['FI_curve'])
+            if c_arr is None:
+                c_arr, rate_arr = _recompute_fi_from_sweeps(r, fs=20000)
+            if c_arr is not None:
+                cell_fi_list.append((c_arr * fi_current_scale,
+                                     rate_arr * fi_rate_scale))
+
+        if len(cell_fi_list) == 0:
+            print(f"  ⚠️  No valid F-I data for {lbl}")
+            continue
+
+        ref_currents = cell_fi_list[0][0]
+        rates_matrix = []
+        for c_arr, rate_arr in cell_fi_list:
+            if (len(c_arr) == len(ref_currents)
+                    and np.allclose(c_arr, ref_currents)):
+                rates_matrix.append(rate_arr)
+            else:
+                rates_matrix.append(
+                    np.interp(ref_currents, c_arr, rate_arr))
+
+        rates_matrix = np.vstack(rates_matrix)
+        mean_r = np.mean(rates_matrix, axis=0)
+        sem_r  = sem(rates_matrix,  axis=0)
+
+        h = ax.errorbar(ref_currents, mean_r, yerr=sem_r,
+                        fmt='o-', color=color,
+                        markerfacecolor=color,
+                        markeredgecolor=color,
+                        markersize=7, linewidth=2, capsize=3,
+                        zorder=3, label=lbl)[0]
+        fi_legend_handles.append(h)
+
+    # Manual legend so labels are never _nolegend_
+    from matplotlib.lines import Line2D
+    legend_elements = [
+        Line2D([0], [0], color=celltype_color.get(lbl, 'gray'),
+               marker='o', markerfacecolor=celltype_color.get(lbl, 'gray'),
+               linewidth=2, markersize=7, label=lbl)
+        for lbl in celltype_order
+        if lbl in df_intr['Cell_type'].values
+    ]
+    ax.legend(handles=legend_elements, frameon=False, loc='upper left')
+    ax.set_xlabel('Current (pA)', fontweight='bold')
+    ax.set_ylabel('AP (Hz)', fontweight='bold')
+    ax.set_title('F-I curve', fontweight='bold')
+    sns.despine(ax=ax)
+    save_figure_multi(fig, save_dir, save_name_base,
+                      save_figures, save_svg, save_png, png_dpi)
+    if preview:
+        plt.show(block=True)
+    plt.close(fig)

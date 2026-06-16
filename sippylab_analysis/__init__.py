@@ -41,3 +41,5 @@ except Exception as _e:
 # Behavior-format compatibility (old vs new Bonsai/camera naming)
 from .bonsai_compat import (find_behavior_videos, read_sounds, read_cam_timestamps,
                             camera_sort_priority as camera_sort_priority_both, detect_format)
+from .analysis_helpers import *
+from .analysis_plotting import *
