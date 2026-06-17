@@ -657,8 +657,11 @@ def scatter_with_mean(ax, groups_dict, ylabel, title,
     ax.set_title(title, fontweight='bold')
 
     if show_stats:
-        stats = pairwise_stats(groups_dict, celltype_order)
-        _draw_brackets(ax, stats, groups_dict, x_positions)
+        from sippylab_analysis.analysis_helpers import kruskal_dunn_stats
+        kw_stat, kw_p, dunn_results = kruskal_dunn_stats(groups_dict, p_adjust='bonferroni')
+        if not np.isnan(kw_p):
+            ax.set_title(f"{title}\nKruskal-Wallis p = {kw_p:.3g}", fontweight='bold')
+        _draw_brackets(ax, dunn_results, groups_dict, x_positions)
 
     sns.despine(ax=ax)
     return ax
@@ -854,6 +857,104 @@ def intrinsic_by_expertise_plot(df_intr, metric_col, ylabel, title,
         sns.despine(ax=ax)
 
     fig.suptitle(title, fontweight='bold', fontsize=13)
+    save_figure_multi(fig, save_dir, save_name_base,
+                      save_figures, save_svg, save_png, png_dpi)
+    if preview:
+        plt.show(block=True)
+    plt.close(fig)
+    
+    
+def plot_celltype_heatmaps(df, ctype,
+                           group_label='',            # <-- NEW: 'Naive' / 'Expert' / ''
+                           ws_fs=20000, baseline_sec=1.0, recording_sec=2.0,
+                           vm_xlim=(-0.2, 1.0),
+                           cmap='jet', vmin=-10, vmax=15,
+                           min_trials=5,
+                           save_dir=None, save_name_base=None,
+                           save_figures=True, save_svg=True, save_png=True,
+                           png_dpi=300, preview=True):
+    """
+    Four-panel heatmap of per-cell mean Vm traces during the Go/NoGo task.
+    Panels: Hit, Miss, False Alarm, Correct Rejection.
+    Cell IDs start at 1; sorted top->bottom by overall post-tone change.
+    """
+    outcomes = [
+        ('Hit',               'Hit'),
+        ('Miss',              'Miss'),
+        ('False Alarm',       'Timeout'),
+        ('Correct Rejection', 'CorrectRejection'),
+    ]
+
+    fig, axes = plt.subplots(
+        1, 4, figsize=(16, 6), constrained_layout=True, sharey=False)
+
+    any_data = False
+    last_mesh = None
+    for ax, (disp_label, oc_key) in zip(axes, outcomes):
+        col = f'Vm_{oc_key}_all'
+        trial_col = f'{oc_key}_trial'
+
+        cell_means = []
+        for _, r in df.iterrows():
+            if trial_col in df.columns and r.get(trial_col, 0) < min_trials:
+                continue
+            ts = safe_array_list(r[col])
+            if ts:
+                cell_means.append(np.mean(np.vstack(ts), axis=0))
+
+        if len(cell_means) == 0:
+            ax.set_title(f'{disp_label}\n(no cells)', fontweight='bold')
+            ax.set_xlabel('Time from Tone (s)', fontweight='bold')
+            ax.set_yticks([])
+            continue
+
+        any_data = True
+        mat = np.vstack(cell_means)
+        time_x = np.linspace(-baseline_sec, recording_sec, mat.shape[1])
+
+        # (3) Sort by OVERALL post-tone change (mean Vm 0->1 s minus
+        #     baseline -0.2->0 s), descending so most up-regulated is on top.
+        base_mask = (time_x >= -0.2) & (time_x < 0)
+        post_mask = (time_x >= 0) & (time_x <= 1.0)
+        baseline_val = np.mean(mat[:, base_mask], axis=1)
+        post_val     = np.mean(mat[:, post_mask], axis=1)
+        overall_change = post_val - baseline_val
+        order = np.argsort(overall_change)[::-1]   # descending
+        mat = mat[order]
+
+        n_cells = mat.shape[0]
+        # (2) Cell IDs start at 1: y centers run 1 .. n_cells
+        y_centers = np.arange(1, n_cells + 1)
+
+        # (4) Fixed colorbar range via vmin/vmax
+        last_mesh = ax.pcolormesh(
+            time_x, y_centers, mat,
+            cmap=cmap, vmin=vmin, vmax=vmax,
+            shading='nearest',
+            rasterized=True,          # <-- rasterize just the mesh
+        )
+
+        ax.axvline(0, color='k', linewidth=1.5)
+        ax.set_xlim(*vm_xlim)
+        ax.set_ylim(n_cells + 0.5, 0.5)     # invert: cell 1 at top
+        ax.set_title(f'{disp_label}\n(n={n_cells} cells)', fontweight='bold')
+        ax.set_xlabel('Time from Tone (s)', fontweight='bold')
+        ax.set_ylabel('Cell #' if ax is axes[0] else '', fontweight='bold')
+
+    if not any_data:
+        print(f"No heatmap data for {ctype}")
+        plt.close(fig)
+        return
+
+    if last_mesh is not None:
+        cb = fig.colorbar(last_mesh, ax=axes, location='right',
+                          fraction=0.025, pad=0.02)
+        cb.set_label('ΔVm (mV)', fontweight='bold')
+
+    # Only the suptitle changes to include the group label:
+    suptitle = (f'{ctype} ({group_label}): per-cell Vm heatmaps'
+                if group_label else f'{ctype}: per-cell Vm heatmaps')
+    fig.suptitle(suptitle, fontweight='bold', fontsize=14)
     save_figure_multi(fig, save_dir, save_name_base,
                       save_figures, save_svg, save_png, png_dpi)
     if preview:

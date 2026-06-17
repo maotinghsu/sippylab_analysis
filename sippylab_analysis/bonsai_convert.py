@@ -41,6 +41,7 @@ import sys
 import shutil
 import numpy as np
 import pandas as pd
+from PyQt5.QtWidgets import QApplication, QFileDialog
 
 _STATE_FILES = ('GoTone_StateTransitions.csv', 'StateTransitions.csv')
 _RENAME = {'Id': 'state_id', 'ElapsedTime': 'elapsed_time_s', 'Trial': 'trial'}
@@ -114,9 +115,72 @@ def convert_bonsai_session(folder):
     print("Done.\n")
 
 
-if __name__ == '__main__':
-    if len(sys.argv) < 2:
-        print('Usage: python -m sippylab_analysis.bonsai_convert "FOLDER" ["FOLDER2" ...]')
-        sys.exit(1)
-    for folder in sys.argv[1:]:
+def _is_bonsai_session(folder):
+    """A folder is a convertible Bonsai session if it contains at least one
+    of the state-transition CSVs (old or new format) [10]."""
+    return any(os.path.exists(os.path.join(folder, name))
+               for name in _STATE_FILES)
+
+
+def convert_bonsai_tree(parent_folder):
+    """Recursively find and convert every Bonsai session folder beneath
+    parent_folder. A 'session folder' is detected by the presence of a
+    state-transitions CSV (GoTone_StateTransitions.csv or
+    StateTransitions.csv) [10]. Idempotent and safe to re-run."""
+    session_folders = []
+
+    # Include the parent itself if it is directly a session folder
+    if _is_bonsai_session(parent_folder):
+        session_folders.append(parent_folder)
+
+    # Walk every subfolder looking for session folders
+    for root, _dirs, _files in os.walk(parent_folder):
+        if root == parent_folder:
+            continue
+        if _is_bonsai_session(root):
+            session_folders.append(root)
+
+    session_folders = sorted(set(session_folders))
+
+    if len(session_folders) == 0:
+        print(f"No Bonsai session folders found under:\n  {parent_folder}")
+        print("(Looking for GoTone_StateTransitions.csv or "
+              "StateTransitions.csv)")
+        return []
+
+    print(f"Found {len(session_folders)} Bonsai session folder(s) to convert:\n")
+    for f in session_folders:
+        print(f"  • {f}")
+    print()
+
+    for folder in session_folders:
         convert_bonsai_session(folder)
+
+    print(f"✅ Batch conversion complete: {len(session_folders)} folder(s) processed.")
+    return session_folders
+
+
+def convert_bonsai_gui():
+    """Pop up a folder-selection dialog, then recursively convert every Bonsai
+    session folder inside the chosen parent folder."""
+    app = QApplication.instance() or QApplication([])
+    parent_folder = QFileDialog.getExistingDirectory(
+        None,
+        "Select the PARENT folder containing all Bonsai session folders to update",
+        r"\\research-cifs.nyumc.org\Research\sippylab\Data\Mao-Ting Hsu"
+    )
+    if not parent_folder:
+        print("No folder selected. Exiting.")
+        return []
+    print(f"Selected parent folder:\n  {parent_folder}\n")
+    return convert_bonsai_tree(parent_folder)
+
+
+if __name__ == '__main__':
+    # If folder paths are passed on the command line, convert each as before.
+    # Otherwise, pop up the GUI folder picker for batch conversion.
+    if len(sys.argv) >= 2:
+        for folder in sys.argv[1:]:
+            convert_bonsai_session(folder)
+    else:
+        convert_bonsai_gui()

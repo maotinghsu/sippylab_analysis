@@ -28,6 +28,7 @@ from sippylab_analysis.ephys_processing import (process_and_append_sweeps, wsdat
 from sippylab_analysis.behavior_alignment import align_gostate_behavior
 from sippylab_analysis.interactive_preview import (intrinsic_plotting_preview,
                                                    intrinsic_qc_preview, Behavior_ephys_preview)
+from sippylab_analysis.bonsai_convert import convert_bonsai_session
 # --- Tunable analysis parameters ---
 import argparse
 parser = argparse.ArgumentParser()
@@ -94,6 +95,7 @@ cell = 1 # adjust based one how many cells were recorded
 ans = []
 c_type = []
 h_value = []
+r_step = []   # NEW: chosen current step (pA) for membrane resistance per cell
 for index, file_group in enumerate(list(grouped_files.keys())):
     filelist = grouped_files[file_group]
     if len(filelist) == 2:
@@ -105,10 +107,21 @@ for index, file_group in enumerate(list(grouped_files.keys())):
         file1data = wsdata_reader(file1)
         file2data = wsdata_reader(file2)
         data_merged = np.concatenate((file1data,file2data))
-        user_ans, cell_type,height_value = intrinsic_plotting_preview(data_merged, sample_rate)
+        user_ans, cell_type, height_value = intrinsic_plotting_preview(data_merged, sample_rate)
         if user_ans == 'YES':
             c_type.append(cell_type)
             h_value.append(height_value)
+            # --- NEW: choose the current step for membrane resistance ---
+            # Steps start at -200 pA and increment +25 pA per sweep.
+            step_input = input(
+                f"Cell {cell}: which current step (pA) to use for membrane "
+                f"resistance? (default -200): ").strip()
+            try:
+                chosen_step = int(step_input) if step_input else -200
+            except ValueError:
+                print("Invalid entry, defaulting to -200 pA.")
+                chosen_step = -200
+            r_step.append(chosen_step)
             print(f'Cell {cell} will be included into dataset.')
         else:
             del grouped_files[file_group]
@@ -119,15 +132,34 @@ for index, file_group in enumerate(list(grouped_files.keys())):
         sample_rate = file1['header']['AcquisitionSampleRate'][0][0]
         del file1['header']
         data_merged = wsdata_reader(file1)
-        user_ans, cell_type,height_value = intrinsic_plotting_preview(data_merged, sample_rate)
+        user_ans, cell_type, height_value = intrinsic_plotting_preview(data_merged, sample_rate)
         if user_ans == 'YES':
             c_type.append(cell_type)
             h_value.append(height_value)
+            # --- NEW: choose the current step for membrane resistance ---
+            step_input = input(
+                f"Cell {cell}: which current step (pA) to use for membrane "
+                f"resistance? (default -200): ").strip()
+            try:
+                chosen_step = int(step_input) if step_input else -200
+            except ValueError:
+                print("Invalid entry, defaulting to -200 pA.")
+                chosen_step = -200
+            r_step.append(chosen_step)
             print(f'Cell {cell} will be included into dataset.')
         else:
             del grouped_files[file_group]
             print(f'Cell {cell} is not included into dataset.')
         cell = cell + 1
+
+# --- NEW: freeze the surviving keys so the Characterization loop stays in sync ---
+# grouped_files was mutated with `del` above, so capture the accepted order now.
+accepted_keys = list(grouped_files.keys())
+
+# Sanity check: all four collectors must be the same length
+print(f"Pre-check complete: "
+      f"{len(c_type)} cell_types, {len(h_value)} heights, "
+      f"{len(r_step)} r_steps, {len(accepted_keys)} accepted files")
 
 #%% Read ws file - Characterization
 base_period = 0.5
@@ -136,7 +168,7 @@ post_period = 1
 sweep_type = 'Characterization'
 
 cell = 1 # adjust based one how many cells were recorded
-for index, file_group in enumerate(grouped_files):
+for index, file_group in enumerate(accepted_keys):
     filelist = grouped_files[file_group]
     if len(filelist) == 2:
         file1 = loadDataFile(filename=filelist[0], format_string='double' )
@@ -191,7 +223,11 @@ for index, file_group in enumerate(grouped_files):
         v_data = np.array(dataset['Sweep_ws_Vm'][-2] + dataset['Sweep_ws_Vm'][-1])
         c_data = np.array(dataset['Sweep_ws_Currentinjection'][-2] + dataset['Sweep_ws_Currentinjection'][-1])
         rheo, wid_ave = Rheobase_AP_viewer(v_data, c_data, sampling_rate=sample_rate,height=h_value[index], celltype=c_type[index])
-        resting_vm, R, vmsag = Intrinsic_property_analyzer(v_data,c_data,sampling_rate=sample_rate, peak_height = h_value[index], celltype=c_type[index])
+        chosen_step = r_step[index] if index < len(r_step) else -200
+        resting_vm, R, vmsag = Intrinsic_property_analyzer(
+            v_data, c_data, sampling_rate=sample_rate,
+            peak_height=h_value[index], celltype=c_type[index],
+            selected_current_pA=chosen_step)
         fi = F_I_Curved(v_data, c_data, sampling_rate = sample_rate,height = h_value[index])       
         # --- APPEND TO DATASET ---
         # 1. First, define the dictionary just like you did
@@ -283,7 +319,11 @@ for index, file_group in enumerate(grouped_files):
         v_data = np.array(dataset['Sweep_ws_Vm'][-1])
         c_data = np.array(dataset['Sweep_ws_Currentinjection'][-1])
         rheo, wid_ave = Rheobase_AP_viewer(v_data, c_data, sampling_rate=sample_rate,height=h_value[index], celltype=c_type[index])
-        resting_vm, R, vmsag = Intrinsic_property_analyzer(v_data,c_data,sampling_rate=sample_rate, peak_height = h_value[index], celltype=c_type[index])
+        chosen_step = r_step[index] if index < len(r_step) else -200
+        resting_vm, R, vmsag = Intrinsic_property_analyzer(
+            v_data, c_data, sampling_rate=sample_rate,
+            peak_height=h_value[index], celltype=c_type[index],
+            selected_current_pA=chosen_step)
         fi = F_I_Curved(v_data, c_data, sampling_rate = sample_rate,height = h_value[index])
         
         # --- APPEND TO DATASET ---
@@ -336,7 +376,7 @@ for index, file_group in enumerate(grouped_files):
                 
         print(f'Cell {cell} has been processed.')
         cell = cell + 1
-
+print(len(c_type), len(h_value), len(r_step), len(grouped_files))
 
 #%% Read ws file - Optopatcher
 print('Select Optical Stimulation Files')
@@ -352,7 +392,7 @@ for filename in ws_file_path:
     grouped_files[n_id].append(filename)
 cell = 1
 c_type_id = []
-for index, file_group in enumerate(grouped_files):
+for index, file_group in enumerate(accepted_keys):
     filelist = grouped_files[file_group]
     for filename in filelist:
         file = loadDataFile(filename=filename, format_string='double' )
@@ -444,6 +484,18 @@ print('Select Wavesurfer Recording Files during Behaviors.')
 ws_file_path, _ = QFileDialog.getOpenFileNames(None, "Select File", rf"\\research-cifs.nyumc.org\Research\sippylab\Data\Mao-Ting Hsu\{m_name}\In vivo recording\Data", "H5 Files (*.h5);;All Files (*.*)")
 print('Select Bonsai Recording Path for Behavioral Analysis.')
 bonsai_path = QFileDialog.getExistingDirectory(None, "Select Directory", rf"\\research-cifs.nyumc.org\Research\sippylab\Data\Mao-Ting Hsu\{m_name}\In vivo recording\Bonsai")
+
+# --- NEW: Optional Bonsai format conversion ---
+convert_ans = input("Do you want to convert OLD-format Bonsai folders to NEW format? (YES/NO): ").strip().upper()
+if convert_ans == 'YES':
+    import os
+    for root, dirs, files in os.walk(bonsai_path):
+        if any(f in files for f in ('GoTone_StateTransitions.csv', 'StateTransitions.csv')):
+            convert_bonsai_session(root)
+    print("Bonsai conversion complete.")
+else:
+    print("Skipping Bonsai conversion.")
+# ----------------------------------------------
 
 sound_idx = {'GoNoGo':list(range(29,32,1)),
              'Whitenoise':list(range(15,19,1)),

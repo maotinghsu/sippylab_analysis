@@ -37,7 +37,7 @@ from sippylab_analysis.analysis_helpers import (
     dprime, mean_response_time,
     # intrinsic helpers
     _scalar, _compute_baseline_ap_rate, _parse_fi,
-    _recompute_fi_from_sweeps, pairwise_stats,
+    _recompute_fi_from_sweeps, kruskal_dunn_stats,
     ANALYSIS_WINDOWS, METRICS, METRIC_KEY_MAP, OUTCOME_SUFFIX,
 )
 from sippylab_analysis.analysis_plotting import (
@@ -45,7 +45,8 @@ from sippylab_analysis.analysis_plotting import (
     behavior_summary_plot, behavior_metric_plot,
     run_behavioral_characterization,
     scatter_with_mean, plot_fi_curve,
-    intrinsic_by_expertise_plot,          # <-- add this
+    intrinsic_by_expertise_plot,
+    plot_celltype_heatmaps,          # <-- add this
 )
 
 
@@ -72,7 +73,7 @@ baseline          = 1.0
 recording         = 2.0
 baseline_sec      = 1.0
 recording_sec     = 2.0
-lick_threshold    = 0.1
+lick_threshold    = 0.2
 min_ili_sec       = 0.05
 min_trials_per_cell = 5
 
@@ -132,12 +133,15 @@ COMPARISONS = [
         'color_a': 'black', 'color_b': 'red', 'lick_panel': False,
     },
     {
-        'kind': 'paired', 'name': 'Expert_Timeout_vs_CR',
-        'outcome_a': 'Timeout', 'outcome_b': 'CorrectRejection',
-        'metric_suffix_a': 'Timeout', 'metric_suffix_b': 'CR',
-        'label_a': 'Timeout', 'label_b': 'CorrectRejection',
-        'color_a': '#d62728', 'color_b': '#1f77b4', 'lick_panel': False,
-    },
+     'kind': 'paired', 'name': 'Expert_FalseAlarm_vs_CR',
+     'outcome_a': 'Timeout',            # storage key — unchanged
+     'outcome_b': 'CorrectRejection',
+     'metric_suffix_a': 'Timeout',      # storage suffix — unchanged
+     'metric_suffix_b': 'CR',
+     'label_a': 'False Alarm',          # display label — changed
+     'label_b': 'Correct Rejection',
+     'color_a': '#d62728', 'color_b': '#1f77b4', 'lick_panel': True,
+     },
 ]
 
 
@@ -274,7 +278,23 @@ for ctype in cell_types_final:
     celltype_savedir = os.path.join(analysis_folder, ctype)
     os.makedirs(celltype_savedir, exist_ok=True)
     df_ct = dataset_cells.loc[dataset_cells['Cell_type'] == ctype].copy()
-
+    # ---- Four-panel per-cell Vm heatmap, separated by expertise ----
+    for behav_cat in ['Naive', 'Expert']:
+        df_grp = df_ct.loc[df_ct['Behavior_Category'] == behav_cat].copy()
+        if df_grp.empty:
+            print(f"{ctype} | no {behav_cat} cells — skipping heatmap")
+            continue
+        plot_celltype_heatmaps(
+            df_grp, ctype,
+            group_label=behav_cat,
+            ws_fs=ws_fs, baseline_sec=baseline_sec,
+            recording_sec=recording_sec,
+            vm_xlim=vm_xlim, cmap='bwr', vmin=-15, vmax=15,
+            min_trials=min_trials_per_cell,
+            save_dir=celltype_savedir,
+            save_name_base=f'{ctype}_{behav_cat}_Vm_heatmaps_Hit_Miss_FA_CR',
+            preview=preview_figures, **SAVE_KW,
+        )
     for comp in COMPARISONS:
         if comp['kind'] == 'unpaired':
             outcome = comp['outcome']
@@ -320,7 +340,7 @@ for ctype in cell_types_final:
                                   'p_value': pvals}).to_csv(
                         os.path.join(
                             celltype_savedir,
-                            f'{ctype}_{ga}_vs_{gb}_{outcome}_perbin_pvalues.csv'),
+                            f'{ctype}_Expert_FalseAlarm_vs_{sx_b}_perbin_pvalues.csv'),
                         index=False)
 
             if n_a > 0 and n_b > 0:
@@ -360,6 +380,9 @@ for ctype in cell_types_final:
                     label_a=la, label_b=lb, color_a=ca, color_b=cb,
                     title=f'{ctype}: Expert {la} vs {lb}',
                     lick_panel=comp['lick_panel'],
+                    lick_outcomes=(oc_a, oc_b),                 # <-- add: ('Timeout', 'CorrectRejection')
+                    lick_labels=(f'{la} first lick',            # <-- add
+                                 f'{lb} first lick'),           # <-- add
                     ws_fs=ws_fs, baseline_sec=baseline_sec,
                     recording_sec=recording_sec,
                     vm_xlim=vm_xlim, vm_ylim=vm_ylim,
@@ -367,8 +390,8 @@ for ctype in cell_types_final:
                     lick_threshold=lick_threshold, min_ili_sec=min_ili_sec,
                     save_dir=celltype_savedir,
                     save_name_base=(
-                        f'{ctype}_Expert_{oc_a}_vs_{sx_b}_'
-                        f'Cells_{n_pair}_{oc_a}Trials_{t_a}_{sx_b}Trials_{t_b}'
+                        f'{ctype}_Expert_FalseAlarm_vs_{sx_b}_withFirstLickPSTH_'
+                        f'Cells_{n_pair}_FalseAlarmTrials_{t_a}_{sx_b}Trials_{t_b}'
                     ),
                     preview=preview_figures, **SAVE_KW,
                 )
@@ -377,7 +400,7 @@ for ctype in cell_types_final:
                                   'p_value': pvals}).to_csv(
                         os.path.join(
                             celltype_savedir,
-                            f'{ctype}_Expert_{oc_a}_vs_{sx_b}_perbin_pvalues.csv'),
+                            f'{ctype}_Expert_FalseAlarm_vs_{sx_b}_perbin_pvalues.csv'),
                         index=False)
 
             if n_pair >= 1:
@@ -388,7 +411,7 @@ for ctype in cell_types_final:
                         color_a=ca, color_b=cb,
                         save_dir=celltype_savedir,
                         save_name_base=(
-                            f'{ctype}_Expert_{oc_a}_vs_{sx_b}_'
+                            f'{ctype}_Expert_FalseAlarm_vs_{sx_b}_'
                             f'{file_tag}_Cells_{n_pair}'
                         ),
                         preview=preview_figures, **SAVE_KW,
@@ -486,6 +509,7 @@ for mouse in char_data['Mouse_ID'].dropna().unique():
         rheobase     = _scalar(row.get('Rheobase_pA'))
         sag          = _scalar(row.get('Voltage_Sag_mV'))
         ap_halfwidth = _scalar(row.get('AP_1_2_width_ms'))
+        membrane_res  = _scalar(row.get('Membrane_Resistance_MΩ'))   # <-- NEW
         fi_curve     = row.get('F-I_curve')
 
         baseline_ap_hz = _compute_baseline_ap_rate(
@@ -501,6 +525,7 @@ for mouse in char_data['Mouse_ID'].dropna().unique():
             'Rheobase_pA':     rheobase,
             'Voltage_Sag_mV':  sag,
             'AP_halfwidth_ms': ap_halfwidth,
+            'Membrane_Res_MOhm': membrane_res,        # <-- NEW
             'Baseline_AP_Hz':  baseline_ap_hz,
             'FI_curve':        fi_curve,
         })
@@ -564,7 +589,17 @@ intrinsic_by_expertise_plot(
     preview=preview_figures, **SAVE_KW,
 )
 
-
+# ---- Membrane Resistance ----
+intrinsic_by_expertise_plot(
+    df_intr, metric_col='Membrane_Res_MOhm',
+    ylabel='Membrane Resistance (MΩ)',
+    title='Membrane Resistance — Naïve vs Expert',
+    celltype_order=CELLTYPE_ORDER,
+    celltype_color=CELLTYPE_COLOR,
+    save_dir=expertise_savedir,
+    save_name_base='MembraneResistance_NaiveVsExpert',
+    preview=preview_figures, **SAVE_KW,
+)
 
 # Helper: extract per-group value arrays
 def group_vals(col):
@@ -636,11 +671,20 @@ scatter_with_mean(ax, group_vals('AP_halfwidth_ms'),
 save_figure_multi(fig, intr_savedir, 'AP_halfwidth', **SAVE_KW)
 if preview_figures: plt.show(block=True)
 plt.close(fig)
-
+# ---- Membrane Resistance ----
+fig, ax = plt.subplots(figsize=(4, 6), constrained_layout=True)
+scatter_with_mean(ax, group_vals('Membrane_Res_MOhm'),
+                  ylabel='Membrane Resistance (MΩ)',
+                  title='Membrane Resistance',
+                  celltype_order=CELLTYPE_ORDER,
+                  celltype_color=CELLTYPE_COLOR)
+save_figure_multi(fig, intr_savedir, 'MembraneResistance', **SAVE_KW)
+if preview_figures: plt.show(block=True)
+plt.close(fig)
 # ---- Save intrinsic summary table ----
 intr_cols = ['Mouse_ID', 'Cell_counter', 'Cell_type_raw', 'Cell_type',
              'Resting_Vm_mV', 'Rheobase_pA', 'Voltage_Sag_mV',
-             'AP_halfwidth_ms', 'Baseline_AP_Hz']
+             'AP_halfwidth_ms', 'Membrane_Res_MOhm', 'Baseline_AP_Hz']   # <-- added
 intr_csv = os.path.join(intr_savedir, 'intrinsic_characterization_summary.csv')
 df_intr[intr_cols].to_csv(intr_csv, index=False)
 

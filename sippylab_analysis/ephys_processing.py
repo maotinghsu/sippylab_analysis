@@ -421,28 +421,43 @@ def Rheobase_AP_viewer(v_data, c_data, sampling_rate=20000, height=-15, celltype
     return rheo, wid_ave
 
 
-def Intrinsic_property_analyzer(v_data,c_data,sampling_rate=20000, peak_height = 0, celltype='MSN'):
+def Intrinsic_property_analyzer(v_data, c_data, sampling_rate=20000, peak_height=0,
+                                celltype='MSN', selected_current_pA=-200):
     if celltype == 'CIN':
         v_cleaned, peaks, thresh_idx, trough_idx = remove_aps_and_interpolate_legacy(
-            v_data=v_data, 
-            sampling_rate=20000, 
-            peak_height=peak_height, 
-            dvdt_threshold=20
-        )
+            v_data=v_data, sampling_rate=20000,
+            peak_height=peak_height, dvdt_threshold=20)
         v_data = v_cleaned
-    # Calculate intrinsic property
-    base = 0.5 # seconds
-    pulse = 0.5 # seconds
-    A = -200 * 10e-13 # from pA to A
-    # calculate RMP
-    vm_diff = np.mean(v_data[0:int(base*sampling_rate)]) - np.mean(v_data[int(base*sampling_rate):int((base+pulse)*sampling_rate)])
-    vm_diff_to_V = vm_diff * 10e-4 # To volts
+
+    base = 0.5     # seconds
+    pulse = 0.5    # seconds
+
+    # --- Locate the chosen hyperpolarizing step in the concatenated trace ---
+    c_data = np.round(c_data).astype(int)
+    step_indices = np.where(c_data == selected_current_pA)[0]
+    if len(step_indices) == 0:
+        print(f"⚠️ No samples found at {selected_current_pA} pA. "
+              f"Falling back to -200 pA.")
+        selected_current_pA = -200
+        step_indices = np.where(c_data == selected_current_pA)[0]
+
+    step_start = step_indices[0]
+    baseline_start = step_start - int(base * sampling_rate)
+    step_end = step_start + int(pulse * sampling_rate)
+
+    A = selected_current_pA * 10e-13   # pA -> A  (same scaling convention as original)
+
+    # calculate RMP / resistance from the chosen step
+    vm_diff = (np.mean(v_data[baseline_start:step_start])
+               - np.mean(v_data[step_start:step_end]))
+    vm_diff_to_V = vm_diff * 10e-4
     a_diff = 0 - A
-    R = (vm_diff_to_V/a_diff) * 10e-7 # MOmns
-    resting_vm= np.mean(v_data[0:int(base*sampling_rate)])
+    R = (vm_diff_to_V / a_diff) * 10e-7   # MOhms
+    resting_vm = np.mean(v_data[baseline_start:step_start])
+
     vmrange = 0.1
-    last_vm = v_data[int((base+pulse)*sampling_rate)]
-    ini_vm = np.min(v_data[int(base*sampling_rate):int((vmrange+base)*sampling_rate)+1])
+    last_vm = v_data[step_end]
+    ini_vm = np.min(v_data[step_start:step_start + int(vmrange * sampling_rate) + 1])
     vmsag = ini_vm - last_vm
     return resting_vm, R, vmsag
 

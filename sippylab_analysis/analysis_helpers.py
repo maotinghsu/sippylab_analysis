@@ -87,7 +87,7 @@ def save_figure_multi(fig, save_dir, save_name_base,
         return
     if save_svg:
         fig.savefig(os.path.join(save_dir, f"{save_name_base}.svg"),
-                    format='svg', transparent=True)
+                    format='svg', transparent=True, dpi=png_dpi)   # <-- add dpi
     if save_png:
         fig.savefig(os.path.join(save_dir, f"{save_name_base}.png"),
                     format='png', dpi=png_dpi, transparent=True)
@@ -520,21 +520,70 @@ def _recompute_fi_from_sweeps(char_row, fs, baseline_sec=0.5):
     return np.array(currents)[order], np.array(rates)[order]
 
 
-def pairwise_stats(groups_dict, celltype_order):
+from scipy.stats import kruskal
+
+def kruskal_dunn_stats(groups_dict, p_adjust='bonferroni'):
     """
-    All pairwise Mann-Whitney U tests between groups in groups_dict.
+    Kruskal-Wallis omnibus test + Dunn's post-hoc for >2 groups.
 
     Parameters
     ----------
-    groups_dict : dict {label: np.ndarray}
-    celltype_order : list[str]
-        Determines which pairs are tested (only labels present in both
-        groups_dict and celltype_order).
+    groups_dict : dict {label: 1D array of values}
+        One entry per group (e.g. {'D1': arr, 'D2': arr, 'CIN': arr}).
+    p_adjust : str
+        Multiple-comparison correction for Dunn's test
+        ('bonferroni', 'holm', 'fdr_bh', etc.).
 
     Returns
     -------
-    list of (labelA, labelB, p, star) tuples
+    kw_stat : float        Kruskal-Wallis H statistic (np.nan if not computable)
+    kw_p : float           Kruskal-Wallis omnibus p-value
+    dunn_results : list of (labelA, labelB, p_adj, stars) tuples
+                           Pairwise Dunn p-values (only if KW has >=2 groups
+                           with >=2 samples each); empty list otherwise.
     """
+    import scikit_posthocs as sp
+    import pandas as pd
+
+    # Keep only groups with at least 2 non-nan values
+    clean = {k: np.asarray(v)[~np.isnan(np.asarray(v))]
+             for k, v in groups_dict.items()}
+    clean = {k: v for k, v in clean.items() if len(v) >= 2}
+    labels = list(clean.keys())
+
+    if len(labels) < 2:
+        return np.nan, np.nan, []
+
+    # --- Kruskal-Wallis omnibus ---
+    try:
+        kw_stat, kw_p = kruskal(*[clean[k] for k in labels])
+    except ValueError:
+        return np.nan, np.nan, []
+
+    # --- Dunn's post-hoc (long-format input) ---
+    values, group_labels = [], []
+    for k in labels:
+        values.extend(clean[k].tolist())
+        group_labels.extend([k] * len(clean[k]))
+    long_df = pd.DataFrame({'value': values, 'group': group_labels})
+
+    dunn = sp.posthoc_dunn(long_df, val_col='value', group_col='group',
+                           p_adjust=p_adjust)
+
+    dunn_results = []
+    from itertools import combinations
+    for la, lb in combinations(labels, 2):
+        p = dunn.loc[la, lb]
+        dunn_results.append((la, lb, p, stars_from_p(p)))
+
+    return kw_stat, kw_p, dunn_results
+def pairwise_stats(groups_dict, celltype_order):
+    """All pairwise Mann-Whitney U tests between groups present in
+    celltype_order. Returns list of (labelA, labelB, p, stars).
+
+    Kept for backward compatibility with analysis_plotting.scatter_with_mean
+    / _draw_brackets, which import this name. For >2-group omnibus testing
+    use kruskal_dunn_stats instead."""
     from itertools import combinations
     results = []
     labels = [l for l in celltype_order if l in groups_dict]
