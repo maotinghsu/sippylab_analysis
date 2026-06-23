@@ -7,13 +7,29 @@ defs) by the earlier audit. Logic transcribed from the audit; verify once agains
 your original analysis loop before trusting downstream numbers.
 """
 import numpy as np
+import pandas as pd
 from .config import (CAM0_FS, WS_FS, MOVEMENT_THRESHOLD_Z, MOVEMENT_MIN_ITI_SEC,
                      MOVEMENT_BASELINE_SEC, MOVEMENT_BASELINE_THRESHOLD,
                      SOUND_PRE_EXCLUSION_SEC, SOUND_POST_EXCLUSION_SEC)
 
+# --- pupil eye-closed detection knobs ----------------------------------------
+# A frame is "eye closed" when fewer than PUPIL_MIN_OPEN_POINTS of the 4 pupil
+# points have likelihood >= PUPIL_CLOSE_P, sustained for >= PUPIL_CLOSE_MIN_FRAMES
+# consecutive frames. Defaults match those validated in whisker_dlc/blinkcheck.
+PUPIL_PARTS = ('Pupil_up', 'Pupil_down', 'Pupil_left', 'Pupil_right')
+PUPIL_CLOSE_P = 0.25
+PUPIL_MIN_OPEN_POINTS = 3
+PUPIL_CLOSE_MIN_FRAMES = 2
 
-def compute_whisker_kinematics(df_dlc, bodypart='Whisker_1', fs=CAM0_FS):
-    """Frame-to-frame distance + Z-score for a bodypart."""
+
+def compute_bodypart_kinematics(df_dlc, bodypart, fs=CAM0_FS):
+    """Per-frame distance moved + Z-score for one bodypart.
+
+    Returns a DataFrame with columns x, y, likelihood, dt, dx, dy,
+    ``distance (pixels)``, ``Z-score_Distance``. Works for any bodypart (whisker,
+    face landmark, single pupil point); the z-score is computed across the whole
+    sweep.
+    """
     shuffle_name = df_dlc.columns[0][0]
     w1 = df_dlc[shuffle_name][bodypart].copy()
     w1['dt'] = 1 / fs
@@ -24,6 +40,98 @@ def compute_whisker_kinematics(df_dlc, bodypart='Whisker_1', fs=CAM0_FS):
     std_dist = w1['distance (pixels)'].std(ddof=0)
     w1['Z-score_Distance'] = ((w1['distance (pixels)'] - mean_dist) / std_dist).fillna(0)
     return w1
+
+
+def compute_whisker_kinematics(df_dlc, bodypart='Whisker_1', fs=CAM0_FS):
+    """Frame-to-frame distance + Z-score for a bodypart (thin wrapper)."""
+    return compute_bodypart_kinematics(df_dlc, bodypart, fs)
+
+
+def _min_run(mask, min_len):
+    """Zero out True-runs shorter than ``min_len`` in a boolean array."""
+    m = np.asarray(mask, dtype=bool).copy()
+    if min_len <= 1 or m.size == 0:
+        return m
+    i, n = 0, len(m)
+    while i < n:
+        if m[i]:
+            j = i
+            while j < n and m[j]:
+                j += 1
+            if j - i < min_len:
+                m[i:j] = False
+            i = j
+        else:
+            i += 1
+    return m
+
+
+def compute_pupil_diameter(df_dlc, parts=PUPIL_PARTS, fs=CAM0_FS,
+                           p_thresh=PUPIL_CLOSE_P, min_open=PUPIL_MIN_OPEN_POINTS,
+                           min_close_frames=PUPIL_CLOSE_MIN_FRAMES):
+    """Per-frame pupil diameter + ``eye_closed`` mask + diameter-change Z-score.
+
+    Pupil geometry: vertical (Pupil_up<->Pupil_down) + horizontal (Pupil_left<->
+    Pupil_right) diameters; ``diameter`` is their mean. ``eye_closed`` is derived
+    from the pupil-point likelihoods (consensus across points + minimum duration,
+    so single-frame dropouts aren't called blinks). ``diameter`` is set to NaN on
+    closed frames so downstream stats automatically exclude them.
+
+    ``Z-score_DiameterChange`` is the z-score of |diff(diameter)| computed over
+    open-eye frames only — the analogue of Z-score_Distance for whisker/face;
+    use it with ``detect_movement_onsets`` to find spontaneous pupil-change events.
+
+    Returns a DataFrame indexed by camera frame with:
+        x_*, y_*, lik_* (per pupil point), pupil_v, pupil_h, diameter,
+        eye_closed, distance (pixels), Z-score_DiameterChange.
+    """
+    shuffle = df_dlc.columns[0][0]
+    present = [p for p in parts if p in df_dlc[shuffle].columns.get_level_values(0)]
+    if len(present) < 2:
+        raise ValueError(f"need at least 2 pupil points; found {present}")
+
+    out = pd.DataFrame(index=df_dlc.index)
+    for p in present:
+        out[f"x_{p}"] = df_dlc[(shuffle, p, 'x')]
+        out[f"y_{p}"] = df_dlc[(shuffle, p, 'y')]
+        out[f"lik_{p}"] = df_dlc[(shuffle, p, 'likelihood')]
+
+    def _diam(a, b, axis):
+        if a in present and b in present:
+            return np.sqrt((out[f"x_{a}"] - out[f"x_{b}"])**2 +
+                           (out[f"y_{a}"] - out[f"y_{b}"])**2)
+        return np.full(len(out), np.nan)
+    out['pupil_v'] = _diam('Pupil_up',   'Pupil_down', 'v')
+    out['pupil_h'] = _diam('Pupil_left', 'Pupil_right','h')
+    # diameter = mean of whichever axes are available
+    diam_cols = [c for c in ('pupil_v', 'pupil_h') if not np.all(np.isnan(out[c]))]
+    out['diameter'] = out[diam_cols].mean(axis=1) if diam_cols else np.nan
+
+    # eye_closed: how many pupil points cleared p_thresh on each frame
+    liks = out[[f"lik_{p}" for p in present]].to_numpy()
+    n_visible = (liks >= p_thresh).sum(axis=1)
+    closed_raw = n_visible < min_open
+    out['eye_closed'] = _min_run(closed_raw, min_close_frames)
+    out.loc[out['eye_closed'], 'diameter'] = np.nan
+    out.loc[out['eye_closed'], 'pupil_v'] = np.nan
+    out.loc[out['eye_closed'], 'pupil_h'] = np.nan
+
+    # Z-score of |Δdiameter| over open-eye frames; mirrors Z-score_Distance.
+    dchange = out['diameter'].diff().abs()
+    out['distance (pixels)'] = dchange.fillna(0)   # same column name -> reusable detector
+    open_d = dchange[~out['eye_closed']]
+    mean_d = open_d.mean()
+    std_d = open_d.std(ddof=0)
+    if std_d and np.isfinite(std_d) and std_d > 0:
+        z = (dchange - mean_d) / std_d
+    else:
+        z = pd.Series(0.0, index=dchange.index)
+    # closed frames don't get to fire spontaneous events
+    z = z.where(~out['eye_closed'], other=0.0)
+    out['Z-score_DiameterChange'] = z.fillna(0)
+    # alias so detect_movement_onsets works with its default datatype name
+    out['Z-score_Distance'] = out['Z-score_DiameterChange']
+    return out
 
 
 def detect_movement_onsets(data, threshold=MOVEMENT_THRESHOLD_Z, datatype='Z-score_Distance',

@@ -17,8 +17,20 @@ from .ephys_processing import (remove_aps_and_interpolate, remove_aps_and_interp
 from .behavior_alignment import (Datanormalizer, normalize_epoch_data, process_behavior_and_ephys,
                                  extract_trial_epochs, extract_whitenoise_epochs,
                                  align_to_first_response_lick, align_gostate_behavior)
-from .dlc_kinematics import (compute_whisker_kinematics, detect_movement_onsets,
-                             filter_spontaneous_movements)
+from .dlc_kinematics import (compute_whisker_kinematics, compute_bodypart_kinematics,
+                             compute_pupil_diameter,
+                             detect_movement_onsets, filter_spontaneous_movements,
+                             PUPIL_PARTS, PUPIL_CLOSE_P, PUPIL_MIN_OPEN_POINTS,
+                             PUPIL_CLOSE_MIN_FRAMES)
+from .pupil_face_analysis import (pupil_tone_aligned_epochs,
+                                  spontaneous_pupil_events,
+                                  spontaneous_movement_events,
+                                  analyze_dlc_sweep)
+try:
+    from .pupil_face_qc import (qc_preview_dlc_sweep, DLCQCRunner)
+except Exception as _e:   # PyQt5/pyqtgraph might not be importable
+    qc_preview_dlc_sweep = None
+    DLCQCRunner = None
 from .lfp_spectral import (bandpass_filter_lfp, calculate_welch_psd, calculate_raw_fft,
                            compute_paper_bandpower, compute_band_power)
 from .plotting import classify_expertise, get_mean_sem_n, safe_sem, dataplotting

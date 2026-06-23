@@ -452,6 +452,104 @@ print(f"Cells after whitelist filter: {len(dataset_cells_filtered)}")
 
 
 # =========================================================
+# SECTION 2.5 — DLC QC + PUPIL / FACE_2 / WHISKER_1 ANALYSIS
+# Per-cell preview-then-analyze using the whisker_dlc good-tracking files.
+# - Asks "Preview cell N?" once per cell; saying NO silences future asks
+#   for the rest of this session (runner.reset() re-enables it).
+# - For each cell: locates the GoNoGo good-tracking .h5, builds sound_ws_indices
+#   and a behavior overlay DataFrame from Bonsai_StateTransitions, and calls
+#   DLCQCRunner.analyze (which optionally previews then runs analyze_dlc_sweep).
+# - Results land in `dlc_results[(mouse, cell)]` -> the full analyze_dlc_sweep
+#   dict (pupil_df, tone_aligned_pupil, *_spont_ws_indices, ...).
+# =========================================================
+#%%
+import glob as _glob
+from sippylab_analysis import DLCQCRunner
+from sippylab_analysis.io_utils import decode_data
+
+# Where the whisker_dlc good-tracking .h5 files live. The QC pipeline writes
+# them under <root>/<mouse>_GoodTracking/<mouse>_cell<N>_<SweepType>_<video>.h5.
+# Edit this for your machine / treatment group as needed.
+DLC_GOODTRACK_ROOT = (
+    r"\\research-cifs.nyumc.org\Research\sippylab\sippyt01labspace"
+    r"\Individual Folders\Mao-Ting\Go_NoGo\Metadata\NoTreatment"
+)
+DLC_TARGET_SWEEP = 'GoNoGo'
+
+def _find_dlc_h5(mouse, cell, sweep_type=DLC_TARGET_SWEEP, root=DLC_GOODTRACK_ROOT):
+    """Locate the whisker_dlc good-tracking .h5 for one cell.
+
+    Tries the new naming (sweep_type embedded) first, then the old naming
+    (cell only). Returns None if nothing matches.
+    """
+    cand = _glob.glob(os.path.join(root, f"{mouse}_GoodTracking",
+                                   f"{mouse}_cell{int(cell)}_{sweep_type}_*.h5"))
+    if cand:
+        return cand[0]
+    cand = _glob.glob(os.path.join(root, f"{mouse}_GoodTracking",
+                                   f"{mouse}_cell{int(cell)}_*.h5"))
+    return cand[0] if cand else None
+
+
+dlc_results = {}                          # (mouse, cell) -> analyze_dlc_sweep dict
+runner = DLCQCRunner()                    # asks-once-then-quiet per session
+
+for _, _cell_row in dataset_cells_filtered.iterrows():
+    _mouse = str(_cell_row['Mouse_ID'])
+    _cell = int(_cell_row['Cell_counter'])
+    _label = f"{_mouse} cell {_cell}"
+
+    _dlc_h5 = _find_dlc_h5(_mouse, _cell)
+    if not _dlc_h5:
+        print(f"  - {_label}: no DLC h5 found under {DLC_GOODTRACK_ROOT}, skip")
+        continue
+
+    # Find the GoNoGo sweep + Bonsai state transitions for this cell.
+    _sweep_data = final_master_dataset[
+        (final_master_dataset['Mouse_ID'].astype(str) == _mouse) &
+        (final_master_dataset['Cell_counter'] == _cell) &
+        (final_master_dataset['Sweep_type'] == DLC_TARGET_SWEEP)
+    ]
+    if _sweep_data.empty:
+        print(f"  - {_label}: no {DLC_TARGET_SWEEP} sweep in master dataset, skip")
+        continue
+    _sweep_row = _sweep_data.iloc[0]
+
+    # Build sound_ws_indices (tone-event Wavesurfer samples) and behavior_df
+    # (state_id column) from this sweep's Bonsai state transitions. Same logic
+    # the existing Whisker_1 block uses; behavior_df adds Hit / FalseAlarm /
+    # etc. for the QC overlay.
+    _sound_ws_indices = []
+    _behavior_df = None
+    if _sweep_row['Bonsai_StateTransitions'] is not None:
+        _bonsai = _sweep_row['Bonsai_StateTransitions'][0]
+        _bonsai['Id'] = decode_data(_bonsai['Id'])
+        _bon_pd = pd.DataFrame(_bonsai)
+        _tones = _bon_pd[_bon_pd['Id'].isin(['Go', 'NoGo', 'CatchTrial', 'Tone'])]
+        _sound_ws_indices = _tones['Wavesurfer'].dropna().astype(float).values.tolist()
+        # full state transitions for the QC overlay (Go/NoGo/CatchGo + Hit/FalseAlarm)
+        _behavior_df = (
+            _bon_pd[['Wavesurfer', 'Id']]
+            .rename(columns={'Id': 'state_id'})
+            .dropna(subset=['Wavesurfer'])
+        )
+
+    _df_dlc = pd.read_hdf(_dlc_h5)
+    _res = runner.analyze(
+        _df_dlc, _sound_ws_indices,
+        behavior_df=_behavior_df, cell_id=_label,
+    )
+    dlc_results[(_mouse, _cell)] = _res
+    print(f"  - {_label}: pupil_spont={len(_res['pupil_spont_ws_indices'])}  "
+          f"face2_spont={len(_res['face_spont_ws_indices'])}  "
+          f"whisker_spont={len(_res['whisker_spont_ws_indices'])}  "
+          f"tone_epochs={len(_res['tone_aligned_pupil'])}")
+
+print(f"DLC analysis complete: {len(dlc_results)} cell(s)")
+del _glob
+
+
+# =========================================================
 # STANDALONE BEHAVIORAL CHARACTERIZATION  (panels D–F)
 # Runs after Go/NoGo analysis.
 # Uses included_keys built from dataset_cells — same whitelist
