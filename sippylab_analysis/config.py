@@ -41,4 +41,14 @@ SOUND_PRE_EXCLUSION_SEC = 0.3
 SOUND_POST_EXCLUSION_SEC = 1.0
 
 VALID_TONE_STATES = {'Go', 'NoGo', 'CatchGo', 'CatchTrial', 'Hit', 'Timeout', 'Tone'}
-UNWANTED_STATES = ['ManualReward', 'FalseAlarm', 'ITIProlonged', 'Joystick', 'Annotation']
+# Non-trial state-transition rows that must be filtered out before downstream
+# analysis. `Lick` was added 2026-06-23 — the newer Python acquisition
+# (maotinghsu/gonogo_task) writes an explicit `Lick` row to
+# GoTone_StateTransitions.csv at EVERY detected lick (ITI loop, Go window, NoGo
+# window), so left in they badly pollute trial grouping / alignment.
+# `ITIProlonged` is kept for older Bonsai data; the new acquisition no longer
+# emits it (the causing lick is captured by a `Lick` row instead). FalseAlarm is
+# here for callers that treated it as 'unwanted'; if you need FalseAlarm trials,
+# build a custom allowlist instead — see TRIAL_STATES in behavior_alignment.py.
+UNWANTED_STATES = ['ManualReward', 'FalseAlarm', 'ITIProlonged', 'Joystick',
+                   'Annotation', 'Lick']

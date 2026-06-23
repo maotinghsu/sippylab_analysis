@@ -178,6 +178,27 @@ Behavior events from `behavior_df` are drawn on every panel:
   and new Bonsai formats by calling `normalize_bonsai_dataframe` first. Don't
   branch on Bonsai format in caller code; let this function handle it.
 
+### State filtering — `Lick` rows (new acquisition)
+- The newer **Python** acquisition (`maotinghsu/gonogo_task`, the port of the
+  `2p_GoTone_modifiedLickTask` Bonsai workflow) writes an explicit **`Lick`**
+  state row to `GoTone_StateTransitions.csv` at *every* detected lick (from the
+  ITI loop, the Go response window, and the NoGo response window). These are
+  sensor events, NOT trial outcomes — they MUST be filtered out before trial
+  grouping / alignment or they corrupt iloc-based stimulus/outcome indexing.
+- Filtered in three places (all updated 2026-06-23): `config.UNWANTED_STATES`,
+  the two local drop-lists in `behavior_alignment.py`
+  (`align_gostate_behavior` line ~115 and `process_behavior_and_ephys` line
+  ~466), and the SECTION 2.5 QC-overlay drop-list in `run_analysis.py`.
+- That same acquisition **no longer emits `ITIProlonged`** (the lick that caused
+  prolongation is captured by a `Lick` row); `ITIProlonged` is kept in the
+  filters anyway for backward-compat with older Bonsai data — harmless no-op on
+  new data. There is **no `Blink` state** in `gonogo_task` — don't filter it.
+- Canonical state_id set (from gonogo_task): `ITI, Lick, Go, NoGo, CatchGo,
+  CatchNoGo, Hit, Miss, CorrectRejection, FalseAlarm, CatchHit, CatchMiss,
+  Penalty, ManualReward, PostSessionCapture`. New `state_id` values are safe
+  (consumers use whitelists / `.get(...,grey)`), but new NON-trial sensor rows
+  like `Lick` need adding to the drop-lists above.
+
 ### Misc
 - The `dlc_kinematics.py` originals (per `README.md`) were lifted from inline
   procedural code, not clean function defs. The newly added pupil + generic-

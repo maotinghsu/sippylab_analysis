@@ -111,8 +111,12 @@ def process_behavior_and_ephys(chara_data, cell, sampling_rate, time_to_skip=0, 
     else:
         falserate = np.nan
 
-    # Filter Bonsai States
-    mask = (gostate_pd['state_id'] != 'ManualReward') & (gostate_pd['state_id'] != 'ITIProlonged')
+    # Filter out non-trial state rows. `Lick` is written at every detected lick
+    # by the newer Python acquisition (maotinghsu/gonogo_task) and must be
+    # dropped before the trial-grouping logic below. `ITIProlonged` is kept for
+    # older Bonsai data (the new acquisition no longer emits it).
+    _drop = {'ManualReward', 'ITIProlonged', 'Lick'}
+    mask = ~gostate_pd['state_id'].isin(_drop)
     gostate_filtered = gostate_pd[mask].dropna().reset_index(drop=True)
     
     gonogo_df = gostate_filtered.loc[gostate_filtered['state_id'].isin(['Go', 'NoGo', 'CatchGo'])].reset_index(drop=True)
@@ -462,8 +466,10 @@ def align_gostate_behavior(folders, file_sound, csvname, sample_rate, sounds, ca
     b_state = pd.read_csv(os.path.join(folders, csvname), engine='pyarrow')
     b_state = normalize_bonsai_dataframe(b_state)  # <-- unifies OLD and NEW Bonsai formats
     
-    # Filter out unwanted events using the new column headers
-    unwanted_states = ['ManualReward', 'FalseAlarm', 'ITIProlonged']
+    # Filter out unwanted events using the new column headers. `Lick` is written
+    # at every detected lick by the newer Python acquisition
+    # (maotinghsu/gonogo_task) and must be dropped too.
+    unwanted_states = ['ManualReward', 'FalseAlarm', 'ITIProlonged', 'Lick']
     
     # Use pandas to keep only states NOT in the unwanted list
     df_filtered = b_state[~b_state['state_id'].isin(unwanted_states)]

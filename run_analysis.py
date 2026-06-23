@@ -527,12 +527,18 @@ for _, _cell_row in dataset_cells_filtered.iterrows():
         _bon_pd = pd.DataFrame(_bonsai)
         _tones = _bon_pd[_bon_pd['Id'].isin(['Go', 'NoGo', 'CatchTrial', 'Tone'])]
         _sound_ws_indices = _tones['Wavesurfer'].dropna().astype(float).values.tolist()
-        # full state transitions for the QC overlay (Go/NoGo/CatchGo + Hit/FalseAlarm)
+        # State transitions for the QC overlay. Drop the explicit `Lick` rows
+        # the newer Python acquisition (maotinghsu/gonogo_task) writes at every
+        # detected lick, plus the long-standing non-trial rows, so the overlay
+        # shows only real trial events.
+        _drop_states = {'Lick', 'ManualReward', 'ITIProlonged',
+                        'Joystick', 'Annotation'}
         _behavior_df = (
             _bon_pd[['Wavesurfer', 'Id']]
             .rename(columns={'Id': 'state_id'})
             .dropna(subset=['Wavesurfer'])
         )
+        _behavior_df = _behavior_df[~_behavior_df['state_id'].isin(_drop_states)]
 
     _df_dlc = pd.read_hdf(_dlc_h5)
     _res = runner.analyze(
