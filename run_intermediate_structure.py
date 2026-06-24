@@ -10,6 +10,7 @@ Bonsai: align_gostate_behavior now normalizes OLD and NEW formats automatically,
 so this single script ingests both Bonsai versions.
 """
 import os
+import re
 import numpy as np
 import pandas as pd
 import datetime
@@ -36,6 +37,25 @@ parser.add_argument('--d2_threshold', type=float, default=5.0,
                     help="vm_diff (mV) above which an MSN is typed D2, else D1")
 args, _ = parser.parse_known_args()
 OPTOPATCH_D2_THRESHOLD_MV = args.d2_threshold
+
+
+def _ws_order(path):
+    """Chronological sort key for a WaveSurfer filename.
+
+    Filenames look like ``MTH098_2_0038.h5`` or ``MTH098_3_0001-0030.h5``.
+    Order primarily by the cell number (``split('_')[1]`` -> 2, 3, ...) and
+    secondarily by the sweep number; for a range name use the START of the
+    range (``'0001-0030'`` -> 1). This reproduces acquisition order
+    (``_2_`` before ``_3_``; ``0038`` before ``0039``; ``0001-0030`` before
+    ``0031-0035``) and, unlike file creation time, is immune to copies/moves
+    that reset the filesystem timestamp.
+    """
+    parts = os.path.basename(path).split('_')
+    cell = int(parts[1])
+    sweep = int(os.path.splitext(parts[2])[0].split('-')[0])
+    return (cell, sweep)
+
+
 # ===========================================================================
 # >>> PASTE YOUR INGESTION LOOP HERE <<<
 # It is the PROCEDURAL part of Intermediate_structure_v2_06032026.py
@@ -77,6 +97,7 @@ for keys in key_list:
 #%% Pre-check
 print('Select Intrinsic Property Test Files')
 ws_file_path, _ = QFileDialog.getOpenFileNames(None, "Select Intrinsic Property Test File", rf"\\research-cifs.nyumc.org\Research\sippylab\Data\Mao-Ting Hsu\{m_name}\In vivo recording\Data", "H5 Files (*.h5);;All Files (*.*)")
+ws_file_path = sorted(ws_file_path, key=_ws_order)   # acquisition order, not dialog order
 print(f"Selected file {ws_file_path}")
 base_period = 0.5
 inject_period = 0.5
@@ -381,6 +402,7 @@ print(len(c_type), len(h_value), len(r_step), len(grouped_files))
 #%% Read ws file - Optopatcher
 print('Select Optical Stimulation Files')
 ws_file_path, _ = QFileDialog.getOpenFileNames(None, "Select File", rf"\\research-cifs.nyumc.org\Research\sippylab\Data\Mao-Ting Hsu\{m_name}\In vivo recording\Data", "H5 Files (*.h5);;All Files (*.*)")
+ws_file_path = sorted(ws_file_path, key=_ws_order)   # acquisition order, not dialog order
 print(f"Selected file {ws_file_path}")
 sweep_type = 'Optopatch'
 # find a grouped files with the same Neurons ID
@@ -482,6 +504,7 @@ for index, file_group in enumerate(accepted_keys):
 #%% Read ws file - Sound
 print('Select Wavesurfer Recording Files during Behaviors.')
 ws_file_path, _ = QFileDialog.getOpenFileNames(None, "Select File", rf"\\research-cifs.nyumc.org\Research\sippylab\Data\Mao-Ting Hsu\{m_name}\In vivo recording\Data", "H5 Files (*.h5);;All Files (*.*)")
+ws_file_path = sorted(ws_file_path, key=_ws_order)   # acquisition order, not dialog order
 print('Select Bonsai Recording Path for Behavioral Analysis.')
 bonsai_path = QFileDialog.getExistingDirectory(None, "Select Directory", rf"\\research-cifs.nyumc.org\Research\sippylab\Data\Mao-Ting Hsu\{m_name}\In vivo recording\Bonsai")
 
@@ -519,9 +542,26 @@ for item in base_folder.rglob('*'):
 for folder in videos_by_folder:
     videos_by_folder[folder].sort(key=camera_sort_priority)
 
-# 5. NEW: Sort the dictionary itself by the folder paths!
-# sorted(dict.items()) organizes the dictionary alphabetically by its keys (the folder paths)
-videos_by_folder = dict(sorted(videos_by_folder.items()))
+# 5. Sort the dictionary CHRONOLOGICALLY by the timestamp embedded in each
+# folder name (e.g. ...\2026-03-18T16_04_15\...), NOT alphabetically by path.
+# Alphabetical path order can disagree with recording order; chronological order
+# keeps the folders aligned with the time-ordered WaveSurfer files paired below.
+_TS_RE = re.compile(r'(\d{4})-(\d{2})-(\d{2})[T_](\d{2})[_:-](\d{2})[_:-](\d{2})')
+
+def _folder_timestamp(folder_path, videos):
+    """Timestamp key for a folder. Prefer the stamp in the folder name; fall back
+    to the Camera0 video filename inside it (e.g. 'Camera0_2026-03-18T16_04_15');
+    if neither has one, sort it last by path so this never raises."""
+    candidates = [os.path.basename(os.path.normpath(folder_path))]
+    candidates += [os.path.basename(v) for v in videos]
+    for text in candidates:
+        m = _TS_RE.search(text)
+        if m:
+            return (0, datetime.datetime(*map(int, m.groups())))
+    return (1, os.path.basename(os.path.normpath(folder_path)))
+
+videos_by_folder = dict(sorted(videos_by_folder.items(),
+                               key=lambda kv: _folder_timestamp(kv[0], kv[1])))
 
                 
 # check the cell order
