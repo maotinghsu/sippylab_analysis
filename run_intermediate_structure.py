@@ -397,7 +397,6 @@ for index, file_group in enumerate(accepted_keys):
                 
         print(f'Cell {cell} has been processed.')
         cell = cell + 1
-print(len(c_type), len(h_value), len(r_step), len(grouped_files))
 
 #%% Read ws file - Optopatcher
 print('Select Optical Stimulation Files')
