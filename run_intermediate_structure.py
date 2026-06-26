@@ -56,6 +56,40 @@ def _ws_order(path):
     return (cell, sweep)
 
 
+def check_camera_frame_rate(cam_df, expected_hz, label, tol_frac=0.05):
+    """Sanity-check that a `VideoTimestamps_cam*.csv` was recorded near its
+    expected frame rate. NEW-acquisition layout only (expects `host_elapsed_s`
+    = PC clock in s, and `camera_timestamp_ns` = camera hardware clock in ns).
+
+    The rate is measured from `camera_timestamp_ns` (the camera's own clock —
+    far steadier than the PC clock, so it's the authoritative recording rate);
+    the PC-clock rate is also reported for comparison. Prints one OK/WARNING line
+    and returns the measured camera-clock rate (Hz). Frame drops do not affect
+    the rate estimate (it's frames-per-elapsed-time), only the `gaps>1.5x` count.
+    """
+    n = len(cam_df)
+    if n < 2 or 'camera_timestamp_ns' not in cam_df.columns:
+        print(f"   [frame-rate] {label}: cannot check "
+              f"(n={n}, camera_timestamp_ns "
+              f"{'present' if 'camera_timestamp_ns' in cam_df.columns else 'MISSING'})")
+        return float('nan')
+    cam_ns = cam_df['camera_timestamp_ns'].to_numpy(dtype='int64')
+    cam_s = (cam_ns - cam_ns[0]) / 1e9
+    cam_rate = (n - 1) / (cam_s[-1] - cam_s[0])
+    host = cam_df['host_elapsed_s'].to_numpy(dtype=float)
+    pc_rate = (n - 1) / (host[-1] - host[0])
+    # Dropped-frame count is judged against the MEASURED rate (not expected), so
+    # it stays meaningful even when the rate itself is wrong: a dropped frame
+    # makes one interval ~2x the camera's own median interval.
+    drops = int((np.diff(cam_s) > 1.5 / cam_rate).sum())
+    off = abs(cam_rate - expected_hz) / expected_hz
+    flag = "OK     " if off <= tol_frac else "WARNING"
+    print(f"   [frame-rate] {flag} {label}: camera={cam_rate:.2f} Hz "
+          f"(expected {expected_hz} Hz, {off*100:.1f}% off) | PC={pc_rate:.2f} Hz "
+          f"| frames={n} | gaps>1.5x={drops}")
+    return cam_rate
+
+
 # ===========================================================================
 # >>> PASTE YOUR INGESTION LOOP HERE <<<
 # It is the PROCEDURAL part of Intermediate_structure_v2_06032026.py
@@ -614,6 +648,14 @@ for i, folders in enumerate(videos_by_folder.keys()):
     cam1_df = pd.read_csv(os.path.join(folders, 'VideoTimestamps_cam1.csv'))
     cam1_corrected_time = cam1_df['host_elapsed_s'].to_numpy()
     cam1_fs = np.round(1 / np.mean(np.diff(cam1_corrected_time)), decimals=0)
+    # ==============================================================
+
+    # --- frame-rate sanity check (new-acquisition layout) ---------
+    # Verify each camera recorded near its expected rate (CAM0_FS / CAM1_FS from
+    # config). A WARNING here means the session's camera ran off its set rate.
+    print(f"   {os.path.basename(folders)}")
+    check_camera_frame_rate(cam0_df, CAM0_FS, 'cam0')
+    check_camera_frame_rate(cam1_df, CAM1_FS, 'cam1')
     # ==============================================================
 
     del file['header']
