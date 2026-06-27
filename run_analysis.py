@@ -64,7 +64,20 @@ h5filepath, _ = QFileDialog.getOpenFileNames(
 final_master_dataset = merge_h5_files(h5filepath)
 
 #%%
-base_savedir   = r"C:\Users\maoting\OneDrive - NYU Langone Health\Desktop"
+# Ask the user where to save all analysis output. A GUI folder picker pops up
+# each run; if it is cancelled, fall back to the folder the selected .h5
+# metadata files live in.
+_default_savedir = os.path.dirname(h5filepath[0]) if h5filepath else os.getcwd()
+base_savedir = QFileDialog.getExistingDirectory(
+    None, "Select output directory for analysis figures/CSVs",
+    _default_savedir,
+)
+if not base_savedir:
+    base_savedir = _default_savedir
+    print(f"No directory selected — saving to .h5 folder: {base_savedir}")
+else:
+    print(f"Saving analysis output to: {base_savedir}")
+
 analysis_folder = os.path.join(base_savedir, "GoNoGo_ExpertNaive_Analysis")
 os.makedirs(analysis_folder, exist_ok=True)
 
@@ -114,6 +127,92 @@ plt.rcParams['svg.fonttype'] = 'none'
 CHAR_BASELINE_SEC = 0.5   # pre-step window used in F_I_Curved / Intrinsic_property_analyzer
 
 
+# =========================================================
+# MANUAL EXCLUSION FILTER
+# ---------------------------------------------------------
+# Drop specific mice or specific cells from EVERY analysis block by editing the
+# two lists below, then re-running. Nothing else needs changing — each block
+# calls apply_exclusions(df) right after it builds / loads its DataFrame.
+#
+#   EXCLUDE_MICE   -> drop ALL cells of these mice (match on Mouse_ID).
+#   EXCLUDE_CELLS  -> drop ONE specific cell. Cell_counter is only unique WITHIN
+#                     a mouse, so each entry is a (Mouse_ID, Cell_counter) pair.
+#
+# Examples:
+#   EXCLUDE_MICE  = ['MTH084', 'MTH098']
+#   EXCLUDE_CELLS = [('MTH084', 2), ('MTH101', 5)]
+#
+# Leave a list empty ([]) to exclude nothing of that kind.
+# =========================================================
+EXCLUDE_MICE = []                       # e.g. ['MTH084']
+EXCLUDE_CELLS = []                      # e.g. [('MTH084', 2), ('MTH098', 5)]
+
+
+def apply_exclusions(df, mouse_col='Mouse_ID', cell_col='Cell_counter',
+                     label=None, verbose=True):
+    """Return a copy of *df* with manually-excluded mice / cells removed.
+
+    Matches the dropped rows against EXCLUDE_MICE (whole-mouse) and
+    EXCLUDE_CELLS (per-(mouse, cell)). Comparison is string-based on Mouse_ID
+    and integer-based on Cell_counter so it is robust to dtype differences.
+
+    Safe to call on any DataFrame: if the key columns are missing, the frame is
+    returned unchanged. Pass label=... to tag the printed summary with the
+    block name; verbose=False silences the print.
+    """
+    if df is None or len(df) == 0:
+        return df
+    if mouse_col not in df.columns:
+        return df
+
+    mouse_str = df[mouse_col].astype(str)
+    drop_mask = mouse_str.isin({str(m) for m in EXCLUDE_MICE})
+
+    if cell_col in df.columns and EXCLUDE_CELLS:
+        # Build a per-row (mouse, cell) key; tolerate non-integer Cell_counter.
+        def _cell_key(v):
+            try:
+                return int(v)
+            except (TypeError, ValueError):
+                return v
+        cell_keys = df[cell_col].map(_cell_key)
+        excl_pairs = {(str(m), _cell_key(c)) for m, c in EXCLUDE_CELLS}
+        pair_mask = [
+            (ms, ck) in excl_pairs
+            for ms, ck in zip(mouse_str, cell_keys)
+        ]
+        drop_mask = drop_mask | pd.Series(pair_mask, index=df.index)
+
+    n_drop = int(drop_mask.sum())
+    if verbose and n_drop:
+        tag = f"[{label}] " if label else ""
+        print(f"{tag}apply_exclusions: dropped {n_drop} row(s) "
+              f"({len(df) - n_drop} remain).")
+    return df.loc[~drop_mask].reset_index(drop=True)
+
+
+def is_excluded(mouse=None, cell=None):
+    """True if (mouse[, cell]) is on the manual exclusion list.
+
+    For the single-cell preview blocks that target one cell directly. Pass the
+    same EXCLUDE_MICE / EXCLUDE_CELLS keys: whole-mouse exclusion needs only
+    `mouse`; per-cell exclusion needs both `mouse` and `cell`.
+    """
+    if mouse is not None and str(mouse) in {str(m) for m in EXCLUDE_MICE}:
+        return True
+    if mouse is not None and cell is not None:
+        try:
+            cell_key = int(cell)
+        except (TypeError, ValueError):
+            cell_key = cell
+        if (str(mouse), cell_key) in {
+            (str(m), int(c) if str(c).lstrip('-').isdigit() else c)
+            for m, c in EXCLUDE_CELLS
+        }:
+            return True
+    return False
+
+
 def _ms_label(window):
     return f"{int(window[0]*1000)}-{int(window[1]*1000)} ms"
 
@@ -152,6 +251,7 @@ COMPARISONS = [
 go_data = final_master_dataset.loc[
     final_master_dataset['Sweep_type'] == 'GoNoGo'
 ].reset_index(drop=True)
+go_data = apply_exclusions(go_data, label='Section 1: GoNoGo pooled')
 
 cell_rows = []
 
@@ -254,6 +354,7 @@ for mouse in go_data['Mouse_ID'].dropna().unique():
         cell_rows.append(row_dict)
 
 dataset_cells = pd.DataFrame(cell_rows)
+dataset_cells = apply_exclusions(dataset_cells, label='Section 1: dataset_cells')
 print(f"Built pooled cell-level dataset: {len(dataset_cells)} cells")
 
 available_cell_types = sorted(
@@ -594,6 +695,7 @@ os.makedirs(intr_savedir, exist_ok=True)
 char_data = final_master_dataset.loc[
     final_master_dataset['Sweep_type'] == 'Characterization'
 ].reset_index(drop=True)
+char_data = apply_exclusions(char_data, label='Section 4: Intrinsic')
 print(f"Characterization rows in master dataset: {len(char_data)}")
 
 # --- Build one intrinsic row per cell ---
@@ -796,6 +898,137 @@ print(f"\n✅ Intrinsic characterization complete.")
 print(f"✅ Intrinsic summary: {intr_csv}")
 print(f"✅ All figures saved to: {analysis_folder}")
 
+
+# =========================================================
+# SECTION 4.5 — REPRESENTATIVE INTRINSIC CELL
+# Pick ONE cell as the representative example and plot its intrinsic
+# characterization: (1) its F-I curve and (2) its raw current-step Vm sweeps.
+# Mirrors the single-cell plotting style used at the bottom of this file
+# (manual target config + dynamic SVG filename + same aesthetics).
+# Reads df_intr / char_data already built in Section 4 above.
+# =========================================================
+#%%
+# ---------------------------------------------------------
+# Configuration for Representative Intrinsic Cell
+# ---------------------------------------------------------
+rep_mouse = 'MTH084'   # <-- Mouse_ID of the representative cell
+rep_cell  = 4          # <-- Cell_counter of the representative cell
+rep_ctype = 'D1'       # <-- label used only in titles / filenames
+
+rep_savedir = savedir if 'savedir' in dir() else base_savedir
+
+if is_excluded(rep_mouse, rep_cell):
+    print(f"Representative cell {rep_mouse}_{rep_cell} is on the exclusion "
+          f"list — skipping.")
+else:
+    # 1. Grab this cell's intrinsic row (scalars + FI_curve) from df_intr
+    rep_intr = df_intr[
+        (df_intr['Mouse_ID'].astype(str) == str(rep_mouse)) &
+        (df_intr['Cell_counter'].astype(int) == int(rep_cell))
+    ]
+    # 2. Grab this cell's raw Characterization sweeps from char_data
+    rep_char = char_data[
+        (char_data['Mouse_ID'].astype(str) == str(rep_mouse)) &
+        (char_data['Cell_counter'].astype(int) == int(rep_cell))
+    ].reset_index(drop=True)
+
+    if rep_intr.empty:
+        print(f"Representative cell {rep_mouse}_{rep_cell} not found in df_intr.")
+    else:
+        rep_row = rep_intr.iloc[0]
+
+        # =========================================================
+        # PLOT 1 — Representative F-I curve (single cell, no averaging)
+        # =========================================================
+        c_arr, rate_arr = _parse_fi(rep_row['FI_curve'])
+        if c_arr is None and not rep_char.empty:
+            # Fallback: recompute from the raw sweeps, same recipe as plot_fi_curve
+            c_arr, rate_arr = _recompute_fi_from_sweeps(
+                rep_char.iloc[-1], fs=ws_fs)
+        if c_arr is None:
+            print(f"No recoverable F-I data for {rep_mouse}_{rep_cell}.")
+        else:
+            currents_pA = c_arr * FI_CURRENT_SCALE
+            rates_hz    = rate_arr * FI_RATE_SCALE
+            rep_color   = CELLTYPE_COLOR.get(rep_ctype, 'black')
+
+            fig, ax = plt.subplots(figsize=(5, 5), constrained_layout=True)
+            ax.plot(currents_pA, rates_hz, 'o-', color=rep_color,
+                    markerfacecolor=rep_color, markeredgecolor=rep_color,
+                    markersize=7, linewidth=2, zorder=3)
+            ax.set_xlabel('Current (pA)', fontweight='bold')
+            ax.set_ylabel('AP (Hz)', fontweight='bold')
+            ax.set_title(f"{rep_mouse}_{rep_cell}_{rep_ctype} — F-I curve",
+                         fontweight='bold')
+            sns.despine(ax=ax)
+            plt.tight_layout()
+            svg_filename = (f"{rep_mouse}_Cell{rep_cell}_{rep_ctype}_"
+                            f"representative_FIcurve.svg")
+            svg_path = os.path.join(rep_savedir, svg_filename)
+            plt.savefig(svg_path, format='svg', transparent=True)
+            print(f"Saved figure as: {svg_filename}")
+            plt.show()
+
+        # =========================================================
+        # PLOT 2 — Representative raw current-step Vm sweeps
+        # =========================================================
+        if rep_char.empty:
+            print(f"No raw Characterization sweeps for {rep_mouse}_{rep_cell}.")
+        else:
+            char_row = rep_char.iloc[-1]
+            vm_raw  = char_row.get('Sweep_ws_Vm')
+            cur_raw = char_row.get('Sweep_ws_Currentinjection')
+
+            vm_list = (safe_array_list(vm_raw)
+                       if not isinstance(vm_raw, list) else vm_raw) \
+                if vm_raw is not None else []
+            cur_list = (safe_array_list(cur_raw)
+                        if not isinstance(cur_raw, list) else cur_raw) \
+                if cur_raw is not None else []
+
+            if len(vm_list) == 0:
+                print(f"No Vm step traces stored for {rep_mouse}_{rep_cell}.")
+            else:
+                fig, ax = plt.subplots(figsize=(8, 6))
+                n_sweeps = len(vm_list)
+                # Colour sweeps from cool (hyperpolarizing) -> warm (depolarizing)
+                cmap = plt.cm.viridis(np.linspace(0, 1, n_sweeps))
+
+                for k, vm in enumerate(vm_list):
+                    vm = np.asarray(vm, dtype=float).ravel()
+                    if len(vm) == 0:
+                        continue
+                    time_x = np.arange(len(vm)) / ws_fs
+                    # Label with the injected step current when available
+                    if k < len(cur_list):
+                        cur = np.asarray(cur_list[k], dtype=float).ravel()
+                        inj_start = int(CHAR_BASELINE_SEC * ws_fs)
+                        step_pA = (np.mean(cur[inj_start:]) * 1e12
+                                   if len(cur) > inj_start else np.nan)
+                        lbl = (f'{step_pA:.0f} pA'
+                               if np.isfinite(step_pA) else None)
+                    else:
+                        lbl = None
+                    ax.plot(time_x, vm, color=cmap[k], linewidth=1.0,
+                            alpha=0.9, label=lbl)
+
+                ax.set_xlabel('Time (s)', fontweight='bold')
+                ax.set_ylabel('Vm (mV)', fontweight='bold')
+                ax.set_title(
+                    f"{rep_mouse}_{rep_cell}_{rep_ctype} — "
+                    f"Current-step sweeps (n={n_sweeps})", fontweight='bold')
+                if n_sweeps <= 12:
+                    ax.legend(frameon=False, loc='upper right', fontsize=8)
+                sns.despine()
+                plt.tight_layout()
+                svg_filename = (f"{rep_mouse}_Cell{rep_cell}_{rep_ctype}_"
+                                f"representative_VmSteps_n{n_sweeps}.svg")
+                svg_path = os.path.join(rep_savedir, svg_filename)
+                plt.savefig(svg_path, format='svg', transparent=True)
+                print(f"Saved figure as: {svg_filename}")
+                plt.show()
+
+
 #%% Go/nogo aligned to tone
 
 # --- NEW: Added 'Vm_Hit_all', 'Vm_Miss_all', 'Vm_Timeout_all', 'Vm_CorrectRejection_all' ---
@@ -812,6 +1045,7 @@ for keys in aligned_list:
 
 path = os.path.dirname(h5filepath[0])
 go_data = final_master_dataset.loc[(final_master_dataset['Sweep_type'] == 'GoNoGo')].reset_index(drop=True)
+go_data = apply_exclusions(go_data, label='Tone-aligned dataset')
 cam0_fs = 200
 cam1_fs = 60
 ws_fs = 2*10e3  
@@ -1137,7 +1371,9 @@ recording_sec = 2
 # 1. Grab the specific row for this cell
 cell_data = dataset[dataset['Cell_counter'] == target_cell_counter]
 
-if cell_data.empty:
+if is_excluded(mname, target_cell_counter):
+    print(f"Cell {mname}_{target_cell_counter} is on the exclusion list — skipping.")
+elif cell_data.empty:
     print(f"Cell {target_cell_counter} not found.")
 else:
     cell_row = cell_data.iloc[0]
@@ -1361,6 +1597,7 @@ dataset_wn = {key: [] for key in wn_columns}
 
 # 2. Filter for Whitenoise sweeps
 wn_data = final_master_dataset.loc[(final_master_dataset['Sweep_type'] == 'Whitenoise')].reset_index(drop=True)
+wn_data = apply_exclusions(wn_data, label='Whitenoise')
 
 baseline = 1
 recording = 2
@@ -1437,7 +1674,9 @@ ws_fs = 20000            # <-- CRITICAL: Needed to calculate the baseline indice
 cell_data = df_wn[df_wn['Cell_counter'] == target_cell_counter]
 
 
-if cell_data.empty:
+if is_excluded(mname, target_cell_counter):
+    print(f"Cell {mname}_{target_cell_counter} is on the exclusion list — skipping.")
+elif cell_data.empty:
     print(f"Cell {target_cell_counter} not found.")
 else:
     cell_row = cell_data.iloc[0]
@@ -1527,7 +1766,10 @@ ws_fs = 20000
 cam0_fs = 200
 baseline_sec = 1.0
 record_sec = 2.0
-savedir = r'C:\Users\maoting\OneDrive - NYU Langone Health\Desktop'
+# Reuse the user-selected output directory from USER SETTINGS; fall back to the
+# Desktop only if this cell is run standalone before base_savedir is defined.
+savedir = base_savedir if 'base_savedir' in dir() \
+    else r'C:\Users\maoting\OneDrive - NYU Langone Health\Desktop'
 # ---------------------------------------------------------
 # Step 1: Load and Process DLC Data
 # ---------------------------------------------------------
@@ -1585,11 +1827,13 @@ else:
     # Step 3: Extract Ephys & Auto-Detect Sweep Type
     # ---------------------------------------------------------
     sweep_data = final_master_dataset[
-        (final_master_dataset['Cell_counter'] == target_cell) & 
-        (final_master_dataset['Sweep_type'] == target_sweep)    
+        (final_master_dataset['Cell_counter'] == target_cell) &
+        (final_master_dataset['Sweep_type'] == target_sweep)
     ]
-    
-    if sweep_data.empty:
+
+    if is_excluded(mname, target_cell):
+        print(f"Cell {mname}_{target_cell} is on the exclusion list — skipping.")
+    elif sweep_data.empty:
         print(f"Error: Could not find Cell {target_cell}, Sweep {target_sweep} in master dataset.")
     else:
         sweep_row = sweep_data.iloc[0]
@@ -1860,11 +2104,13 @@ post_lick = 1.0
 
 # --- 1. Extract the Data (Assuming final_master_dataset exists) ---
 sweep_data = final_master_dataset[
-    (final_master_dataset['Cell_counter'] == target_cell) & 
+    (final_master_dataset['Cell_counter'] == target_cell) &
     (final_master_dataset['Sweep_type'] == 'GoNoGo')
 ]
 
-if sweep_data.empty:
+if is_excluded(mname, target_cell):
+    print(f"Cell {mname}_{target_cell} is on the exclusion list — skipping.")
+elif sweep_data.empty:
     print(f"Error: No GoNoGo sweeps found for Cell {target_cell}.")
 else:
     sweep_row = sweep_data.iloc[0]
@@ -1993,6 +2239,7 @@ else:
 # 1. Filter for Characterization sweeps ONCE for the whole dataset
 char_data = final_master_dataset.loc[(final_master_dataset['Sweep_type'] == 'Characterization') &
                                      (final_master_dataset['AP_threshold_mV'].isna() == False)].reset_index(drop=True)
+char_data = apply_exclusions(char_data, label='Intrinsic property analysis')
 #c_group = char_data[''].groupby(['Cell_type', 'Group']).mean()
 intrinsic_key = ['Rheobase_pA','AP_1_2_width_ms','Resting_Membrane_Potential_mV','Membrane_Resistance_MΩ','AP_peak_mV', 
                   'AP_threshold_mV','Amplitude_mV','Peak_upstroke_mV_ms','Peak_downstroke_mV_ms', 'Voltage_Sag_mV']
@@ -2180,6 +2427,7 @@ for h5_filename in h5filepath:
         os.makedirs(pathtosave)
     # Go/NoGo
     chara_data = my_data_pd.loc[my_data_pd['Sweep_type']=='GoNoGo']
+    chara_data = apply_exclusions(chara_data, label=f'Per-mouse figures: {m_id}')
     cell_id = chara_data['Cell_counter'].drop_duplicates()
     # Data trimmer for behaviors
     # Preview all behavior wavesurfer data
