@@ -86,7 +86,7 @@ def Behavior_ephys_preview(data, sample_rate, pulse_frame, sweep_type):
                 bar_color = (255, 0, 0, 90)     # Red
             elif tone_id == 'NoGo':
                 bar_color = (0, 255, 0, 90)     # Green
-            elif tone_id == 'CatchGo':          # UPDATED
+            elif tone_id in ('CatchTrial', 'CatchGo', 'CatchNoGo'):  # all catch -> one purple bar
                 bar_color = (128, 0, 128, 90)   # Purple
             elif tone_id == 'Tone':
                 bar_color = (150, 150, 150, 90) # Grey
@@ -207,7 +207,7 @@ def Behavior_ephys_preview_3panel(data, sample_rate, pulse_frame):
                 bar_color = (255, 0, 0, 90)     # Red
             elif tone_id == 'NoGo':
                 bar_color = (0, 255, 0, 90)     # Green
-            elif tone_id == 'CatchGo':
+            elif tone_id in ('CatchTrial', 'CatchGo', 'CatchNoGo'):  # all catch -> one purple bar
                 bar_color = (128, 0, 128, 90)   # Purple
             else:
                 bar_color = (150, 150, 150, 90) # FIXED: Fallback Gray for safety

@@ -61,7 +61,8 @@ except Exception:                # noqa: BLE001
 _TRIAL_COLORS = {
     'Go':      (255, 0,   0,   90),    # red
     'NoGo':    (0,   200, 0,   90),    # green
-    'CatchGo': (160, 0,   200, 90),    # purple
+    'CatchTrial': (160, 0, 200, 90),   # purple — single catch category for preview
+    'CatchGo': (160, 0,   200, 90),    # purple (kept for back-compat)
     'CatchNoGo': (160, 0, 200, 90),    # purple (same family)
     'Tone':    (150, 150, 150, 90),    # grey (generic / non-classified tones)
 }
@@ -152,18 +153,30 @@ def qc_preview_dlc_sweep(df_dlc, behavior_df=None, cam_fs=CAM0_FS, ws_fs=WS_FS,
         ("face_2 distance",   face_z[:n],  (60,  170, 220)),  # cyan
         ("Whisker_1 distance", whisk_z[:n], (180, 220, 80)),  # green-yellow
     ]
+    # Build the legend from the states ACTUALLY present in this sweep, so e.g.
+    # GoNoGo shows Go/NoGo/CatchTrial (no 'Tone'), while Whitenoise/Chords show
+    # 'Tone' (their tone state). Order is fixed; only present entries are drawn.
+    _present_states = (set(behavior_df['state_id'])
+                       if behavior_df is not None
+                       and 'state_id' in behavior_df.columns else set())
+    _legend_entries = [
+        ('Go',         pg.mkPen((255, 0,   0  ), width=5)),
+        ('NoGo',       pg.mkPen((0,   200, 0  ), width=5)),
+        ('CatchTrial', pg.mkPen((160, 0,   200), width=5)),
+        ('Tone',       pg.mkPen((150, 150, 150), width=5)),
+        ('Hit',        pg.mkPen((255, 200, 0  ), width=2)),
+        ('FalseAlarm', pg.mkPen((255, 0,   180), width=2,
+                                style=pg.QtCore.Qt.DashLine)),
+    ]
+
     plots = []
     for i, (name, signal, color) in enumerate(panels):
         p = win.addPlot(title=name)
         if i == 0:
             p.addLegend(offset=(10, 10))
-            p.plot([], [], pen=pg.mkPen((255, 0,   0  ), width=5), name='Go')
-            p.plot([], [], pen=pg.mkPen((0,   200, 0  ), width=5), name='NoGo')
-            p.plot([], [], pen=pg.mkPen((160, 0,   200), width=5), name='CatchGo')
-            p.plot([], [], pen=pg.mkPen((150, 150, 150), width=5), name='Tone')
-            p.plot([], [], pen=pg.mkPen((255, 200, 0  ), width=2), name='Hit')
-            p.plot([], [], pen=pg.mkPen((255, 0,   180), width=2,
-                                        style=pg.QtCore.Qt.DashLine), name='FalseAlarm')
+            for _st, _pen in _legend_entries:
+                if _st in _present_states:
+                    p.plot([], [], pen=_pen, name=_st)
         if i > 0:
             p.setXLink(plots[0])
         p.plot(time_s, signal, pen=pg.mkPen(color, width=1))

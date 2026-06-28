@@ -441,7 +441,7 @@ for ctype in cell_types_final:
                                   'p_value': pvals}).to_csv(
                         os.path.join(
                             celltype_savedir,
-                            f'{ctype}_Expert_FalseAlarm_vs_{sx_b}_perbin_pvalues.csv'),
+                            f'{ctype}_{ga}_vs_{gb}_{outcome}_perbin_pvalues.csv'),
                         index=False)
 
             if n_a > 0 and n_b > 0:
@@ -624,9 +624,17 @@ for _, _cell_row in dataset_cells_filtered.iterrows():
     _behavior_df = None
     if _sweep_row['Bonsai_StateTransitions'] is not None:
         _bonsai = _sweep_row['Bonsai_StateTransitions'][0]
-        _bonsai['Id'] = decode_data(_bonsai['Id'])
-        _bon_pd = pd.DataFrame(_bonsai)
-        _tones = _bon_pd[_bon_pd['Id'].isin(['Go', 'NoGo', 'CatchTrial', 'Tone'])]
+        # Use the shared normalizer so this works for BOTH the old Bonsai format
+        # (raw 'Id' column) and the new acquisition (already 'state_id'); it also
+        # decodes byte-strings. Don't access the raw 'Id' key directly — newer
+        # files don't have it (KeyError). The normalizer maps the raw
+        # 'CatchTrial' value to 'CatchGo'; for the PREVIEW we collapse all catch
+        # states (CatchGo / CatchNoGo) back to a single 'CatchTrial' label so the
+        # overlay shows one catch category. (Analysis paths keep 'CatchGo'.)
+        _bon_pd = normalize_bonsai_dataframe(_bonsai)
+        _bon_pd['state_id'] = _bon_pd['state_id'].replace(
+            {'CatchGo': 'CatchTrial', 'CatchNoGo': 'CatchTrial'})
+        _tones = _bon_pd[_bon_pd['state_id'].isin(['Go', 'NoGo', 'CatchTrial', 'Tone'])]
         _sound_ws_indices = _tones['Wavesurfer'].dropna().astype(float).values.tolist()
         # State transitions for the QC overlay. Drop the explicit `Lick` rows
         # the newer Python acquisition (maotinghsu/gonogo_task) writes at every
@@ -635,8 +643,7 @@ for _, _cell_row in dataset_cells_filtered.iterrows():
         _drop_states = {'Lick', 'ManualReward', 'ITIProlonged',
                         'Joystick', 'Annotation'}
         _behavior_df = (
-            _bon_pd[['Wavesurfer', 'Id']]
-            .rename(columns={'Id': 'state_id'})
+            _bon_pd[['Wavesurfer', 'state_id']]
             .dropna(subset=['Wavesurfer'])
         )
         _behavior_df = _behavior_df[~_behavior_df['state_id'].isin(_drop_states)]

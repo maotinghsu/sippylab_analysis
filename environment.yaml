@@ -32,15 +32,17 @@ dependencies:
   # ===== Core scientific stack =====
   - pandas>=1.5
   - scipy>=1.10
-  - h5py>=3.7              # WaveSurfer .h5 reader backend
+  - h5py>=3.7              # WaveSurfer .h5 reader backend (raw HDF5)
+  - pytables>=3.8          # pandas pd.read_hdf backend (DLC good-tracking .h5)
   - pyarrow>=10            # fast CSV reader (engine='pyarrow' in your scripts)
 
   # ===== Plotting =====
   - matplotlib>=3.6
   - seaborn>=0.12
 
-  # ===== GUI for file dialog =====
+  # ===== GUI / interactive previews =====
   - pyqt=5                 # for QApplication, QFileDialog in run_analysis
+  - pyqtgraph>=0.13        # interactive sweep / DLC QC preview windows
 
   # ===== Stats / signal processing =====
   # scipy already covers stats (mannwhitneyu, wilcoxon, sem) and signal
