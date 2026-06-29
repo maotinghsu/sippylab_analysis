@@ -25,7 +25,10 @@ from .dlc_kinematics import (compute_whisker_kinematics, compute_bodypart_kinema
 from .pupil_face_analysis import (pupil_tone_aligned_epochs,
                                   spontaneous_pupil_events,
                                   spontaneous_movement_events,
-                                  analyze_dlc_sweep)
+                                  analyze_dlc_sweep,
+                                  signal_epochs_by_outcome,
+                                  vm_around_onsets,
+                                  directional_pupil_onsets)
 try:
     from .pupil_face_qc import (qc_preview_dlc_sweep, DLCQCRunner)
 except Exception as _e:   # PyQt5/pyqtgraph might not be importable

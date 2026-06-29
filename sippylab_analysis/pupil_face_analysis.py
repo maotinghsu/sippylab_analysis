@@ -132,6 +132,60 @@ def spontaneous_pupil_events(pupil_df, sound_ws_indices,
     return onsets, spont
 
 
+def directional_pupil_onsets(pupil_df, sound_ws_indices,
+                             threshold=MOVEMENT_THRESHOLD_Z,
+                             min_ITI=MOVEMENT_MIN_ITI_SEC,
+                             baseline_dur=MOVEMENT_BASELINE_SEC,
+                             base_thres=MOVEMENT_BASELINE_THRESHOLD,
+                             cam_fs=CAM0_FS, ws_fs=WS_FS,
+                             pre_exclusion_sec=SOUND_PRE_EXCLUSION_SEC,
+                             post_exclusion_sec=SOUND_POST_EXCLUSION_SEC):
+    """Detect DILATION vs CONSTRICTION pupil onsets separately, tone-excluded.
+
+    Uses the SIGNED z-score (``Z-score_DiameterChange_signed``), so direction is
+    preserved:
+      * dilation    — signed z crosses above ``+threshold``.
+      * constriction — signed z crosses below ``-threshold`` (detected by running
+        the same onset detector on the NEGATED signed signal, then it fires on
+        ``> +threshold`` of the negation).
+    Open-eye only; same sound-window exclusion as the magnitude detector.
+
+    Returns
+    -------
+    dict with:
+        dilation_frames / constriction_frames        — cam frames pre-exclusion.
+        dilation_ws_indices / constriction_ws_indices — ws-samples AFTER exclusion.
+    """
+    closed = pupil_df['eye_closed'].to_numpy(dtype=bool)
+
+    def _detect(col_df):
+        on = detect_movement_onsets(
+            col_df, threshold=threshold, datatype='Z-score_DiameterChange_signed',
+            fs=cam_fs, min_ITI=min_ITI, baseline_dur=baseline_dur,
+            base_thres=base_thres)
+        on = [f for f in on if 0 <= f < len(closed) and not closed[f]]
+        ws = filter_spontaneous_movements(
+            on, sound_ws_indices, cam_fs=cam_fs, ws_fs=ws_fs,
+            pre_exclusion_sec=pre_exclusion_sec,
+            post_exclusion_sec=post_exclusion_sec)
+        return on, ws
+
+    # Dilation: positive crossings of the signed signal.
+    dil_frames, dil_ws = _detect(pupil_df)
+    # Constriction: negate the signed column so a large negative change becomes a
+    # positive crossing the same detector can catch.
+    neg_df = pupil_df.copy()
+    neg_df['Z-score_DiameterChange_signed'] = -neg_df['Z-score_DiameterChange_signed']
+    con_frames, con_ws = _detect(neg_df)
+
+    return {
+        'dilation_frames': dil_frames,
+        'dilation_ws_indices': dil_ws,
+        'constriction_frames': con_frames,
+        'constriction_ws_indices': con_ws,
+    }
+
+
 # ---------------------------------------------------------------------------
 # face / whisker — spontaneous movement (z-score, exclude tone)
 # ---------------------------------------------------------------------------
@@ -228,3 +282,166 @@ def analyze_dlc_sweep(df_dlc, sound_ws_indices,
         'whisker_spont_ws_indices': whisk_spont,
         'sound_ws_indices': list(sound_ws_indices or []),
     }
+
+
+# ---------------------------------------------------------------------------
+# tone-aligned movement, SPLIT BY TRIAL OUTCOME  (Section 3.1)
+# ---------------------------------------------------------------------------
+
+# Outcome / state classification — lifted from behavior_alignment.extract_trial_epochs
+# so the grouping is identical to the Vm path. Keep these in sync with that function.
+_TRIAL_STATES = {
+    'ITI', 'Go', 'NoGo', 'CatchGo', 'CatchNoGo',
+    'Hit', 'Miss', 'Timeout', 'FalseAlarm',
+    'CorrectRejection', 'CatchHit', 'CatchMiss',
+}
+_STIMULUS_STATES = {'Go', 'NoGo', 'CatchGo', 'CatchNoGo'}
+_OUTCOME_STATES = {'Hit', 'Miss', 'Timeout', 'FalseAlarm',
+                   'CorrectRejection', 'CatchHit', 'CatchMiss'}
+# FalseAlarm shares the 'Timeout' bucket, exactly like extract_trial_epochs.
+_OUTCOME_BUCKETS = ('Hit', 'Miss', 'Timeout', 'CorrectRejection',
+                    'CatchHit', 'CatchMiss')
+
+
+def signal_epochs_by_outcome(signal, bon_pd,
+                             eye_closed=None,
+                             baseline_sec=DEFAULT_BASELINE_SEC,
+                             record_sec=DEFAULT_RECORD_SEC,
+                             ws_fs=WS_FS, cam_fs=CAM0_FS,
+                             baseline_subtract=True):
+    """Slice a per-frame camera signal around each tone, grouped by trial OUTCOME.
+
+    Generalizes the Vm-side ``extract_trial_epochs`` outcome grouping to any
+    per-camera-frame 1-D signal — e.g. the z-scored pupil-diameter change
+    (``Z-score_DiameterChange``) or a bodypart's ``Z-score_Distance``. Used by
+    Section 3.1 to build tone-aligned movement epochs split into
+    Hit/Miss/Timeout/CorrectRejection/CatchHit/CatchMiss.
+
+    The trial grouping (filter to trial states, NaN-fill Wavesurfer by
+    interpolating on elapsed_time_s, group by trial, find the stimulus row ->
+    tone ws-index and the outcome row -> bucket) is identical to
+    ``behavior_alignment.extract_trial_epochs``; only the slicing differs: each
+    tone ws-index is converted to a camera frame via the SAME ``_ws_to_cam``
+    convention used by :func:`pupil_tone_aligned_epochs` (DLC frame 0 == sweep
+    start, NO Trimmed_time trim), and the camera-frame ``signal`` is sliced.
+
+    Parameters
+    ----------
+    signal : 1-D array-like
+        Per-camera-frame signal (length = #camera frames in the sweep).
+    bon_pd : DataFrame
+        Normalized Bonsai state transitions (columns state_id / Wavesurfer /
+        trial / elapsed_time_s). Pass the CANONICAL frame (CatchGo/CatchNoGo not
+        collapsed to CatchTrial) so stimulus rows are recognized.
+    eye_closed : 1-D bool array-like or None
+        If given (pupil), frames flagged closed are set to NaN inside each epoch.
+    baseline_subtract : bool
+        Subtract each epoch's pre-tone mean (``nanmean`` over the baseline
+        window). Trials whose entire baseline window is NaN are dropped.
+
+    Returns
+    -------
+    dict {outcome: list[np.ndarray]}
+        One list of (pre_n + post_n)-length epoch arrays per outcome bucket.
+    """
+    sig = np.asarray(signal, dtype=float)
+    n = len(sig)
+    closed = (np.asarray(eye_closed, dtype=bool)
+              if eye_closed is not None else None)
+
+    pre_n = int(round(baseline_sec * cam_fs))
+    post_n = int(round(record_sec * cam_fs))
+
+    out = {oc: [] for oc in _OUTCOME_BUCKETS}
+
+    # Filter to trial states, then NaN-fill the Wavesurfer column by
+    # interpolating on elapsed_time_s (identical to extract_trial_epochs).
+    df = bon_pd.loc[bon_pd['state_id'].isin(_TRIAL_STATES)].reset_index(drop=True)
+    if df.empty or 'trial' not in df.columns:
+        return out
+    x_full = df['Wavesurfer'].to_numpy(dtype=float).copy()
+    x_valid = df['elapsed_time_s'].to_numpy(dtype=float).copy()
+    nan_mask = np.isnan(x_full)
+    if nan_mask.any() and (~nan_mask).any():
+        x_full[nan_mask] = np.interp(x_valid[nan_mask],
+                                     x_valid[~nan_mask], x_full[~nan_mask])
+    df = df.assign(Wavesurfer=x_full)
+
+    # FalseAlarm folds into the Timeout bucket, like extract_trial_epochs.
+    bucket_of = {oc: oc for oc in _OUTCOME_BUCKETS}
+    bucket_of['FalseAlarm'] = 'Timeout'
+
+    for _, trialdata in df.groupby('trial'):
+        stim_rows = trialdata[trialdata['state_id'].isin(_STIMULUS_STATES)]
+        if stim_rows.empty:
+            continue
+        ws_index = stim_rows.iloc[0]['Wavesurfer']
+        outcome_rows = trialdata[trialdata['state_id'].isin(_OUTCOME_STATES)]
+        if outcome_rows.empty:
+            continue
+        outcome = outcome_rows.iloc[-1]['state_id']
+        bucket = bucket_of.get(outcome)
+        if bucket is None:
+            continue
+
+        tf = _ws_to_cam([ws_index], ws_fs, cam_fs)[0]
+        a, b = tf - pre_n, tf + post_n
+        if a < 0 or b > n:
+            continue
+        seg = sig[a:b].copy()
+        if closed is not None:
+            seg[closed[a:b]] = np.nan
+        if baseline_subtract:
+            base = np.nanmean(seg[:pre_n])
+            if not np.isfinite(base):
+                continue   # entire baseline window blinked / missing
+            seg = seg - base
+        out[bucket].append(seg)
+
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Vm sliced around spontaneous movement onsets  (Section 3.1)
+# ---------------------------------------------------------------------------
+
+def vm_around_onsets(vm_array, onset_ws_indices,
+                     baseline_sec=DEFAULT_BASELINE_SEC,
+                     record_sec=DEFAULT_RECORD_SEC, ws_fs=WS_FS,
+                     delta=True, baseline_value=None):
+    """Slice the Vm trace around each spontaneous movement onset.
+
+    Movement-triggered Vm: for each onset (in WaveSurfer samples, already
+    tone-excluded), take ``vm_array[center-pre : center+post+1]``. Mirrors the
+    standalone "Spontaneous Movement" block in run_analysis.py.
+
+    Parameters
+    ----------
+    delta : bool
+        If True (default) return ΔVm — Vm minus a baseline. If False, return raw
+        Vm clips.
+    baseline_value : float or None
+        When ``delta`` is True:
+          * if given, subtract this SINGLE value from every epoch — pass the mean
+            of the ENTIRE (cleaned) recording so all of a cell's epochs share one
+            whole-trace baseline (what Section 3 uses).
+          * if None, fall back to subtracting each epoch's OWN whole-epoch mean.
+
+    Returns a list of 1-D Vm arrays (length pre + post + 1), skipping any onset
+    whose window runs off either end of the recording.
+    """
+    vm = np.asarray(vm_array, dtype=float)
+    pre = int(baseline_sec * ws_fs)
+    post = int(record_sec * ws_fs)
+    epochs = []
+    for center in (onset_ws_indices or []):
+        c = int(center)
+        start, end = c - pre, c + post + 1
+        if start >= 0 and end <= len(vm):
+            clip = vm[start:end]
+            if delta:
+                base = (baseline_value if baseline_value is not None
+                        else np.nanmean(clip))
+                clip = clip - base
+            epochs.append(clip)
+    return epochs

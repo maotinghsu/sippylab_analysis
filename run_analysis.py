@@ -46,7 +46,8 @@ from sippylab_analysis.analysis_plotting import (
     run_behavioral_characterization,
     scatter_with_mean, plot_fi_curve,
     intrinsic_by_expertise_plot,
-    plot_celltype_heatmaps,          # <-- add this
+    plot_celltype_heatmaps,
+    plot_trace_compare_panel,        # Section 3.2 movement/Vm@onset panels
 )
 
 
@@ -553,7 +554,7 @@ print(f"Cells after whitelist filter: {len(dataset_cells_filtered)}")
 
 
 # =========================================================
-# SECTION 2.5 — DLC QC + PUPIL / FACE_2 / WHISKER_1 ANALYSIS
+# SECTION 3.1 — DLC QC + MOVEMENT DATASETS (PUPIL / FACE_2 / WHISKER_1)
 # Per-cell preview-then-analyze using the whisker_dlc good-tracking files.
 # - Asks "Preview cell N?" once per cell; saying NO silences future asks
 #   for the rest of this session (runner.reset() re-enables it).
@@ -565,8 +566,21 @@ print(f"Cells after whitelist filter: {len(dataset_cells_filtered)}")
 # =========================================================
 #%%
 import glob as _glob
-from sippylab_analysis import DLCQCRunner
+from sippylab_analysis import (DLCQCRunner,
+                               signal_epochs_by_outcome, vm_around_onsets,
+                               spontaneous_pupil_events, spontaneous_movement_events,
+                               directional_pupil_onsets)
+from sippylab_analysis.ephys_processing import remove_aps_and_interpolate
 from sippylab_analysis.io_utils import decode_data
+
+# Movement-onset z-score threshold for the Section 3.1 Vm@onset dataset.
+# (config default MOVEMENT_THRESHOLD_Z is 3.0; user wants z = 2 here, tone-excluded.)
+MOVEMENT_ONSET_Z = 2.0
+# Outcome buckets carried through the tone-aligned movement dataset (all 6).
+_MOV_OUTCOMES = ('Hit', 'Miss', 'Timeout', 'CorrectRejection',
+                 'CatchHit', 'CatchMiss')
+# (signal column-prefix, run_analysis label) for the three movement signals.
+_MOV_SIGNALS = (('Pupil', 'pupil'), ('Whisker', 'whisker'), ('Face', 'face'))
 
 # Where the whisker_dlc good-tracking .h5 files live. The QC pipeline writes
 # them under <root>/<mouse>_GoodTracking/<mouse>_cell<N>_<SweepType>_<video>.h5.
@@ -594,6 +608,35 @@ def _find_dlc_h5(mouse, cell, sweep_type=DLC_TARGET_SWEEP, root=DLC_GOODTRACK_RO
 
 dlc_results = {}                          # (mouse, cell) -> analyze_dlc_sweep dict
 runner = DLCQCRunner()                    # asks-once-then-quiet per session
+
+# Section 3.1 movement datasets, built per cell alongside the QC pass:
+#   tone_mov_rows  -> dataset_tone_mov  : tone-aligned movement, split by outcome
+#   onset_vm_rows  -> dataset_onset_vm  : Vm sliced around spontaneous (z=2) onsets
+tone_mov_rows = []
+onset_vm_rows = []
+
+# --- Pre-pass: AP-remove + interpolate each cell's ENTIRE GoNoGo Vm trace ONCE,
+# before the main loop, and record the whole-trace mean. The Vm@onset ΔVm in
+# Section 3 then baselines against this whole-trace mean (one baseline per cell),
+# not per-epoch. Cached as (mouse, cell) -> (cleaned_vm, whole_trace_mean).
+cleaned_vm_by_cell = {}
+for _, _cr in dataset_cells_filtered.iterrows():
+    _m, _c = str(_cr['Mouse_ID']), int(_cr['Cell_counter'])
+    _sd = final_master_dataset[
+        (final_master_dataset['Mouse_ID'].astype(str) == _m) &
+        (final_master_dataset['Cell_counter'] == _c) &
+        (final_master_dataset['Sweep_type'] == DLC_TARGET_SWEEP)
+    ]
+    if _sd.empty:
+        continue
+    _vm_raw = _sd.iloc[0].get('Sweep_ws_Vm')
+    if _vm_raw is None:
+        continue
+    _vm_clean = remove_aps_and_interpolate(
+        np.asarray(_vm_raw, dtype=float), sampling_rate=ws_fs,
+        cell_type=str(_cr.get('Cell_type', '')))[0]
+    cleaned_vm_by_cell[(_m, _c)] = (_vm_clean, float(np.nanmean(_vm_clean)))
+print(f"Section 3.1 pre-pass: AP-cleaned {len(cleaned_vm_by_cell)} cell Vm trace(s)")
 
 for _, _cell_row in dataset_cells_filtered.iterrows():
     _mouse = str(_cell_row['Mouse_ID'])
@@ -659,8 +702,286 @@ for _, _cell_row in dataset_cells_filtered.iterrows():
           f"whisker_spont={len(_res['whisker_spont_ws_indices'])}  "
           f"tone_epochs={len(_res['tone_aligned_pupil'])}")
 
+    # =====================================================================
+    # SECTION 3.1 data build (per cell, reusing this cell's _res/_df_dlc)
+    # =====================================================================
+    _meta = {
+        'Mouse_ID':          _mouse,
+        'Cell_counter':      _cell,
+        'Cell_type':         _cell_row['Cell_type'],
+        'Behavior_Category': _cell_row['Behavior_Category'],
+    }
+
+    # The QC overlay collapsed CatchGo/CatchNoGo -> CatchTrial in `_bon_pd`
+    # (line ~635). Outcome grouping needs the CANONICAL stimulus states, so
+    # re-normalize a clean copy from the raw record.
+    _bon_clean = None
+    if _sweep_row['Bonsai_StateTransitions'] is not None:
+        _bon_clean = normalize_bonsai_dataframe(
+            _sweep_row['Bonsai_StateTransitions'][0])
+
+    # ---- (A) tone-aligned movement, split by outcome (3 signals) ----
+    _pupil_df = _res['pupil_df']
+    _whisk_df = _res['whisker_df']
+    _face_df  = _res['face_df']
+    # Pupil tone-aligned trace uses the SIGNED ΔZ (dilation > 0, constriction
+    # < 0) so the evoked trace can go negative; whisker/face use their
+    # (non-negative) movement-speed z-score.
+    _sig_traces = {
+        'Pupil':   (_pupil_df['Z-score_DiameterChange_signed'].to_numpy(dtype=float),
+                    _pupil_df['eye_closed'].to_numpy(dtype=bool)),
+        'Whisker': (_whisk_df['Z-score_Distance'].to_numpy(dtype=float), None),
+        'Face':    (_face_df['Z-score_Distance'].to_numpy(dtype=float), None),
+    }
+    _tone_row = dict(_meta)
+    if _bon_clean is not None:
+        for _sig, (_trace, _closed) in _sig_traces.items():
+            _by_oc = signal_epochs_by_outcome(
+                _trace, _bon_clean, eye_closed=_closed,
+                baseline_sec=baseline_sec, record_sec=recording_sec,
+                ws_fs=ws_fs, cam_fs=CAM0_FS, baseline_subtract=True)
+            for _oc in _MOV_OUTCOMES:
+                _tone_row[f'{_sig}_{_oc}_all'] = _by_oc[_oc]
+                _tone_row[f'{_oc}_{_sig}_trial'] = len(_by_oc[_oc])
+    tone_mov_rows.append(_tone_row)
+
+    # ---- (B) Vm around spontaneous movement onsets at z = 2 ----
+    # Use the AP-cleaned whole-trace + whole-trace mean from the pre-pass; ΔVm is
+    # baselined against that single whole-trace mean (not per-epoch).
+    _vm_clean, _vm_base = cleaned_vm_by_cell.get((_mouse, _cell), (None, None))
+    _vm_array = _vm_clean
+    _onset_row = dict(_meta)
+    if _vm_array is not None:
+        # Re-detect onsets at z=2 (the QC _res used the default 3.0), tone-excluded.
+        # Pupil is split by DIRECTION: dilation (signed z > +2) and constriction
+        # (signed z < -2) are detected and analyzed separately. Whisker/face use
+        # the single magnitude-based onset set (speed has no sign).
+        _pupil_dir = directional_pupil_onsets(
+            _pupil_df, _sound_ws_indices, threshold=MOVEMENT_ONSET_Z,
+            cam_fs=CAM0_FS, ws_fs=ws_fs)
+        _, _, _whisk_spont2 = spontaneous_movement_events(
+            _df_dlc, 'Whisker_1', _sound_ws_indices, threshold=MOVEMENT_ONSET_Z,
+            cam_fs=CAM0_FS, ws_fs=ws_fs)
+        _, _, _face_spont2 = spontaneous_movement_events(
+            _df_dlc, 'face_2', _sound_ws_indices, threshold=MOVEMENT_ONSET_Z,
+            cam_fs=CAM0_FS, ws_fs=ws_fs)
+        _onset_map = {
+            'PupilDilation':     _pupil_dir['dilation_ws_indices'],
+            'PupilConstriction': _pupil_dir['constriction_ws_indices'],
+            'Whisker':           _whisk_spont2,
+            'Face':              _face_spont2,
+        }
+        for _sig, _spont in _onset_map.items():
+            _vm_eps = vm_around_onsets(_vm_array, _spont,
+                                       baseline_sec=baseline_sec,
+                                       record_sec=recording_sec, ws_fs=ws_fs,
+                                       delta=True, baseline_value=_vm_base)
+            _onset_row[f'Vm_at_{_sig}_onset_all'] = _vm_eps
+            _onset_row[f'{_sig}_onset_n'] = len(_vm_eps)
+    onset_vm_rows.append(_onset_row)
+
 print(f"DLC analysis complete: {len(dlc_results)} cell(s)")
 del _glob
+
+# Build + exclude-filter the two Section 3.1 datasets (subset of dataset_cells).
+dataset_tone_mov = apply_exclusions(
+    pd.DataFrame(tone_mov_rows), label='Section 3.1: tone-aligned movement')
+dataset_onset_vm = apply_exclusions(
+    pd.DataFrame(onset_vm_rows), label='Section 3.1: Vm@onset')
+print(f"Section 3.1: tone-aligned movement cells: {len(dataset_tone_mov)}  |  "
+      f"Vm@onset cells: {len(dataset_onset_vm)}  "
+      f"(subset of {len(dataset_cells_filtered)} with DLC tracking)")
+
+
+# =========================================================
+# SECTION 3.2 — MOVEMENT VISUALIZATION + STATS  (mirrors Section 2)
+# Two families, each per cell type with the same COMPARISONS as Section 2
+# (Naive-vs-Expert unpaired + Expert FalseAlarm/Timeout-vs-CR paired):
+#   Family A — tone-aligned movement (Pupil ΔZ / Whisker_1 Z / face_2 Z) from
+#              dataset_tone_mov, fs = CAM0_FS.
+#   Family B — Vm sliced around spontaneous (z=2) movement onsets from
+#              dataset_onset_vm, fs = ws_fs.
+# Mean±SEM trace panel + per-bin Mann-Whitney p-value strip + stars + a per-bin
+# p-value CSV per comparison. Honors SAVE_KW / exclusions / min_trials_per_cell.
+# =========================================================
+#%%
+pupil_xlim = (-0.2, 1.0)          # x-window for the tone-aligned movement panels
+vm_onset_xlim = (-0.5, 0.5)       # x-window for the ΔVm @ movement-onset panels
+
+# --- Section 3.2 manual mouse exclusion -------------------------------------
+# Drop specific mice from the Section 3.2 movement / ΔVm figures only (on top of
+# the global EXCLUDE_MICE applied in Section 3.1). Add Mouse_IDs here, e.g.
+# SECTION32_EXCLUDE_MICE = ['MTH054'].
+SECTION32_EXCLUDE_MICE = []
+
+
+def _drop_excluded_mice(df, mouse_col='Mouse_ID'):
+    """Remove SECTION32_EXCLUDE_MICE rows from a Section 3.2 dataframe."""
+    if df is None or len(df) == 0 or not SECTION32_EXCLUDE_MICE:
+        return df
+    keep = ~df[mouse_col].astype(str).isin({str(m) for m in SECTION32_EXCLUDE_MICE})
+    n_drop = int((~keep).sum())
+    if n_drop:
+        print(f"  [Section 3.2] excluding {n_drop} row(s) for mice "
+              f"{SECTION32_EXCLUDE_MICE}")
+    return df.loc[keep].reset_index(drop=True)
+
+
+def _pool_and_means(df, col):
+    """Pool all epochs (for mean±SEM) + one nanmean-per-CELL (for per-bin stats).
+
+    Used by the Vm@onset family (cell is the unit). nanmean tolerates NaN.
+    """
+    traces, cell_means = [], []
+    if col not in df.columns:
+        return traces, cell_means
+    for trials in df[col]:
+        ts = safe_array_list(trials)
+        if ts:
+            traces.extend(ts)
+            cell_means.append(np.nanmean(np.vstack(ts), axis=0))
+    return traces, cell_means
+
+
+def _per_mouse_pool(df, col, mouse_col='Mouse_ID', min_trials=min_trials_per_cell):
+    """Pool epochs by MOUSE for the movement-trace comparisons.
+
+    A mouse contributes only if it has >= `min_trials` epochs for this outcome
+    (summed across all of that mouse's cells); mice below the minimum are dropped
+    so a 1-2 trial mouse can't add a noisy per-mouse mean.
+
+    Returns (all_traces, per_mouse_means):
+      all_traces      — every epoch from every kept mouse (informational).
+      per_mouse_means — one nanmean trace per kept mouse (the statistical unit
+                        for the per-bin Mann-Whitney AND the mean±SEM band;
+                        N = mice passing the minimum).
+    """
+    all_traces, per_mouse_means = [], []
+    if col not in df.columns:
+        return all_traces, per_mouse_means
+    for _, mdf in df.groupby(mouse_col):
+        mouse_traces = []
+        for trials in mdf[col]:
+            mouse_traces.extend(safe_array_list(trials))
+        if len(mouse_traces) >= min_trials:
+            all_traces.extend(mouse_traces)
+            per_mouse_means.append(np.nanmean(np.vstack(mouse_traces), axis=0))
+    return all_traces, per_mouse_means
+
+
+# Within-expertise-group outcome-PAIR comparisons for the movement signals.
+# (label_a, outcome_a, label_b, outcome_b, color_a, color_b)
+_OUTCOME_PAIRS = [
+    ('Hit', 'Hit', 'Miss', 'Miss', '#1f77b4', '#d62728'),
+    ('False Alarm', 'Timeout', 'Correct Rejection', 'CorrectRejection',
+     '#d62728', '#1f77b4'),
+    ('CatchHit', 'CatchHit', 'CatchMiss', 'CatchMiss', '#1f77b4', '#d62728'),
+]
+
+
+def _movement_outcome_pairs(df_all, sig, fs, ylabel, savedir):
+    """Per-mouse, within-group outcome-pair movement comparisons.
+
+    Cell types are COMBINED — all epochs from a mouse (any cell type) are pooled
+    together. For each expertise group (Naive, Expert) SEPARATELY, and each
+    outcome pair (Hit vs Miss, FalseAlarm vs CR, CatchHit vs CatchMiss), compare
+    the two outcomes with an unpaired per-bin Mann-Whitney (N = mice). One figure
+    per (group, pair).
+    """
+    df_all = _drop_excluded_mice(df_all)
+    if df_all is None or df_all.empty:
+        print(f"{sig}: no cells — skip"); return
+
+    for group in ('Naive', 'Expert'):
+        df_g = df_all.loc[df_all['Behavior_Category'] == group]
+        if df_g.empty:
+            continue
+        for la, oc_a, lb, oc_b, ca, cb in _OUTCOME_PAIRS:
+            col_a, col_b = f'{sig}_{oc_a}_all', f'{sig}_{oc_b}_all'
+            if col_a not in df_g.columns or col_b not in df_g.columns:
+                continue
+            _, mm_a = _per_mouse_pool(df_g, col_a)
+            _, mm_b = _per_mouse_pool(df_g, col_b)
+            n_a, n_b = len(mm_a), len(mm_b)
+            print(f"{sig} {group}: {la} {n_a} mice | {lb} {n_b} mice")
+            if n_a == 0 and n_b == 0:
+                continue
+            # Mouse is the unit: the mean±SEM band AND the per-bin stats both use
+            # the per-mouse mean traces, so the band is SEM ACROSS MICE (N=1 ->
+            # no band) rather than across trials.
+            bin_centers_s, pvals = plot_trace_compare_panel(
+                mm_a, mm_b, mm_a, mm_b,
+                label_a=la, label_b=lb, color_a=ca, color_b=cb,
+                title=f'{group}: {la} vs {lb} ({sig})',
+                fs=fs, baseline_sec=baseline_sec, recording_sec=recording_sec,
+                xlim=pupil_xlim, ylabel=ylabel,
+                save_dir=savedir,
+                save_name_base=(f'AllCells_{group}_{oc_a}_vs_{oc_b}_{sig}_'
+                                f'mice_{n_a}_{n_b}'),
+                preview=preview_figures, **SAVE_KW)
+            if pvals is not None and bin_centers_s is not None:
+                pd.DataFrame({'time_s': bin_centers_s, 'p_value': pvals}).to_csv(
+                    os.path.join(savedir,
+                        f'AllCells_{group}_{oc_a}_vs_{oc_b}_{sig}_perbin_pvalues.csv'),
+                    index=False)
+
+
+# =====================================================================
+# Family A — tone-aligned movement (cell types COMBINED, per mouse).
+# Runs ONCE (not per cell type); Naive and Expert in separate figures.
+# =====================================================================
+print(f"\n{'='*30}\nSection 3.2 — Family A: tone-aligned movement\n{'='*30}")
+_familyA_savedir = os.path.join(analysis_folder, 'Movement_tone_aligned')
+os.makedirs(_familyA_savedir, exist_ok=True)
+for _sig, _ in _MOV_SIGNALS:
+    _movement_outcome_pairs(
+        dataset_tone_mov, _sig,
+        fs=CAM0_FS, ylabel=f'{_sig} (z)', savedir=_familyA_savedir)
+
+
+# =====================================================================
+# Family B — ΔVm around spontaneous movement onsets, D1 vs D2.
+# For each expertise group (Naive, Expert) SEPARATELY, compare D1 vs D2
+# cells. Window -0.5..+0.5 s. Cell is the statistical unit.
+# =====================================================================
+print(f"\n{'='*30}\nSection 3.2 — Family B: ΔVm @ movement onset (D1 vs D2)\n{'='*30}")
+_familyB_savedir = os.path.join(analysis_folder, 'Vm_at_movement_onset')
+os.makedirs(_familyB_savedir, exist_ok=True)
+_onset_vm = _drop_excluded_mice(dataset_onset_vm)
+for _sig in ('PupilDilation', 'PupilConstriction', 'Whisker', 'Face'):
+    _vm_col = f'Vm_at_{_sig}_onset_all'
+    _vm_trial = f'{_sig}_onset_n'
+    if _vm_col not in _onset_vm.columns:
+        continue
+    for _group in ('Naive', 'Expert'):
+        df_g = _onset_vm.loc[_onset_vm['Behavior_Category'] == _group].copy()
+        if df_g.empty:
+            continue
+        df_a = filter_cells(df_g, _vm_trial, min_trials_per_cell, group_cat=None)
+        df_a = df_a.loc[df_a['Cell_type'] == 'D1']
+        df_b = filter_cells(df_g, _vm_trial, min_trials_per_cell, group_cat=None)
+        df_b = df_b.loc[df_b['Cell_type'] == 'D2']
+        n_a, n_b = len(df_a), len(df_b)
+        print(f"Vm@{_sig}onset {_group}: D1 {n_a} cells | D2 {n_b} cells")
+        if n_a == 0 and n_b == 0:
+            continue
+        tr_a, cm_a = _pool_and_means(df_a, _vm_col)
+        tr_b, cm_b = _pool_and_means(df_b, _vm_col)
+        bin_centers_s, pvals = plot_trace_compare_panel(
+            tr_a, tr_b, cm_a, cm_b,
+            label_a='D1', label_b='D2', color_a='#d62728', color_b='#2ca02c',
+            title=f'{_group}: ΔVm at {_sig} onset (D1 vs D2)',
+            fs=ws_fs, baseline_sec=baseline_sec, recording_sec=recording_sec,
+            xlim=vm_onset_xlim, ylabel='ΔVm (mV)',
+            save_dir=_familyB_savedir,
+            save_name_base=(f'{_group}_D1_vs_D2_Vm_at_{_sig}_onset_'
+                            f'D1Cells_{n_a}_D2Cells_{n_b}'),
+            preview=preview_figures, **SAVE_KW)
+        if pvals is not None and bin_centers_s is not None:
+            pd.DataFrame({'time_s': bin_centers_s, 'p_value': pvals}).to_csv(
+                os.path.join(_familyB_savedir,
+                    f'{_group}_D1_vs_D2_Vm_at_{_sig}_onset_perbin_pvalues.csv'),
+                index=False)
 
 
 # =========================================================

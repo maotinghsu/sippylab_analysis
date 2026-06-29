@@ -116,8 +116,9 @@ def qc_preview_dlc_sweep(df_dlc, behavior_df=None, cam_fs=CAM0_FS, ws_fs=WS_FS,
     """Show a 3-panel PyQt preview of the DLC tracking for one sweep.
 
     Panels (all in z-score, x-axis in seconds, linked):
-        1) Pupil |ΔDiameter|  — `Z-score_DiameterChange` (open-eye only;
-           closed frames are NaN by construction).
+        1) Pupil ΔDiameter (signed) — `Z-score_DiameterChange_signed`
+           (dilation > 0, constriction < 0; open-eye only). A dashed line is
+           drawn at both +thr and -thr.
         2) face_2 distance    — `Z-score_Distance`.
         3) Whisker_1 distance — `Z-score_Distance`.
 
@@ -139,7 +140,10 @@ def qc_preview_dlc_sweep(df_dlc, behavior_df=None, cam_fs=CAM0_FS, ws_fs=WS_FS,
     face_df = compute_bodypart_kinematics(df_dlc, 'face_2', fs=cam_fs)
     whisker_df = compute_bodypart_kinematics(df_dlc, 'Whisker_1', fs=cam_fs)
 
-    pupil_z = pupil_df['Z-score_DiameterChange'].to_numpy()
+    # Pupil panel shows the SIGNED ΔDiameter z-score (dilation > 0,
+    # constriction < 0) so direction is visible; face/whisker are non-negative
+    # movement-speed z-scores.
+    pupil_z = pupil_df['Z-score_DiameterChange_signed'].to_numpy()
     face_z = face_df['Z-score_Distance'].to_numpy()
     whisk_z = whisker_df['Z-score_Distance'].to_numpy()
     n = min(len(pupil_z), len(face_z), len(whisk_z))
@@ -149,7 +153,7 @@ def qc_preview_dlc_sweep(df_dlc, behavior_df=None, cam_fs=CAM0_FS, ws_fs=WS_FS,
     win.resize(1100, 800)
 
     panels = [
-        ("Pupil |ΔDiameter|", pupil_z[:n], (220, 130, 30)),   # orange
+        ("Pupil ΔDiameter (signed)", pupil_z[:n], (220, 130, 30)),  # orange
         ("face_2 distance",   face_z[:n],  (60,  170, 220)),  # cyan
         ("Whisker_1 distance", whisk_z[:n], (180, 220, 80)),  # green-yellow
     ]
@@ -182,10 +186,15 @@ def qc_preview_dlc_sweep(df_dlc, behavior_df=None, cam_fs=CAM0_FS, ws_fs=WS_FS,
         p.plot(time_s, signal, pen=pg.mkPen(color, width=1))
         p.setLabel('left', 'Z-score')
         p.showGrid(x=True, y=True)
-        # threshold reference line (movement detector default)
+        # threshold reference line (movement detector default). The pupil panel
+        # is signed, so mark both +thr (dilation) and -thr (constriction); the
+        # magnitude panels (face/whisker) only need +thr.
         from .config import MOVEMENT_THRESHOLD_Z
         p.addLine(y=MOVEMENT_THRESHOLD_Z, pen=pg.mkPen((140, 140, 140),
                                                        style=pg.QtCore.Qt.DashLine))
+        if i == 0:
+            p.addLine(y=-MOVEMENT_THRESHOLD_Z, pen=pg.mkPen((140, 140, 140),
+                                                           style=pg.QtCore.Qt.DashLine))
         # mark closed-eye frames on the pupil panel with light shading
         if i == 0 and 'eye_closed' in pupil_df:
             closed = pupil_df['eye_closed'].to_numpy(dtype=bool)[:n]

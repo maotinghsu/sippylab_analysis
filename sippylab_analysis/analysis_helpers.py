@@ -187,7 +187,10 @@ def trace_mean_sem(list_of_trials):
     if len(trials) == 0:
         return None, None, 0
     stacked = np.vstack(trials)
-    return (np.mean(stacked, axis=0),
+    # nanmean (not mean) so NaN bins — e.g. pupil blink frames set to NaN — do
+    # not turn the whole time-bin into NaN and leave a gap in the plotted line.
+    # SEM already ignores NaN via nan_policy='omit'. No-op for NaN-free Vm.
+    return (np.nanmean(stacked, axis=0),
             sem(stacked, axis=0, nan_policy='omit'),
             stacked.shape[0])
 

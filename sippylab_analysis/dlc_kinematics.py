@@ -117,6 +117,9 @@ def compute_pupil_diameter(df_dlc, parts=PUPIL_PARTS, fs=CAM0_FS,
     out.loc[out['eye_closed'], 'pupil_h'] = np.nan
 
     # Z-score of |Δdiameter| over open-eye frames; mirrors Z-score_Distance.
+    # This MAGNITUDE signal (always >= 0) drives spontaneous-event detection and
+    # is intrinsically mostly-positive (it measures how much the pupil changed,
+    # not the direction).
     dchange = out['diameter'].diff().abs()
     out['distance (pixels)'] = dchange.fillna(0)   # same column name -> reusable detector
     open_d = dchange[~out['eye_closed']]
@@ -131,6 +134,21 @@ def compute_pupil_diameter(df_dlc, parts=PUPIL_PARTS, fs=CAM0_FS,
     out['Z-score_DiameterChange'] = z.fillna(0)
     # alias so detect_movement_onsets works with its default datatype name
     out['Z-score_Distance'] = out['Z-score_DiameterChange']
+
+    # SIGNED Δdiameter z-score (dilation > 0, constriction < 0) over open-eye
+    # frames. Unlike the magnitude column above, this keeps direction so the
+    # tone-aligned pupil trace can go negative, and so dilation vs constriction
+    # onsets can be detected separately (signed-z > +thr vs signed-z < -thr).
+    dsigned = out['diameter'].diff()
+    open_s = dsigned[~out['eye_closed']]
+    mean_s = open_s.mean()
+    std_s = open_s.std(ddof=0)
+    if std_s and np.isfinite(std_s) and std_s > 0:
+        zs = (dsigned - mean_s) / std_s
+    else:
+        zs = pd.Series(0.0, index=dsigned.index)
+    zs = zs.where(~out['eye_closed'], other=0.0)
+    out['Z-score_DiameterChange_signed'] = zs.fillna(0)
     return out
 
 

@@ -24,6 +24,109 @@ from sippylab_analysis.analysis_helpers import (
 )
 
 
+def plot_trace_compare_panel(traces_a, traces_b, cell_means_a, cell_means_b,
+                             label_a, label_b, color_a, color_b, title, fs,
+                             baseline_sec=1.0, recording_sec=2.0,
+                             xlim=(-0.2, 1.0), ylim=None,
+                             ylabel='Signal',
+                             pval_bin_ms=10, pval_clip=(0.001, 1.0),
+                             save_dir=None, save_name_base=None,
+                             save_figures=True, save_svg=True, save_png=True,
+                             png_dpi=300, preview=True):
+    """Two-group mean±SEM trace + per-bin Mann-Whitney p-value strip.
+
+    This is :func:`plot_vm_ap_lick_panel` reduced to its signal-agnostic core —
+    NO AP firing-rate panel and NO lick PSTH (so it works for pupil / whisker /
+    face movement and for movement-triggered Vm alike). Inputs are already
+    pooled, so the function does not depend on any ``*_all`` column name:
+
+    Parameters
+    ----------
+    traces_a, traces_b : list of 1-D arrays
+        ALL single trials/epochs for each group (used for the mean±SEM band,
+        nan-safe via :func:`trace_mean_sem`).
+    cell_means_a, cell_means_b : list of 1-D arrays
+        One per-cell mean trace per group (used for the per-bin Mann-Whitney —
+        the cell is the statistical unit, matching Section 2).
+    fs : float
+        Samples/sec of the traces (CAM0_FS for movement, ws_fs for Vm@onset).
+    ylabel : str
+        Y label (e.g. 'Pupil ΔZ', 'Whisker_1 Z', 'Vm (mV)').
+
+    Returns
+    -------
+    (bin_centers_s, pvals) — per-bin time centers (s) and p-values, or (None, None).
+    """
+    fig = plt.figure(figsize=(8, 5), constrained_layout=True)
+    fig.set_constrained_layout_pads(w_pad=0.04, h_pad=0.04,
+                                     wspace=0.02, hspace=0.03)
+    gs = fig.add_gridspec(nrows=2, ncols=1, height_ratios=[4, 0.4])
+    ax_sig = fig.add_subplot(gs[0])
+    ax_pval = fig.add_subplot(gs[1], sharex=ax_sig)
+
+    # Top: mean ± SEM for both groups (nan-safe)
+    for traces, color, label in [(traces_a, color_a, label_a),
+                                 (traces_b, color_b, label_b)]:
+        m, s, _ = trace_mean_sem(traces)
+        if m is not None:
+            time_x = np.linspace(-baseline_sec, recording_sec, len(m))
+            ax_sig.plot(time_x, m, color=color, linewidth=2.5, label=label)
+            ax_sig.fill_between(time_x, m - s, m + s, color=color, alpha=0.2)
+    ax_sig.axvline(0, color='orange', linewidth=2)
+    ax_sig.set_ylabel(ylabel, fontweight='bold')
+    ax_sig.set_title(title, fontweight='bold')
+    ax_sig.set_xlim(*xlim)
+    if ylim is not None:
+        ax_sig.set_ylim(*ylim)
+    ax_sig.legend(frameon=False, loc='upper right')
+    ax_sig.tick_params(labelbottom=False)
+
+    # Per-bin Mann-Whitney p-value heatmap strip (cell-level means)
+    bin_centers_s, pvals = per_bin_mannwhitney(
+        cell_means_a, cell_means_b, fs=fs,
+        bin_ms=pval_bin_ms, baseline_sec=baseline_sec)
+    if pvals is not None and len(pvals) > 0:
+        from matplotlib.colors import LogNorm
+        from matplotlib.ticker import FixedLocator, FixedFormatter
+        from mpl_toolkits.axes_grid1.inset_locator import inset_axes
+
+        cmap = plt.cm.get_cmap('jet_r')
+        norm = LogNorm(vmin=pval_clip[0], vmax=pval_clip[1])
+        pvals_plot = np.where(np.isnan(pvals), pval_clip[1], pvals)
+        pvals_plot = np.clip(pvals_plot, pval_clip[0], pval_clip[1])
+        edges_s = np.concatenate(([bin_centers_s[0]
+                                   - (bin_centers_s[1] - bin_centers_s[0]) / 2],
+                                   bin_centers_s
+                                   + (bin_centers_s[1] - bin_centers_s[0]) / 2))
+        ax_pval.pcolormesh(edges_s, [0, 1], pvals_plot[np.newaxis, :],
+                           cmap=cmap, norm=norm, shading='flat')
+        ax_pval.set_yticks([])
+
+        cax = inset_axes(ax_sig, width="3%", height="35%",
+                         loc='upper left', borderpad=1.5)
+        sm = plt.cm.ScalarMappable(norm=norm, cmap=cmap); sm.set_array([])
+        boundaries = np.logspace(np.log10(pval_clip[0]),
+                                  np.log10(pval_clip[1]), 256)
+        cb = plt.colorbar(sm, cax=cax, orientation='vertical',
+                          boundaries=boundaries, extend='neither')
+        cax.set_title('p value', fontsize=10, pad=4, fontweight='bold')
+        cb.ax.yaxis.set_major_locator(FixedLocator([0.001, 0.01, 0.05]))
+        cb.ax.yaxis.set_major_formatter(FixedFormatter(['0.001', '0.01', '0.05']))
+        cb.ax.minorticks_off()
+        cb.ax.tick_params(labelsize=7)
+        # (significance is conveyed by the p-value colour strip below; no stars.)
+    ax_pval.axvline(0, color='orange', linewidth=2)
+    ax_pval.set_xlabel('Time from event (s)', fontweight='bold')
+
+    sns.despine()
+    save_figure_multi(fig, save_dir, save_name_base,
+                      save_figures, save_svg, save_png, png_dpi)
+    if preview:
+        plt.show(block=True)
+    plt.close(fig)
+    return bin_centers_s, pvals
+
+
 def plot_vm_ap_lick_panel(df_a, df_b,
                           outcome_a='Hit', outcome_b='Hit',
                           label_a='Naive', label_b='Expert',
