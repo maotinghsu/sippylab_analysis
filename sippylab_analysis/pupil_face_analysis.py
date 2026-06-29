@@ -408,7 +408,7 @@ def signal_epochs_by_outcome(signal, bon_pd,
 def vm_around_onsets(vm_array, onset_ws_indices,
                      baseline_sec=DEFAULT_BASELINE_SEC,
                      record_sec=DEFAULT_RECORD_SEC, ws_fs=WS_FS,
-                     delta=True, baseline_value=None):
+                     delta=True, baseline_value=None, baseline_window=None):
     """Slice the Vm trace around each spontaneous movement onset.
 
     Movement-triggered Vm: for each onset (in WaveSurfer samples, already
@@ -420,11 +420,18 @@ def vm_around_onsets(vm_array, onset_ws_indices,
     delta : bool
         If True (default) return ΔVm — Vm minus a baseline. If False, return raw
         Vm clips.
+    baseline_window : (start_sec, end_sec) or None
+        When ``delta`` is True and this is given, it takes PRECEDENCE over
+        ``baseline_value``: each epoch is baselined against the mean Vm over its
+        OWN pre-event window ``[start_sec, end_sec]`` (seconds relative to the
+        onset; negative = before). E.g. ``(-1.0, -0.5)`` zeros ΔVm to the
+        Vm 1.0..0.5 s before each lick, so the deflection is purely event-locked.
+        nan-safe; an all-NaN window leaves the epoch unsubtracted.
     baseline_value : float or None
-        When ``delta`` is True:
+        Used only when ``baseline_window`` is None. When ``delta`` is True:
           * if given, subtract this SINGLE value from every epoch — pass the mean
             of the ENTIRE (cleaned) recording so all of a cell's epochs share one
-            whole-trace baseline (what Section 3 uses).
+            whole-trace baseline.
           * if None, fall back to subtracting each epoch's OWN whole-epoch mean.
 
     Returns a list of 1-D Vm arrays (length pre + post + 1), skipping any onset
@@ -433,6 +440,14 @@ def vm_around_onsets(vm_array, onset_ws_indices,
     vm = np.asarray(vm_array, dtype=float)
     pre = int(baseline_sec * ws_fs)
     post = int(record_sec * ws_fs)
+    # Pre-event baseline window, expressed as sample offsets into each clip.
+    # t=0 (the onset) sits at index `pre` within the clip, so a time `t_sec`
+    # relative to onset maps to clip index `pre + t_sec*ws_fs`.
+    bw_lo = bw_hi = None
+    if baseline_window is not None:
+        b0, b1 = baseline_window
+        bw_lo = max(0, int(pre + b0 * ws_fs))
+        bw_hi = max(bw_lo, int(pre + b1 * ws_fs))
     epochs = []
     for center in (onset_ws_indices or []):
         c = int(center)
@@ -440,8 +455,14 @@ def vm_around_onsets(vm_array, onset_ws_indices,
         if start >= 0 and end <= len(vm):
             clip = vm[start:end]
             if delta:
-                base = (baseline_value if baseline_value is not None
-                        else np.nanmean(clip))
+                if bw_lo is not None:
+                    seg = clip[bw_lo:bw_hi]
+                    base = np.nanmean(seg) if seg.size else np.nan
+                    if not np.isfinite(base):
+                        base = 0.0
+                else:
+                    base = (baseline_value if baseline_value is not None
+                            else np.nanmean(clip))
                 clip = clip - base
             epochs.append(clip)
     return epochs

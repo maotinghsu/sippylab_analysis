@@ -31,6 +31,7 @@ from sippylab_analysis.analysis_helpers import (
     safe_array_list, save_figure_multi,
     detect_lick_events, get_first_lick_index,
     first_lick_probability_psth, firing_rate_psth,
+    spontaneous_lick_onsets, firstlick_aligned_vm,
     trace_mean_sem, compute_cell_metrics,
     per_bin_mannwhitney, stars_from_p,
     filter_cells, count_trials, add_metrics_to_row,
@@ -551,6 +552,280 @@ dataset_cells_filtered = dataset_cells[
     )
 ].copy()
 print(f"Cells after whitelist filter: {len(dataset_cells_filtered)}")
+
+
+# =========================================================
+# SECTION 2.1 — ΔVm ALIGNED TO THE FIRST LICK  (Hit + FalseAlarm)
+# Tone-EVOKED licking: for each Hit and FalseAlarm (== Timeout, a NoGo lick)
+# trial, re-align the Vm to that trial's FIRST lick after the tone. Needs NO DLC
+# tracking — it reuses the tone-aligned Vm/lick epochs Section 1 already built
+# (Vm_<outcome>_all / Lick_<outcome>_all on dataset_cells), which are ALREADY
+# AP-cleaned and baselined to the -0.2..0 s PRE-TONE window by Datanormalizer.
+#
+# Per trial: find the first lick after the tone; DROP the trial if that lick is
+# within 0..0.2 s after the tone (too fast); otherwise re-slice the (already
+# pre-tone-baselined) Vm to -0.5..+0.5 s around the first lick (t=0 = 1st lick).
+# One figure per (cell type x outcome), comparing Naive vs Expert — the "Hit"
+# column layout of the reference panel (dSPN = D1, iSPN = D2, plus CINs). Cell is
+# the statistical unit (per-bin Mann-Whitney across cells, N = cells).
+# =========================================================
+#%%
+firstlick_xlim = (-0.5, 0.5)          # x-window for the first-lick-aligned panels
+FIRSTLICK_WINDOW = (-0.5, 0.5)        # slice length around the first lick (s)
+FIRSTLICK_EXCLUDE_PRE_SEC = 0.2       # drop trials with first lick in (0, 0.2] s
+FIRSTLICK_LICK_DEBOUNCE_SEC = 0.1     # 100 ms debounce for the lick-count histogram
+# (Vm_<outcome>_all is already -0.2..0 s pre-tone baselined by Datanormalizer.)
+# Outcomes to align (label -> storage key). FalseAlarm is stored as 'Timeout'.
+_FIRSTLICK_OUTCOMES = (('Hit', 'Hit'), ('FalseAlarm', 'Timeout'))
+# Naive / Expert colors matching the reference figure (green = Naive, blue = Expert).
+_FL_EXPERTISE_COLORS = {'Naive': '#2ca02c', 'Expert': '#1f77b4'}
+
+
+def _fl_pool_and_means(rows, col):
+    """Pool all first-lick-aligned epochs (band) + one nanmean-per-CELL (stats)."""
+    traces, cell_means = [], []
+    for ep_list in rows[col]:
+        ts = safe_array_list(ep_list)
+        if ts:
+            traces.extend(ts)
+            cell_means.append(np.nanmean(np.vstack(ts), axis=0))
+    return traces, cell_means
+
+
+def _fl_pool_events(rows, col):
+    """Pool a per-cell list-of-event-times column into one flat list for the group.
+
+    Handles tone-time columns (one float per trial) and lick-time columns (a list
+    of times per trial) alike — both flatten to a single 1-D list of times (s).
+    """
+    out = []
+    for cell_val in rows[col]:
+        if not isinstance(cell_val, (list, np.ndarray)):
+            continue
+        for el in cell_val:
+            if isinstance(el, (list, tuple, np.ndarray)):
+                out.extend(float(x) for x in el)
+            else:
+                out.append(float(el))
+    return out
+
+
+# --- Build the first-lick-aligned dataset (one row per whitelisted cell) ------
+firstlick_rows = []
+for _, _cell_row in dataset_cells_filtered.iterrows():
+    _row = {
+        'Mouse_ID':          _cell_row['Mouse_ID'],
+        'Cell_counter':      int(_cell_row['Cell_counter']),
+        'Cell_type':         _cell_row['Cell_type'],
+        'Behavior_Category': _cell_row['Behavior_Category'],
+    }
+    for _lbl, _key in _FIRSTLICK_OUTCOMES:
+        _vm_eps, _tone_t, _lick_t = firstlick_aligned_vm(
+            _cell_row.get(f'Vm_{_key}_all'), _cell_row.get(f'Lick_{_key}_all'),
+            fs=ws_fs, tone_baseline_sec=baseline_sec,
+            lick_threshold=lick_threshold, min_ili_sec=min_ili_sec,
+            exclude_pre_sec=FIRSTLICK_EXCLUDE_PRE_SEC, window=FIRSTLICK_WINDOW,
+            return_events=True, lick_debounce_sec=FIRSTLICK_LICK_DEBOUNCE_SEC)
+        _row[f'Vm_at_{_lbl}_firstlick_all'] = _vm_eps
+        _row[f'{_lbl}_firstlick_tone_t'] = _tone_t
+        _row[f'{_lbl}_firstlick_lick_t'] = _lick_t
+        _row[f'{_lbl}_firstlick_n'] = len(_vm_eps)
+    firstlick_rows.append(_row)
+
+dataset_firstlick = apply_exclusions(
+    pd.DataFrame(firstlick_rows), label='Section 2.1: Vm@first-lick')
+print(f"Section 2.1: Vm@first-lick cells: {len(dataset_firstlick)} "
+      f"(of {len(dataset_cells_filtered)} whitelisted)")
+
+# --- Plot: one figure per (cell type x outcome), Naive vs Expert --------------
+print(f"\n{'='*30}\nSection 2.1 — ΔVm @ first lick (Hit / FalseAlarm, Naive vs Expert)\n{'='*30}")
+_firstlick_savedir = os.path.join(analysis_folder, 'Vm_at_first_lick')
+os.makedirs(_firstlick_savedir, exist_ok=True)
+if not dataset_firstlick.empty:
+    for _lbl, _ in _FIRSTLICK_OUTCOMES:
+        _fl_col, _fl_n = f'Vm_at_{_lbl}_firstlick_all', f'{_lbl}_firstlick_n'
+        if _fl_col not in dataset_firstlick.columns:
+            continue
+        for _ctype in ('D1', 'D2', 'CIN'):
+            df_ct = dataset_firstlick.loc[dataset_firstlick['Cell_type'] == _ctype]
+            if df_ct.empty:
+                continue
+            df_naive = filter_cells(
+                df_ct.loc[df_ct['Behavior_Category'] == 'Naive'],
+                _fl_n, min_trials_per_cell, group_cat=None)
+            df_expert = filter_cells(
+                df_ct.loc[df_ct['Behavior_Category'] == 'Expert'],
+                _fl_n, min_trials_per_cell, group_cat=None)
+            n_a, n_b = len(df_naive), len(df_expert)
+            print(f"FirstLick {_lbl} {_ctype}: Naive {n_a} cells | Expert {n_b} cells")
+            if n_a == 0 and n_b == 0:
+                continue
+            tr_a, cm_a = _fl_pool_and_means(df_naive, _fl_col)
+            tr_b, cm_b = _fl_pool_and_means(df_expert, _fl_col)
+            _tt_col = f'{_lbl}_firstlick_tone_t'
+            _lt_col = f'{_lbl}_firstlick_lick_t'
+            tone_a = _fl_pool_events(df_naive, _tt_col)
+            tone_b = _fl_pool_events(df_expert, _tt_col)
+            lick_a = _fl_pool_events(df_naive, _lt_col)
+            lick_b = _fl_pool_events(df_expert, _lt_col)
+            bin_centers_s, pvals = plot_trace_compare_panel(
+                tr_a, tr_b, cm_a, cm_b,
+                label_a=f'Naive (n={n_a})', label_b=f'Expert (n={n_b})',
+                color_a=_FL_EXPERTISE_COLORS['Naive'],
+                color_b=_FL_EXPERTISE_COLORS['Expert'],
+                title=f'{_ctype}: {_lbl} ΔVm at 1st lick (Naive vs Expert)',
+                fs=ws_fs, baseline_sec=-FIRSTLICK_WINDOW[0],
+                recording_sec=FIRSTLICK_WINDOW[1],
+                xlim=firstlick_xlim, ylabel='ΔVm (mV)',
+                tone_times_a=tone_a, tone_times_b=tone_b,
+                tone_hist_label='Tone play',
+                lick_times_a=lick_a, lick_times_b=lick_b,
+                lick_hist_label='Lick',
+                save_dir=_firstlick_savedir,
+                save_name_base=(f'{_ctype}_{_lbl}_Naive_vs_Expert_Vm_at_first_lick_'
+                                f'NaiveCells_{n_a}_ExpertCells_{n_b}'),
+                preview=preview_figures, **SAVE_KW)
+            if pvals is not None and bin_centers_s is not None:
+                pd.DataFrame({'time_s': bin_centers_s, 'p_value': pvals}).to_csv(
+                    os.path.join(_firstlick_savedir,
+                        f'{_ctype}_{_lbl}_Naive_vs_Expert_Vm_at_first_lick_perbin_pvalues.csv'),
+                    index=False)
+
+
+# =========================================================
+# SECTION 2.2 — ΔVm AROUND SPONTANEOUS FIRST-LICKS  (Naive vs Expert)
+# Self-initiated licking, NOT a tone response — so this analysis needs NO DLC
+# tracking (only Sweep_ws_licks + Sweep_ws_Vm + the Bonsai tone events). It runs
+# right after Section 2.1 over ALL whitelisted cells, independent of whether a
+# cell has a DLC good-tracking file.
+#
+# Spontaneous licking = first lick of each bout (new bout after a 0.5 s quiet
+# gap), with the tone trigger window (-0.3 .. +1.0 s around each tone) EXCLUDED.
+# ΔVm is sliced around each spontaneous onset (aligned to "1st lick") and
+# baselined PER EPOCH against its own pre-lick window (SPONTLICK_BASELINE_WIN,
+# default -1.0 .. -0.5 s), so ΔVm≈0 there and the trace shows the lick-locked
+# change. One figure per cell type (D1, D2, CIN), each comparing Naive vs Expert
+# — the layout of the reference panel (dSPN = D1, iSPN = D2, plus CINs). Cell is
+# the statistical unit (per-bin Mann-Whitney across cells, N = cells).
+# =========================================================
+#%%
+from sippylab_analysis import vm_around_onsets
+from sippylab_analysis.ephys_processing import remove_aps_and_interpolate as _remove_aps
+
+_SL_SWEEP = 'GoNoGo'              # sweep whose lick/Vm/tones drive this analysis
+spont_lick_xlim = (-0.5, 0.5)    # x-window for the ΔVm @ spontaneous-lick panels
+# Per-epoch pre-lick baseline window (s, relative to the 1st lick).
+SPONTLICK_BASELINE_WIN = (-1.0, -0.5)
+# Naive / Expert colors matching the reference figure (green = Naive, blue = Expert).
+_EXPERTISE_COLORS = {'Naive': '#2ca02c', 'Expert': '#1f77b4'}
+
+
+def _sl_pool_and_means(df, col):
+    """Pool all epochs (mean±SEM band) + one nanmean-per-CELL (per-bin stats)."""
+    traces, cell_means = [], []
+    if col not in df.columns:
+        return traces, cell_means
+    for trials in df[col]:
+        ts = safe_array_list(trials)
+        if ts:
+            traces.extend(ts)
+            cell_means.append(np.nanmean(np.vstack(ts), axis=0))
+    return traces, cell_means
+
+
+# --- Build the spontaneous-lick ΔVm dataset (one row per whitelisted cell) ----
+spont_lick_rows = []
+for _, _cell_row in dataset_cells_filtered.iterrows():
+    _mouse = str(_cell_row['Mouse_ID'])
+    _cell = int(_cell_row['Cell_counter'])
+    _sd = final_master_dataset[
+        (final_master_dataset['Mouse_ID'].astype(str) == _mouse) &
+        (final_master_dataset['Cell_counter'] == _cell) &
+        (final_master_dataset['Sweep_type'] == _SL_SWEEP)
+    ]
+    if _sd.empty:
+        continue
+    _sweep_row = _sd.iloc[0]
+    _vm_raw = _sweep_row.get('Sweep_ws_Vm')
+    _lick_raw = _sweep_row.get('Sweep_ws_licks')
+    if _vm_raw is None or _lick_raw is None:
+        continue
+
+    # Tone events (WaveSurfer samples) from this sweep's Bonsai state transitions
+    # — same derivation as Section 3.1, used only to exclude the tone window.
+    _sound_ws_indices = []
+    if _sweep_row['Bonsai_StateTransitions'] is not None:
+        _bon = normalize_bonsai_dataframe(_sweep_row['Bonsai_StateTransitions'][0])
+        _tones = _bon[_bon['state_id'].isin(['Go', 'NoGo', 'CatchGo',
+                                             'CatchNoGo', 'Tone'])]
+        _sound_ws_indices = (_tones['Wavesurfer'].dropna()
+                             .astype(float).values.tolist())
+
+    # AP-remove the whole Vm trace ONCE; detect spontaneous bout-onset licks;
+    # slice ΔVm (per-epoch pre-lick-window baseline) around each.
+    _vm_clean = _remove_aps(np.asarray(_vm_raw, dtype=float),
+                            sampling_rate=ws_fs,
+                            cell_type=str(_cell_row.get('Cell_type', '')))[0]
+    _spont_lick_idx = spontaneous_lick_onsets(
+        np.asarray(_lick_raw, dtype=float), _sound_ws_indices, fs=ws_fs,
+        threshold=lick_threshold, min_ili_sec=min_ili_sec,
+        tone_pre_sec=0.3, tone_post_sec=1.0, bout_gap_sec=0.5)
+    _spont_eps = vm_around_onsets(
+        _vm_clean, _spont_lick_idx, baseline_sec=baseline_sec,
+        record_sec=recording_sec, ws_fs=ws_fs, delta=True,
+        baseline_window=SPONTLICK_BASELINE_WIN)
+    spont_lick_rows.append({
+        'Mouse_ID':          _mouse,
+        'Cell_counter':      _cell,
+        'Cell_type':         _cell_row['Cell_type'],
+        'Behavior_Category': _cell_row['Behavior_Category'],
+        'Vm_at_SpontLick_onset_all': _spont_eps,
+        'SpontLick_onset_n': len(_spont_eps),
+    })
+
+dataset_spont_lick = apply_exclusions(
+    pd.DataFrame(spont_lick_rows), label='Section 2.2: Vm@spontaneous-lick')
+print(f"Section 2.2: Vm@spontaneous-lick cells: {len(dataset_spont_lick)} "
+      f"(of {len(dataset_cells_filtered)} whitelisted)")
+
+# --- Plot: one figure per cell type, Naive vs Expert -------------------------
+print(f"\n{'='*30}\nSection 2.2 — ΔVm @ spontaneous first-lick (Naive vs Expert)\n{'='*30}")
+_spontlick_savedir = os.path.join(analysis_folder, 'Vm_at_spontaneous_lick')
+os.makedirs(_spontlick_savedir, exist_ok=True)
+_SL_COL, _SL_N = 'Vm_at_SpontLick_onset_all', 'SpontLick_onset_n'
+if not dataset_spont_lick.empty and _SL_COL in dataset_spont_lick.columns:
+    for _ctype in ('D1', 'D2', 'CIN'):
+        df_ct = dataset_spont_lick.loc[dataset_spont_lick['Cell_type'] == _ctype]
+        if df_ct.empty:
+            continue
+        df_naive = filter_cells(
+            df_ct.loc[df_ct['Behavior_Category'] == 'Naive'],
+            _SL_N, min_trials_per_cell, group_cat=None)
+        df_expert = filter_cells(
+            df_ct.loc[df_ct['Behavior_Category'] == 'Expert'],
+            _SL_N, min_trials_per_cell, group_cat=None)
+        n_a, n_b = len(df_naive), len(df_expert)
+        print(f"SpontLick {_ctype}: Naive {n_a} cells | Expert {n_b} cells")
+        if n_a == 0 and n_b == 0:
+            continue
+        tr_a, cm_a = _sl_pool_and_means(df_naive, _SL_COL)
+        tr_b, cm_b = _sl_pool_and_means(df_expert, _SL_COL)
+        bin_centers_s, pvals = plot_trace_compare_panel(
+            tr_a, tr_b, cm_a, cm_b,
+            label_a=f'Naive (n={n_a})', label_b=f'Expert (n={n_b})',
+            color_a=_EXPERTISE_COLORS['Naive'], color_b=_EXPERTISE_COLORS['Expert'],
+            title=f'{_ctype}: ΔVm at spontaneous 1st lick (Naive vs Expert)',
+            fs=ws_fs, baseline_sec=baseline_sec, recording_sec=recording_sec,
+            xlim=spont_lick_xlim, ylabel='ΔVm (mV)',
+            save_dir=_spontlick_savedir,
+            save_name_base=(f'{_ctype}_Naive_vs_Expert_Vm_at_spontaneous_lick_'
+                            f'NaiveCells_{n_a}_ExpertCells_{n_b}'),
+            preview=preview_figures, **SAVE_KW)
+        if pvals is not None and bin_centers_s is not None:
+            pd.DataFrame({'time_s': bin_centers_s, 'p_value': pvals}).to_csv(
+                os.path.join(_spontlick_savedir,
+                    f'{_ctype}_Naive_vs_Expert_Vm_at_spontaneous_lick_perbin_pvalues.csv'),
+                index=False)
 
 
 # =========================================================

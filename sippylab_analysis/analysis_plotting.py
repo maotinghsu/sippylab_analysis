@@ -30,6 +30,10 @@ def plot_trace_compare_panel(traces_a, traces_b, cell_means_a, cell_means_b,
                              xlim=(-0.2, 1.0), ylim=None,
                              ylabel='Signal',
                              pval_bin_ms=10, pval_clip=(0.001, 1.0),
+                             tone_times_a=None, tone_times_b=None,
+                             tone_hist_bin_ms=20, tone_hist_label='Tone',
+                             lick_times_a=None, lick_times_b=None,
+                             lick_hist_bin_ms=20, lick_hist_label='Lick',
                              save_dir=None, save_name_base=None,
                              save_figures=True, save_svg=True, save_png=True,
                              png_dpi=300, preview=True):
@@ -52,17 +56,36 @@ def plot_trace_compare_panel(traces_a, traces_b, cell_means_a, cell_means_b,
         Samples/sec of the traces (CAM0_FS for movement, ws_fs for Vm@onset).
     ylabel : str
         Y label (e.g. 'Pupil ΔZ', 'Whisker_1 Z', 'Vm (mV)').
+    tone_times_a, tone_times_b : list of float or None
+        Per-group event times (s, relative to t=0) to histogram in a row BELOW the
+        p-value strip. Used by the first-lick-aligned panels to show the TONE-play
+        distribution (tone time = -reaction time). When both are None the tone row
+        is omitted (back-compatible).
+    lick_times_a, lick_times_b : list or None
+        Per-group ALL-lick times (s, relative to t=0; 100 ms-debounced) to
+        histogram in a row BELOW the tone histogram. Each element may be a flat
+        list or a list-of-lists (per trial) — both are flattened. When both are
+        None the lick row is omitted.
 
     Returns
     -------
     (bin_centers_s, pvals) — per-bin time centers (s) and p-values, or (None, None).
     """
-    fig = plt.figure(figsize=(8, 5), constrained_layout=True)
+    _has_tone = (tone_times_a is not None) or (tone_times_b is not None)
+    _has_lick = (lick_times_a is not None) or (lick_times_b is not None)
+    _extra = _has_tone + _has_lick
+    fig = plt.figure(figsize=(8, 5 + 0.7 * _extra), constrained_layout=True)
     fig.set_constrained_layout_pads(w_pad=0.04, h_pad=0.04,
                                      wspace=0.02, hspace=0.03)
-    gs = fig.add_gridspec(nrows=2, ncols=1, height_ratios=[4, 0.4])
+    heights = [4, 0.4] + [1.2] * _extra
+    gs = fig.add_gridspec(nrows=2 + _extra, ncols=1, height_ratios=heights)
     ax_sig = fig.add_subplot(gs[0])
     ax_pval = fig.add_subplot(gs[1], sharex=ax_sig)
+    _r = 2
+    ax_tone = fig.add_subplot(gs[_r], sharex=ax_sig) if _has_tone else None
+    if _has_tone:
+        _r += 1
+    ax_lick = fig.add_subplot(gs[_r], sharex=ax_sig) if _has_lick else None
 
     # Top: mean ± SEM for both groups (nan-safe)
     for traces, color, label in [(traces_a, color_a, label_a),
@@ -116,7 +139,48 @@ def plot_trace_compare_panel(traces_a, traces_b, cell_means_a, cell_means_b,
         cb.ax.tick_params(labelsize=7)
         # (significance is conveyed by the p-value colour strip below; no stars.)
     ax_pval.axvline(0, color='orange', linewidth=2)
-    ax_pval.set_xlabel('Time from event (s)', fontweight='bold')
+
+    def _flatten(seq):
+        """Flatten a per-group event list (flat or list-of-lists) -> 1-D array."""
+        flat = []
+        for el in (seq or []):
+            if isinstance(el, (list, tuple, np.ndarray)):
+                flat.extend(float(x) for x in el)
+            else:
+                flat.append(float(el))
+        return np.asarray(flat, dtype=float)
+
+    def _draw_hist(ax, data_a, data_b, bin_ms, ylab):
+        bin_w = max(1e-3, bin_ms / 1000.0)
+        edges = np.arange(xlim[0], xlim[1] + bin_w, bin_w)
+        drawn = False
+        for data, color, label in [(data_a, color_a, label_a),
+                                   (data_b, color_b, label_b)]:
+            arr = _flatten(data)
+            if arr.size == 0:
+                continue
+            ax.hist(arr, bins=edges, color=color, alpha=0.45, label=label)
+            drawn = True
+        ax.axvline(0, color='orange', linewidth=2)
+        ax.set_ylabel(ylab, fontweight='bold')
+        ax.set_xlim(*xlim)
+        if drawn:
+            ax.legend(frameon=False, loc='upper left', fontsize=7)
+
+    # Optional histogram rows below the p-value strip (tone first, then licks).
+    _bottom_ax = ax_pval                     # row that carries the x-axis label
+    if ax_tone is not None:
+        _draw_hist(ax_tone, tone_times_a, tone_times_b,
+                   tone_hist_bin_ms, tone_hist_label)
+        ax_pval.tick_params(labelbottom=False)
+        _bottom_ax = ax_tone
+    if ax_lick is not None:
+        if ax_tone is not None:
+            ax_tone.tick_params(labelbottom=False)
+        _draw_hist(ax_lick, lick_times_a, lick_times_b,
+                   lick_hist_bin_ms, lick_hist_label)
+        _bottom_ax = ax_lick
+    _bottom_ax.set_xlabel('Time from event (s)', fontweight='bold')
 
     sns.despine()
     save_figure_multi(fig, save_dir, save_name_base,

@@ -152,6 +152,140 @@ def first_lick_probability_psth(lick_trials, fs, threshold=0.1,
     return bin_centers, prob, n_trials, first_lick_times
 
 
+def spontaneous_lick_onsets(lick_trace, sound_ws_indices, fs=20000,
+                            threshold=0.1, min_ili_sec=0.05,
+                            tone_pre_sec=0.0, tone_post_sec=1.0,
+                            bout_gap_sec=0.5):
+    """First-lick of each SPONTANEOUS lick bout across a whole recording.
+
+    Operates on the whole-sweep lick analog trace (``Sweep_ws_licks``, WaveSurfer
+    samples at ``fs``) — NOT on per-trial epochs. Detects every lick crossing,
+    groups them into bouts (a new bout starts after a quiet gap of
+    ``bout_gap_sec``), keeps each bout's FIRST lick, then drops any bout-onset
+    that falls inside a tone window ``[tone - tone_pre_sec, tone + tone_post_sec]``
+    around any event in ``sound_ws_indices``. This is the lick analogue of
+    :func:`~sippylab_analysis.dlc_kinematics.filter_spontaneous_movements`: it
+    yields licking that is NOT a tone-evoked / reward-window response, so the
+    Vm sliced around these onsets reflects self-initiated (spontaneous) licking.
+
+    Parameters
+    ----------
+    lick_trace : array
+        Whole-recording lick analog trace (same length/axis as the cell's Vm).
+    sound_ws_indices : list of float
+        Tone-event WaveSurfer sample indices (already built by run_analysis.py).
+    tone_pre_sec, tone_post_sec : float
+        Exclusion window around each tone (default: 0 s before, 1.0 s after — i.e.
+        "exclude tone trigger window (1 second after tone)").
+    bout_gap_sec : float
+        A lick begins a new bout only if >= this long after the previous lick;
+        the first lick of each bout is the alignment point (matches "1st lick").
+
+    Returns
+    -------
+    list of int — WaveSurfer sample indices of spontaneous bout-onset licks.
+    """
+    events = detect_lick_events(np.asarray(lick_trace), fs=fs,
+                                threshold=threshold, min_ili_sec=min_ili_sec)
+    if len(events) == 0:
+        return []
+    # First lick of each bout (new bout after a quiet gap of bout_gap_sec).
+    gap = int(bout_gap_sec * fs)
+    bout_onsets = [int(events[0])]
+    for idx in events[1:]:
+        if idx - bout_onsets[-1] >= gap:
+            bout_onsets.append(int(idx))
+    # Drop bout-onsets inside any tone exclusion window.
+    pre = tone_pre_sec * fs
+    post = tone_post_sec * fs
+    sounds = list(sound_ws_indices or [])
+    out = [idx for idx in bout_onsets
+           if all(not (s - pre <= idx <= s + post) for s in sounds)]
+    return out
+
+
+def firstlick_aligned_vm(vm_trials, lick_trials, fs=20000,
+                         tone_baseline_sec=1.0,
+                         lick_threshold=0.1, min_ili_sec=0.05,
+                         exclude_pre_sec=0.2,
+                         window=(-0.5, 0.5), return_events=False,
+                         lick_debounce_sec=0.1):
+    """Re-align tone-aligned Vm epochs to each trial's FIRST lick after the tone.
+
+    Inputs are the TONE-aligned epochs already produced by the Section 1 build
+    (``Vm_<outcome>_all`` / ``Lick_<outcome>_all``): t=0 = tone, the tone sample
+    sits at index ``tone_baseline_sec*fs``, and the Vm epochs are ALREADY
+    AP-cleaned and baselined to the -0.2..0 s pre-tone window by ``Datanormalizer``
+    (so this function does NOT re-baseline).
+
+    For each trial:
+      * find the first lick crossing AFTER the tone (sample index > tone index);
+      * DROP the trial if that first lick falls within ``exclude_pre_sec`` after
+        the tone (too fast / overlaps the baseline edge — i.e. first lick in
+        ``(0, exclude_pre_sec]`` s);
+      * otherwise re-slice the Vm so t=0 is the first lick, over ``window``
+        (seconds), e.g. (-0.5, +0.5).
+
+    Trials whose lick window runs off either end of the tone epoch are skipped.
+
+    Parameters
+    ----------
+    lick_debounce_sec : float
+        Debounce for the ALL-lick times returned with ``return_events`` (default
+        0.1 s = 100 ms): consecutive licks closer than this collapse to one count,
+        so a single bout of rapid piezo oscillations is counted once. This is
+        independent of ``min_ili_sec`` (which gates first-lick detection).
+
+    Returns
+    -------
+    list of 1-D Vm arrays (length ``(window[1]-window[0])*fs + 1``), each aligned
+    to the first lick. If ``return_events`` is True, returns
+    ``(epochs, tone_times, lick_times)``:
+      * ``tone_times`` — per kept trial, the TONE time relative to the first lick
+        (s): ``-(first_lick - tone)`` = negative reaction time (how long BEFORE
+        the lick the tone played; always <= -exclude_pre_sec).
+      * ``lick_times`` — per kept trial, a list of ALL (100 ms-debounced) lick
+        times within ``window`` relative to that trial's first lick (s); the first
+        lick itself is at 0.
+    """
+    vm_trials = safe_array_list(vm_trials)
+    lick_trials = safe_array_list(lick_trials)
+    if not vm_trials or not lick_trials:
+        return ([], [], []) if return_events else []
+    tone_idx = int(round(tone_baseline_sec * fs))
+    excl_idx = tone_idx + int(round(exclude_pre_sec * fs))
+    pre = int(round(-window[0] * fs))
+    post = int(round(window[1] * fs))
+    debounce = max(min_ili_sec, lick_debounce_sec)
+    out, tone_times, lick_times = [], [], []
+    for vm, lk in zip(vm_trials, lick_trials):
+        vm = np.asarray(vm, dtype=float)
+        lk = np.asarray(lk, dtype=float)
+        # First-lick detection uses min_ili_sec (the alignment point).
+        events = detect_lick_events(lk, fs=fs, threshold=lick_threshold,
+                                    min_ili_sec=min_ili_sec)
+        after = events[events > tone_idx]
+        if len(after) == 0:
+            continue
+        first = int(after[0])
+        if first <= excl_idx:                      # first lick in (0, exclude_pre]
+            continue
+        start, end = first - pre, first + post + 1
+        if start < 0 or end > len(vm):
+            continue
+        out.append(vm[start:end])
+        tone_times.append(-(first - tone_idx) / fs)   # tone time rel. to lick (s)
+        if return_events:
+            # All licks at the 100 ms debounce, expressed relative to the first
+            # lick and kept within the plotting window.
+            dlicks = detect_lick_events(lk, fs=fs, threshold=lick_threshold,
+                                        min_ili_sec=debounce)
+            rel = (dlicks - first) / fs
+            rel = rel[(rel >= window[0]) & (rel <= window[1])]
+            lick_times.append(rel.tolist())
+    return (out, tone_times, lick_times) if return_events else out
+
+
 # =========================================================
 # PSTH / TRACE STATISTICS
 # =========================================================
