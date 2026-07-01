@@ -6,11 +6,60 @@ Math, stats, and data-wrangling helpers for the Go/NoGo cell-level pipeline.
 No matplotlib calls here — keep this module pure data/numerics so it can be
 reused and unit-tested independently of any figure code.
 """
+import ast
 import os
 import numpy as np
 from scipy.stats import mannwhitneyu, sem
 
 from sippylab_analysis.ephys_processing import find_ap_peaks
+
+
+# =========================================================
+# PARAMETER-SNAPSHOT READER  (analysis_parameters.txt)
+# =========================================================
+def read_parameter_file(path):
+    """Parse a SECTIONED ``analysis_parameters.txt`` (written by
+    ``run_analysis.save_analysis_parameters``) into an ordered mapping
+    ``{section_name: {param: value}}``.
+
+    File format: ``[Section name]`` headers group the following ``name = <repr>``
+    lines; ``#`` comments and blank lines are ignored. Values are parsed with
+    :func:`ast.literal_eval` (so ints/floats/tuples/lists/strings come back as
+    real objects); anything that fails to eval (e.g. the ``'(not set yet)'``
+    sentinel) is kept as its raw string. Lines before the first ``[header]`` go
+    under a ``'General'`` section. Section order is preserved.
+
+    Returns ``{}`` if the file is missing / unreadable (never raises).
+    """
+    import collections
+    sections = collections.OrderedDict()
+    try:
+        with open(path, 'r') as fh:
+            text = fh.read()
+    except (OSError, TypeError):
+        return {}
+    current = 'General'
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith('#'):
+            continue
+        if s.startswith('[') and s.endswith(']'):
+            current = s[1:-1].strip()
+            sections.setdefault(current, collections.OrderedDict())
+            continue
+        if '=' not in s:
+            continue
+        name, _, raw = s.partition('=')
+        name, raw = name.strip(), raw.strip()
+        try:
+            val = ast.literal_eval(raw)
+        except (ValueError, SyntaxError):
+            val = raw
+        sections.setdefault(current, collections.OrderedDict())[name] = val
+    # Drop an empty leading 'General' if the file started with a header.
+    if 'General' in sections and not sections['General']:
+        del sections['General']
+    return sections
 
 
 # =========================================================
@@ -679,9 +728,6 @@ def kruskal_dunn_stats(groups_dict, p_adjust='bonferroni'):
                            Pairwise Dunn p-values (only if KW has >=2 groups
                            with >=2 samples each); empty list otherwise.
     """
-    import scikit_posthocs as sp
-    import pandas as pd
-
     # Keep only groups with at least 2 non-nan values
     clean = {k: np.asarray(v)[~np.isnan(np.asarray(v))]
              for k, v in groups_dict.items()}
@@ -691,28 +737,61 @@ def kruskal_dunn_stats(groups_dict, p_adjust='bonferroni'):
     if len(labels) < 2:
         return np.nan, np.nan, []
 
-    # --- Kruskal-Wallis omnibus ---
+    # --- Kruskal-Wallis omnibus (scipy; always available) ---
     try:
         kw_stat, kw_p = kruskal(*[clean[k] for k in labels])
     except ValueError:
         return np.nan, np.nan, []
 
-    # --- Dunn's post-hoc (long-format input) ---
-    values, group_labels = [], []
-    for k in labels:
-        values.extend(clean[k].tolist())
-        group_labels.extend([k] * len(clean[k]))
-    long_df = pd.DataFrame({'value': values, 'group': group_labels})
-
-    dunn = sp.posthoc_dunn(long_df, val_col='value', group_col='group',
-                           p_adjust=p_adjust)
-
-    dunn_results = []
     from itertools import combinations
-    for la, lb in combinations(labels, 2):
-        p = dunn.loc[la, lb]
-        dunn_results.append((la, lb, p, stars_from_p(p)))
 
+    # --- Post-hoc pairwise tests ---
+    # Prefer Dunn's test (scikit_posthocs) when it is installed. If it is not
+    # (it is not part of the default env), fall back to pairwise Mann-Whitney U
+    # with the SAME multiple-comparison correction applied via statsmodels, or an
+    # uncorrected Mann-Whitney as a last resort. The figure/stat still render.
+    try:
+        import scikit_posthocs as sp
+        import pandas as pd
+        values, group_labels = [], []
+        for k in labels:
+            values.extend(clean[k].tolist())
+            group_labels.extend([k] * len(clean[k]))
+        long_df = pd.DataFrame({'value': values, 'group': group_labels})
+        dunn = sp.posthoc_dunn(long_df, val_col='value', group_col='group',
+                               p_adjust=p_adjust)
+        dunn_results = [
+            (la, lb, dunn.loc[la, lb], stars_from_p(dunn.loc[la, lb]))
+            for la, lb in combinations(labels, 2)
+        ]
+        return kw_stat, kw_p, dunn_results
+    except ImportError:
+        pass
+
+    # Fallback: pairwise Mann-Whitney U (scipy), corrected if statsmodels is
+    # present, otherwise raw p-values.
+    pairs, raw_p = [], []
+    for la, lb in combinations(labels, 2):
+        try:
+            _, p = mannwhitneyu(clean[la], clean[lb], alternative='two-sided')
+        except ValueError:
+            p = np.nan
+        pairs.append((la, lb)); raw_p.append(p)
+
+    adj_p = list(raw_p)
+    try:
+        from statsmodels.stats.multitest import multipletests
+        finite = [i for i, p in enumerate(raw_p) if np.isfinite(p)]
+        if finite:
+            corrected = multipletests([raw_p[i] for i in finite],
+                                      method=p_adjust)[1]
+            for i, c in zip(finite, corrected):
+                adj_p[i] = c
+    except Exception:
+        pass  # statsmodels absent / method unknown -> use raw p-values
+
+    dunn_results = [(la, lb, p, stars_from_p(p))
+                    for (la, lb), p in zip(pairs, adj_p)]
     return kw_stat, kw_p, dunn_results
 def pairwise_stats(groups_dict, celltype_order):
     """All pairwise Mann-Whitney U tests between groups present in

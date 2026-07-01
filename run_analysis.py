@@ -48,7 +48,10 @@ from sippylab_analysis.analysis_plotting import (
     scatter_with_mean, plot_fi_curve,
     intrinsic_by_expertise_plot,
     plot_celltype_heatmaps,
+    plot_paired_outcome_heatmaps,    # Section 2 shared-cell paired heatmaps
+    plot_two_panel_heatmap,          # Section 3.2 independent two-panel heatmaps
     plot_trace_compare_panel,        # Section 3.2 movement/Vm@onset panels
+    plot_analysis_pipeline,          # pipeline-documentation flowchart
 )
 
 
@@ -96,6 +99,7 @@ vm_xlim   = (-0.2, 1.0)
 vm_ylim   = (-5,  10)
 lick_ylim = (0,   0.2)
 ap_ylim   = None
+heatmap_vlim = (-15, 15)   # color scale for the per-cell Vm heatmaps (ΔVm, mV)
 
 save_answer  = input("Save figures? (YES/NO): ").strip().upper()
 save_figures = (save_answer == 'YES')
@@ -106,6 +110,103 @@ png_dpi   = 300
 
 SAVE_KW = dict(save_figures=save_figures, save_svg=save_svg,
                save_png=save_png, png_dpi=png_dpi)
+
+
+# =========================================================
+# PARAMETER SNAPSHOT — document the pipeline + parameters to a file
+# =========================================================
+# Parameters GROUPED BY the analysis section that uses them, so the saved file
+# reads like a description of the pipeline. plot_analysis_pipeline() renders this
+# as a top-to-bottom flowchart (one box per section) for showing others exactly
+# what each step did. Constants defined later (Sections 2.x/3.x) are captured
+# when save_analysis_parameters() runs after those sections (called at the end of
+# Section 3.2); if a name isn't set yet it is written as "(not set yet)".
+_PARAM_SECTIONS = [
+    ('Global / sampling', [
+        'ws_fs', 'baseline', 'recording', 'baseline_sec', 'recording_sec',
+        'min_trials_per_cell', 'lick_threshold', 'min_ili_sec',
+    ]),
+    ('Section 1 — pooled cell dataset (GoNoGo)', [
+        'baseline', 'recording', 'EXCLUDE_MICE', 'EXCLUDE_CELLS',
+    ]),
+    ('Section 2 — Vm / AP by cell type', [
+        'vm_xlim', 'vm_ylim', 'lick_ylim', 'ap_ylim', 'heatmap_vlim',
+        'min_trials_per_cell',
+    ]),
+    ('Section 2.1 — Vm @ first lick (Hit / FalseAlarm)', [
+        'FIRSTLICK_WINDOW', 'FIRSTLICK_EXCLUDE_PRE_SEC',
+        'FIRSTLICK_LICK_DEBOUNCE_SEC', 'firstlick_xlim',
+    ]),
+    ('Section 2.2 — Vm @ spontaneous lick', [
+        'SPONTLICK_TONE_PRE_SEC', 'SPONTLICK_TONE_POST_SEC',
+        'SPONTLICK_BASELINE_WIN', 'spont_lick_xlim',
+    ]),
+    ('Section 3.1 — DLC movement datasets', [
+        'MOVEMENT_ONSET_Z', 'SECTION3_EXCLUDE_MICE',
+        'config.SOUND_PRE_EXCLUSION_SEC', 'config.SOUND_POST_EXCLUSION_SEC',
+        'config.MOVEMENT_THRESHOLD_Z',
+    ]),
+    ('Section 3.2 — movement viz / stats', [
+        'pupil_xlim', 'vm_onset_xlim', 'movement_z_ylim', 'vm_onset_ylim',
+        'movement_z_heatmap_vlim', 'vm_onset_heatmap_vlim',
+        'SECTION32_EXCLUDE_MICE',
+    ]),
+    ('Intrinsic / F-I', [
+        'CHAR_BASELINE_SEC', 'FI_RATE_SCALE', 'FI_CURRENT_SCALE',
+    ]),
+    ('Output / saving', [
+        'save_figures', 'save_svg', 'save_png', 'preview_figures', 'png_dpi',
+    ]),
+]
+
+
+def save_analysis_parameters(path=None, extra=None):
+    """Write the analysis pipeline + parameters to a SECTIONED text file.
+
+    The file groups parameters under ``[Section ...]`` headers (per
+    ``_PARAM_SECTIONS``) so it documents what each analysis step did, and can be
+    rendered as a flowchart by
+    :func:`sippylab_analysis.plot_analysis_pipeline`. ``config.*`` names are read
+    from the package config module. Names not yet defined are written as
+    "(not set yet)". Pass ``extra={'Section': {name: val}}`` to add rows.
+    Returns the file path.
+    """
+    import datetime as _dt
+    if path is None:
+        path = os.path.join(analysis_folder, 'analysis_parameters.txt')
+    g = globals()
+    try:
+        import sippylab_analysis.config as _cfg
+    except Exception:                             # pragma: no cover
+        _cfg = None
+
+    def _resolve(name):
+        if name.startswith('config.'):
+            attr = name.split('.', 1)[1]
+            return getattr(_cfg, attr) if (_cfg is not None
+                                           and hasattr(_cfg, attr)) \
+                else "(config unavailable)"
+        return g[name] if name in g else "(not set yet)"
+
+    lines = ["# Analysis pipeline & parameters — run_analysis.py",
+             f"# Written: {_dt.datetime.now().isoformat(timespec='seconds')}",
+             f"# Output folder: {analysis_folder}", ""]
+    for sec_name, names in _PARAM_SECTIONS:
+        lines.append(f"[{sec_name}]")
+        for name in names:
+            lines.append(f"{name} = {_resolve(name)!r}")
+        lines.append("")                          # blank line between sections
+    if extra:
+        for sec_name, kv in extra.items():
+            lines.append(f"[{sec_name}]")
+            for k, v in kv.items():
+                lines.append(f"{k} = {v!r}")
+            lines.append("")
+    with open(path, 'w') as _f:
+        _f.write("\n".join(lines) + "\n")
+    print(f"✅ Saved analysis parameters: {path}")
+    return path
+
 
 NAIVE_COLOR  = '#2ca02c'
 EXPERT_COLOR = '#1f77b4'
@@ -267,6 +368,11 @@ for mouse in go_data['Mouse_ID'].dropna().unique():
         pooled = {oc: {'vm': [], 'lfp': [], 'lick': []}
                   for oc in ['Hit', 'Miss', 'Timeout', 'CorrectRejection',
                               'CatchHit', 'CatchMiss']}
+        # Per-outcome trial counts split by the TONE FREQUENCY the mouse heard.
+        # Go/NoGo tone assignment is counterbalanced per mouse, so the frequency
+        # is read from each sweep's actual Sound ID (via TONE_MAP), not assumed
+        # from the outcome. {outcome: {frequency_str: n_trials}}.
+        freq_counts = {oc: {} for oc in pooled}
         cell_meta = c_data.iloc[0]
 
         for sweep in c_data['Sweep_counter'].dropna().unique():
@@ -304,6 +410,32 @@ for mouse in go_data['Mouse_ID'].dropna().unique():
                     pooled[outcome]['lfp'].extend(
                         safe_array_list(normalized_data[outcome]['lfp']))
 
+            # --- Sound-frequency attribution (Section 2 CSV) -----------------
+            # Read this sweep's Go / NoGo tone IDs, map to frequency via TONE_MAP.
+            # Outcome -> stimulus tone is fixed: Hit/Miss = Go tone; Timeout(FA)/
+            # CorrectRejection = NoGo tone; CatchHit/CatchMiss = 31 (no tone).
+            def _first_sound(state):
+                s = bon_pd.loc[bon_pd['state_id'] == state, 'Sound'] \
+                    if 'Sound' in bon_pd.columns else None
+                if s is None:
+                    return None
+                s = s.dropna()
+                return int(s.iloc[0]) if len(s) else None
+
+            _go_id, _nogo_id = _first_sound('Go'), _first_sound('NoGo')
+            _outcome_tone = {
+                'Hit': _go_id, 'Miss': _go_id,
+                'Timeout': _nogo_id, 'CorrectRejection': _nogo_id,
+                'CatchHit': 31, 'CatchMiss': 31,
+            }
+            for outcome in pooled.keys():
+                n_tr = len(epochs[outcome]['vm'])
+                if n_tr == 0:
+                    continue
+                sid = _outcome_tone.get(outcome)
+                freq = TONE_MAP.get(sid, 'Unknown') if sid is not None else 'Unknown'
+                freq_counts[outcome][freq] = freq_counts[outcome].get(freq, 0) + n_tr
+
         cell_type = cell_meta['Cell_type']
         row_dict = {
             'Mouse_ID':          cell_meta['Mouse_ID'],
@@ -322,6 +454,9 @@ for mouse in go_data['Mouse_ID'].dropna().unique():
             row_dict[f'Vm_{outcome}_all']   = pooled[outcome]['vm']
             row_dict[f'Lick_{outcome}_all'] = pooled[outcome]['lick']
             row_dict[f'{outcome}_trial']    = len(pooled[outcome]['vm'])
+
+        # Per-outcome tone-frequency trial counts (Section 2 CSV source).
+        row_dict['freq_counts'] = freq_counts
 
         for outcome, suffix in OUTCOME_SUFFIX.items():
             metrics = compute_cell_metrics(
@@ -392,12 +527,89 @@ for ctype in cell_types_final:
             group_label=behav_cat,
             ws_fs=ws_fs, baseline_sec=baseline_sec,
             recording_sec=recording_sec,
-            vm_xlim=vm_xlim, cmap='bwr', vmin=-15, vmax=15,
+            vm_xlim=vm_xlim, cmap='bwr',
+            vmin=heatmap_vlim[0], vmax=heatmap_vlim[1],
             min_trials=min_trials_per_cell,
             save_dir=celltype_savedir,
             save_name_base=f'{ctype}_{behav_cat}_Vm_heatmaps_Hit_Miss_FA_CR',
             preview=preview_figures, **SAVE_KW,
         )
+
+    # ---- Paired outcome figures (Expert only): same shared cells throughout ----
+    # For each outcome pair -- Hit/CR, Miss/FA, Hit/Miss, Hit/FA, Miss/CR, FA/CR --
+    # keep only cells with >= min_trials in BOTH outcomes, then draw:
+    #   1. a two-panel per-cell heatmap (same cell on the same row, ordered by the
+    #      first panel's post-tone ΔVm), and
+    #   2. the ΔVm mean±SEM + per-bin Mann-Whitney p-value strip + first-lick PSTH
+    #      + AP firing-rate panel (plot_vm_ap_lick_panel), on that SAME shared set,
+    #      plus a per-bin p-value CSV.
+    _df_expert = df_ct.loc[df_ct['Behavior_Category'] == 'Expert'].copy()
+    if not _df_expert.empty:
+        for _pair, _tag, _la, _lb, _ca, _cb in [
+            ((('Hit', 'Hit'), ('Correct Rejection', 'CorrectRejection')),
+             'Hit_vs_CR', 'Hit', 'Correct Rejection', '#1f77b4', '#2ca02c'),
+            ((('Miss', 'Miss'), ('False Alarm', 'Timeout')),
+             'Miss_vs_FA', 'Miss', 'False Alarm', '#d62728', '#ff7f0e'),
+            ((('Hit', 'Hit'), ('Miss', 'Miss')),
+             'Hit_vs_Miss', 'Hit', 'Miss', '#1f77b4', '#d62728'),
+            ((('Hit', 'Hit'), ('False Alarm', 'Timeout')),
+             'Hit_vs_FA', 'Hit', 'False Alarm', '#1f77b4', '#ff7f0e'),
+            ((('Miss', 'Miss'), ('Correct Rejection', 'CorrectRejection')),
+             'Miss_vs_CR', 'Miss', 'Correct Rejection', '#d62728', '#2ca02c'),
+            ((('False Alarm', 'Timeout'), ('Correct Rejection', 'CorrectRejection')),
+             'FA_vs_CR', 'False Alarm', 'Correct Rejection', '#ff7f0e', '#2ca02c'),
+        ]:
+            (_da, _ka), (_db, _kb) = _pair
+            plot_paired_outcome_heatmaps(
+                _df_expert, ctype, _pair,
+                group_label='Expert',
+                ws_fs=ws_fs, baseline_sec=baseline_sec,
+                recording_sec=recording_sec,
+                vm_xlim=vm_xlim, cmap='bwr',
+                vmin=heatmap_vlim[0], vmax=heatmap_vlim[1],
+                min_trials=min_trials_per_cell,
+                save_dir=celltype_savedir,
+                save_name_base=f'{ctype}_Expert_{_tag}_pairedHeatmap',
+                preview=preview_figures, **SAVE_KW,
+            )
+
+            # Shared-cell set: >= min_trials in BOTH outcomes (Expert).
+            _df_shared = _df_expert[
+                (_df_expert[f'{_ka}_trial'] >= min_trials_per_cell) &
+                (_df_expert[f'{_kb}_trial'] >= min_trials_per_cell)
+            ].copy()
+            _n_sh = len(_df_shared)
+            print(f"{ctype} | Expert {_ka}/{_kb} shared-cell panel: {_n_sh} cells")
+            if _n_sh > 0:
+                _ta = count_trials(_df_shared, f'Vm_{_ka}_all')
+                _tb = count_trials(_df_shared, f'Vm_{_kb}_all')
+                _bc, _pv = plot_vm_ap_lick_panel(
+                    df_a=_df_shared, df_b=_df_shared,
+                    outcome_a=_ka, outcome_b=_kb,
+                    label_a=_la, label_b=_lb, color_a=_ca, color_b=_cb,
+                    title=f'{ctype}: Expert {_la} vs {_lb}',
+                    lick_panel=True,
+                    lick_outcomes=(_ka, _kb),
+                    lick_labels=(f'{_la} first lick', f'{_lb} first lick'),
+                    ws_fs=ws_fs, baseline_sec=baseline_sec,
+                    recording_sec=recording_sec,
+                    vm_xlim=vm_xlim, vm_ylim=vm_ylim,
+                    lick_ylim=lick_ylim, ap_ylim=ap_ylim,
+                    lick_threshold=lick_threshold, min_ili_sec=min_ili_sec,
+                    save_dir=celltype_savedir,
+                    save_name_base=(
+                        f'{ctype}_Expert_{_tag}_withFirstLickPSTH_'
+                        f'Cells_{_n_sh}_{_ka}Trials_{_ta}_{_kb}Trials_{_tb}'
+                    ),
+                    preview=preview_figures, **SAVE_KW,
+                )
+                if _pv is not None and _bc is not None:
+                    pd.DataFrame({'time_s': _bc, 'p_value': _pv}).to_csv(
+                        os.path.join(
+                            celltype_savedir,
+                            f'{ctype}_Expert_{_tag}_perbin_pvalues.csv'),
+                        index=False)
+
     for comp in COMPARISONS:
         if comp['kind'] == 'unpaired':
             outcome = comp['outcome']
@@ -472,40 +684,13 @@ for ctype in cell_types_final:
                 (df_ct[f'{oc_b}_trial'] >= min_trials_per_cell)
             ].copy()
             n_pair = len(df_pair)
-            t_a = count_trials(df_pair, f'Vm_{oc_a}_all')
-            t_b = count_trials(df_pair, f'Vm_{oc_b}_all')
-            print(f"{ctype} | Expert {oc_a}/{oc_b} paired: {n_pair} cells")
+            print(f"{ctype} | Expert {oc_a}/{oc_b} paired-metric plots: {n_pair} cells")
 
-            if n_pair > 0:
-                bin_centers_s, pvals = plot_vm_ap_lick_panel(
-                    df_a=df_pair, df_b=df_pair,
-                    outcome_a=oc_a, outcome_b=oc_b,
-                    label_a=la, label_b=lb, color_a=ca, color_b=cb,
-                    title=f'{ctype}: Expert {la} vs {lb}',
-                    lick_panel=comp['lick_panel'],
-                    lick_outcomes=(oc_a, oc_b),                 # <-- add: ('Timeout', 'CorrectRejection')
-                    lick_labels=(f'{la} first lick',            # <-- add
-                                 f'{lb} first lick'),           # <-- add
-                    ws_fs=ws_fs, baseline_sec=baseline_sec,
-                    recording_sec=recording_sec,
-                    vm_xlim=vm_xlim, vm_ylim=vm_ylim,
-                    lick_ylim=lick_ylim, ap_ylim=ap_ylim,
-                    lick_threshold=lick_threshold, min_ili_sec=min_ili_sec,
-                    save_dir=celltype_savedir,
-                    save_name_base=(
-                        f'{ctype}_Expert_FalseAlarm_vs_{sx_b}_withFirstLickPSTH_'
-                        f'Cells_{n_pair}_FalseAlarmTrials_{t_a}_{sx_b}Trials_{t_b}'
-                    ),
-                    preview=preview_figures, **SAVE_KW,
-                )
-                if pvals is not None and bin_centers_s is not None:
-                    pd.DataFrame({'time_s': bin_centers_s,
-                                  'p_value': pvals}).to_csv(
-                        os.path.join(
-                            celltype_savedir,
-                            f'{ctype}_Expert_FalseAlarm_vs_{sx_b}_perbin_pvalues.csv'),
-                        index=False)
-
+            # NOTE: the ΔVm mean±SEM + p-value strip + first-lick PSTH + AP panel
+            # for FalseAlarm vs CR is now produced (together with a per-cell
+            # heatmap) by the unified paired-outcome block above (the 'FA_vs_CR'
+            # entry). This comparison keeps ONLY its unique per-metric paired
+            # scatter plots to avoid drawing the same panel twice.
             if n_pair >= 1:
                 for col_suffix, file_tag, plot_title, ylabel in METRICS:
                     paired_plot(
@@ -523,6 +708,46 @@ for ctype in cell_types_final:
             if n_pair < 2:
                 print(f"{ctype}: only {n_pair} paired cells — "
                       f"Wilcoxon stats not valid.")
+
+
+# =========================================================
+# SECTION 2 SOUND-FREQUENCY COUNTS  (per-figure tone breakdown -> CSV)
+# For each Section-2 grouping (Cell_type x Behavior_Category x outcome), count
+# how many trials of each tone frequency (5.6 kHz / 11 kHz / no tone) contributed,
+# using the per-trial Sound ID captured in Section 1 (freq_counts). Only cells
+# reaching min_trials_per_cell in that outcome are counted, matching the figures.
+# =========================================================
+_freq_rows = []
+for _, _cr in dataset_cells.iterrows():
+    _fc = _cr.get('freq_counts')
+    if not isinstance(_fc, dict):
+        continue
+    _ct = _cr.get('Cell_type')
+    _grp = _cr.get('Behavior_Category')
+    for _oc, _by_freq in _fc.items():
+        # Only cells that qualify for the figure (>= min_trials in this outcome).
+        if int(_cr.get(f'{_oc}_trial', 0)) < min_trials_per_cell:
+            continue
+        for _freq, _n in _by_freq.items():
+            _freq_rows.append({
+                'Cell_type': _ct, 'Behavior_Category': _grp,
+                'outcome': _oc, 'frequency': _freq, 'n_trials': int(_n),
+            })
+
+if _freq_rows:
+    _freq_df = (pd.DataFrame(_freq_rows)
+                .groupby(['Cell_type', 'Behavior_Category', 'outcome',
+                          'frequency'], as_index=False)
+                .agg(n_trials=('n_trials', 'sum'),
+                     n_cells=('n_trials', 'size')))
+else:
+    _freq_df = pd.DataFrame(columns=['Cell_type', 'Behavior_Category',
+                                     'outcome', 'frequency',
+                                     'n_trials', 'n_cells'])
+_freq_csv = os.path.join(analysis_folder, 'Section2_sound_frequency_counts.csv')
+_freq_df.to_csv(_freq_csv, index=False)
+print(f"✅ Saved Section 2 sound-frequency counts: {_freq_csv} "
+      f"({len(_freq_df)} rows)")
 
 
 # =========================================================
@@ -709,15 +934,26 @@ if not dataset_firstlick.empty:
 # the statistical unit (per-bin Mann-Whitney across cells, N = cells).
 # =========================================================
 #%%
-from sippylab_analysis import vm_around_onsets
+from sippylab_analysis import vm_around_onsets, LickQCRunner
 from sippylab_analysis.ephys_processing import remove_aps_and_interpolate as _remove_aps
 
 _SL_SWEEP = 'GoNoGo'              # sweep whose lick/Vm/tones drive this analysis
 spont_lick_xlim = (-0.5, 0.5)    # x-window for the ΔVm @ spontaneous-lick panels
 # Per-epoch pre-lick baseline window (s, relative to the 1st lick).
 SPONTLICK_BASELINE_WIN = (-1.0, -0.5)
+# Tone-exclusion window (s) around each tone: a lick onset in
+# [tone - PRE, tone + POST] is rejected as tone-evoked (not spontaneous). Used
+# for BOTH the detection and the QC-overlay shading so they always agree.
+SPONTLICK_TONE_PRE_SEC = 0.3
+SPONTLICK_TONE_POST_SEC = 2.0
 # Naive / Expert colors matching the reference figure (green = Naive, blue = Expert).
 _EXPERTISE_COLORS = {'Naive': '#2ca02c', 'Expert': '#1f77b4'}
+
+# Ask-once QC gate for the spontaneous-lick detection (parallel to the Section
+# 3.1 DLCQCRunner). Asks "QC spontaneous licks for cell N?" — YES shows the lick
+# trace with detected events + excluded tone windows; NO proceeds and silences
+# further asks for the session. None if PyQt/pyqtgraph is unavailable (headless).
+_spont_lick_qc = LickQCRunner() if LickQCRunner is not None else None
 
 
 def _sl_pool_and_means(df, col):
@@ -753,13 +989,19 @@ for _, _cell_row in dataset_cells_filtered.iterrows():
 
     # Tone events (WaveSurfer samples) from this sweep's Bonsai state transitions
     # — same derivation as Section 3.1, used only to exclude the tone window.
+    # _bon_qc keeps the state labels (for the QC overlay); catch states are
+    # collapsed to a single 'CatchTrial' category for a clean legend.
     _sound_ws_indices = []
+    _bon_qc = None
     if _sweep_row['Bonsai_StateTransitions'] is not None:
         _bon = normalize_bonsai_dataframe(_sweep_row['Bonsai_StateTransitions'][0])
         _tones = _bon[_bon['state_id'].isin(['Go', 'NoGo', 'CatchGo',
                                              'CatchNoGo', 'Tone'])]
         _sound_ws_indices = (_tones['Wavesurfer'].dropna()
                              .astype(float).values.tolist())
+        _bon_qc = _bon.copy()
+        _bon_qc['state_id'] = _bon_qc['state_id'].replace(
+            {'CatchGo': 'CatchTrial', 'CatchNoGo': 'CatchTrial'})
 
     # AP-remove the whole Vm trace ONCE; detect spontaneous bout-onset licks;
     # slice ΔVm (per-epoch pre-lick-window baseline) around each.
@@ -769,7 +1011,21 @@ for _, _cell_row in dataset_cells_filtered.iterrows():
     _spont_lick_idx = spontaneous_lick_onsets(
         np.asarray(_lick_raw, dtype=float), _sound_ws_indices, fs=ws_fs,
         threshold=lick_threshold, min_ili_sec=min_ili_sec,
-        tone_pre_sec=0.3, tone_post_sec=1.0, bout_gap_sec=0.5)
+        tone_pre_sec=SPONTLICK_TONE_PRE_SEC,
+        tone_post_sec=SPONTLICK_TONE_POST_SEC, bout_gap_sec=0.5)
+
+    # Optional per-cell QC: preview the lick trace with the detected spontaneous
+    # licks marked (+ excluded tone windows). Asks once; NO proceeds to analysis
+    # and silences further asks. Uses the SAME tone-exclusion window as detection.
+    if _spont_lick_qc is not None:
+        _spont_lick_qc.maybe_preview(
+            np.asarray(_lick_raw, dtype=float), _spont_lick_idx,
+            sound_ws_indices=_sound_ws_indices, ws_fs=ws_fs,
+            tone_pre_sec=SPONTLICK_TONE_PRE_SEC,
+            tone_post_sec=SPONTLICK_TONE_POST_SEC,
+            threshold=lick_threshold, behavior_df=_bon_qc,
+            cell_id=f"{_mouse} cell {_cell}")
+
     _spont_eps = vm_around_onsets(
         _vm_clean, _spont_lick_idx, baseline_sec=baseline_sec,
         record_sec=recording_sec, ws_fs=ws_fs, delta=True,
@@ -848,9 +1104,20 @@ from sippylab_analysis import (DLCQCRunner,
 from sippylab_analysis.ephys_processing import remove_aps_and_interpolate
 from sippylab_analysis.io_utils import decode_data
 
-# Movement-onset z-score threshold for the Section 3.1 Vm@onset dataset.
-# (config default MOVEMENT_THRESHOLD_Z is 3.0; user wants z = 2 here, tone-excluded.)
-MOVEMENT_ONSET_Z = 2.0
+# Movement-onset z-score threshold for the Section 3.1 Vm@onset dataset
+# (tone-excluded). Matches the config default MOVEMENT_THRESHOLD_Z.
+MOVEMENT_ONSET_Z = 3.0
+
+# Mice to exclude from Sections 3.1 AND 3.2 ONLY (Sections 1/2/4 keep them).
+# Section 3.1 iterates dataset_cells_sec3 (below); Section 3.2 honors the same
+# list via SECTION32_EXCLUDE_MICE.
+SECTION3_EXCLUDE_MICE = ['MTH066', 'MTH067', 'MTH095']
+dataset_cells_sec3 = dataset_cells_filtered[
+    ~dataset_cells_filtered['Mouse_ID'].astype(str).isin(
+        {str(m) for m in SECTION3_EXCLUDE_MICE})
+].reset_index(drop=True)
+print(f"Section 3.1/3.2: excluding {SECTION3_EXCLUDE_MICE} -> "
+      f"{len(dataset_cells_sec3)} of {len(dataset_cells_filtered)} cells")
 # Outcome buckets carried through the tone-aligned movement dataset (all 6).
 _MOV_OUTCOMES = ('Hit', 'Miss', 'Timeout', 'CorrectRejection',
                  'CatchHit', 'CatchMiss')
@@ -895,7 +1162,7 @@ onset_vm_rows = []
 # Section 3 then baselines against this whole-trace mean (one baseline per cell),
 # not per-epoch. Cached as (mouse, cell) -> (cleaned_vm, whole_trace_mean).
 cleaned_vm_by_cell = {}
-for _, _cr in dataset_cells_filtered.iterrows():
+for _, _cr in dataset_cells_sec3.iterrows():
     _m, _c = str(_cr['Mouse_ID']), int(_cr['Cell_counter'])
     _sd = final_master_dataset[
         (final_master_dataset['Mouse_ID'].astype(str) == _m) &
@@ -913,7 +1180,7 @@ for _, _cr in dataset_cells_filtered.iterrows():
     cleaned_vm_by_cell[(_m, _c)] = (_vm_clean, float(np.nanmean(_vm_clean)))
 print(f"Section 3.1 pre-pass: AP-cleaned {len(cleaned_vm_by_cell)} cell Vm trace(s)")
 
-for _, _cell_row in dataset_cells_filtered.iterrows():
+for _, _cell_row in dataset_cells_sec3.iterrows():
     _mouse = str(_cell_row['Mouse_ID'])
     _cell = int(_cell_row['Cell_counter'])
     _label = f"{_mouse} cell {_cell}"
@@ -1065,7 +1332,7 @@ dataset_onset_vm = apply_exclusions(
     pd.DataFrame(onset_vm_rows), label='Section 3.1: Vm@onset')
 print(f"Section 3.1: tone-aligned movement cells: {len(dataset_tone_mov)}  |  "
       f"Vm@onset cells: {len(dataset_onset_vm)}  "
-      f"(subset of {len(dataset_cells_filtered)} with DLC tracking)")
+      f"(subset of {len(dataset_cells_sec3)} after Section-3 mouse exclusion)")
 
 
 # =========================================================
@@ -1082,12 +1349,20 @@ print(f"Section 3.1: tone-aligned movement cells: {len(dataset_tone_mov)}  |  "
 #%%
 pupil_xlim = (-0.2, 1.0)          # x-window for the tone-aligned movement panels
 vm_onset_xlim = (-0.5, 0.5)       # x-window for the ΔVm @ movement-onset panels
+# Default y-limits for the Section 3.2 TRACE panels: z-scored movement (Family A)
+# and ΔVm @ movement onset (Family B).
+movement_z_ylim = (-2, 2)         # Family A: tone-aligned movement z-score
+vm_onset_ylim   = (-3, 3)         # Family B: ΔVm @ movement onset (mV)
+# Color scales for the Section 3.2 HEATMAPS (separate from the trace ylims).
+movement_z_heatmap_vlim = (-2, 2)     # Family A heatmap (z)
+vm_onset_heatmap_vlim   = (-10, 10)   # Family B heatmap (ΔVm, mV)
 
 # --- Section 3.2 manual mouse exclusion -------------------------------------
-# Drop specific mice from the Section 3.2 movement / ΔVm figures only (on top of
-# the global EXCLUDE_MICE applied in Section 3.1). Add Mouse_IDs here, e.g.
-# SECTION32_EXCLUDE_MICE = ['MTH054'].
-SECTION32_EXCLUDE_MICE = []
+# Drop specific mice from the Section 3.2 movement / ΔVm figures. Kept in sync
+# with SECTION3_EXCLUDE_MICE so 3.1 and 3.2 exclude the same mice (3.2 consumes
+# the 3.1 datasets, so this is belt-and-suspenders). Extend it here to drop
+# additional mice from 3.2 only.
+SECTION32_EXCLUDE_MICE = list(SECTION3_EXCLUDE_MICE)
 
 
 def _drop_excluded_mice(df, mouse_col='Mouse_ID'):
@@ -1181,6 +1456,22 @@ def _movement_outcome_pairs(df_all, sig, fs, ylabel, savedir):
             print(f"{sig} {group}: {la} {n_a} mice | {lb} {n_b} mice")
             if n_a == 0 and n_b == 0:
                 continue
+            # Per-MOUSE heatmap before the comparison graph (same setup as the
+            # Section 2 heatmaps): two panels (outcome A / outcome B), each with
+            # all qualifying mice, sorted independently by post-tone change.
+            plot_two_panel_heatmap(
+                mm_a, mm_b, label_a=la, label_b=lb,
+                fs=fs, baseline_sec=baseline_sec, recording_sec=recording_sec,
+                title=f'{group}: {la} vs {lb} ({sig}) — per-mouse heatmap',
+                row_unit='Mouse', xlim=pupil_xlim,
+                xlabel='Time from Tone (s)', cbar_label=f'{sig} (z)',
+                cmap='bwr', vmin=movement_z_heatmap_vlim[0],
+                vmax=movement_z_heatmap_vlim[1],
+                sort_window=(0.0, 1.0), baseline_window=(-0.2, 0.0),
+                save_dir=savedir,
+                save_name_base=(f'AllCells_{group}_{oc_a}_vs_{oc_b}_{sig}_'
+                                f'heatmap_mice_{n_a}_{n_b}'),
+                preview=preview_figures, **SAVE_KW)
             # Mouse is the unit: the mean±SEM band AND the per-bin stats both use
             # the per-mouse mean traces, so the band is SEM ACROSS MICE (N=1 ->
             # no band) rather than across trials.
@@ -1189,7 +1480,7 @@ def _movement_outcome_pairs(df_all, sig, fs, ylabel, savedir):
                 label_a=la, label_b=lb, color_a=ca, color_b=cb,
                 title=f'{group}: {la} vs {lb} ({sig})',
                 fs=fs, baseline_sec=baseline_sec, recording_sec=recording_sec,
-                xlim=pupil_xlim, ylabel=ylabel,
+                xlim=pupil_xlim, ylim=movement_z_ylim, ylabel=ylabel,
                 save_dir=savedir,
                 save_name_base=(f'AllCells_{group}_{oc_a}_vs_{oc_b}_{sig}_'
                                 f'mice_{n_a}_{n_b}'),
@@ -1242,12 +1533,28 @@ for _sig in ('PupilDilation', 'PupilConstriction', 'Whisker', 'Face'):
             continue
         tr_a, cm_a = _pool_and_means(df_a, _vm_col)
         tr_b, cm_b = _pool_and_means(df_b, _vm_col)
+        # Per-CELL heatmap before the comparison graph (specific cell types:
+        # D1 vs D2). Two panels, each with all its cells, sorted independently by
+        # post-onset ΔVm. Window -0.5..+0.5 s; cell is the unit.
+        plot_two_panel_heatmap(
+            cm_a, cm_b, label_a='D1', label_b='D2',
+            fs=ws_fs, baseline_sec=baseline_sec, recording_sec=recording_sec,
+            title=f'{_group}: ΔVm at {_sig} onset (D1 vs D2) — per-cell heatmap',
+            row_unit='Cell', xlim=vm_onset_xlim,
+            xlabel='Time from movement onset (s)', cbar_label='ΔVm (mV)',
+            cmap='bwr', vmin=vm_onset_heatmap_vlim[0],
+            vmax=vm_onset_heatmap_vlim[1],
+            sort_window=(0.0, 0.5), baseline_window=(-0.5, 0.0),
+            save_dir=_familyB_savedir,
+            save_name_base=(f'{_group}_D1_vs_D2_Vm_at_{_sig}_onset_'
+                            f'heatmap_D1Cells_{n_a}_D2Cells_{n_b}'),
+            preview=preview_figures, **SAVE_KW)
         bin_centers_s, pvals = plot_trace_compare_panel(
             tr_a, tr_b, cm_a, cm_b,
             label_a='D1', label_b='D2', color_a='#d62728', color_b='#2ca02c',
             title=f'{_group}: ΔVm at {_sig} onset (D1 vs D2)',
             fs=ws_fs, baseline_sec=baseline_sec, recording_sec=recording_sec,
-            xlim=vm_onset_xlim, ylabel='ΔVm (mV)',
+            xlim=vm_onset_xlim, ylim=vm_onset_ylim, ylabel='ΔVm (mV)',
             save_dir=_familyB_savedir,
             save_name_base=(f'{_group}_D1_vs_D2_Vm_at_{_sig}_onset_'
                             f'D1Cells_{n_a}_D2Cells_{n_b}'),
@@ -1257,6 +1564,13 @@ for _sig in ('PupilDilation', 'PupilConstriction', 'Whisker', 'Face'):
                 os.path.join(_familyB_savedir,
                     f'{_group}_D1_vs_D2_Vm_at_{_sig}_onset_perbin_pvalues.csv'),
                 index=False)
+
+# All Section 1–3.2 parameters now exist -> dump the sectioned snapshot to a file
+# and render it as a pipeline flowchart documenting what each step did.
+_param_file = save_analysis_parameters()
+plot_analysis_pipeline(_param_file, save_dir=analysis_folder,
+                       save_name_base='analysis_pipeline',
+                       preview=preview_figures, **SAVE_KW)
 
 
 # =========================================================

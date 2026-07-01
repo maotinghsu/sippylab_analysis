@@ -37,8 +37,11 @@ MOVEMENT_MIN_ITI_SEC = 1.0
 MOVEMENT_BASELINE_SEC = 0.2
 MOVEMENT_BASELINE_THRESHOLD = 0.2
 
+# Tone-exclusion window for SPONTANEOUS MOVEMENT (pupil / whisker_1 / face_2):
+# a movement onset in [tone - PRE, tone + POST] is rejected as tone-evoked.
+# Matches the Section 2.2 spontaneous-lick window (-0.3 .. +2.0 s).
 SOUND_PRE_EXCLUSION_SEC = 0.3
-SOUND_POST_EXCLUSION_SEC = 1.0
+SOUND_POST_EXCLUSION_SEC = 2.0
 
 VALID_TONE_STATES = {'Go', 'NoGo', 'CatchGo', 'CatchTrial', 'Hit', 'Timeout', 'Tone'}
 # Non-trial state-transition rows that must be filtered out before downstream

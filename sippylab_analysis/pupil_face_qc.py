@@ -42,7 +42,8 @@ from typing import Iterable, Optional
 import numpy as np
 import pandas as pd
 
-from .config import CAM0_FS, WS_FS
+from .config import (CAM0_FS, WS_FS,
+                     SOUND_PRE_EXCLUSION_SEC, SOUND_POST_EXCLUSION_SEC)
 from .dlc_kinematics import (compute_bodypart_kinematics, compute_pupil_diameter)
 from .pupil_face_analysis import analyze_dlc_sweep
 
@@ -84,12 +85,20 @@ def _ensure_qapp():
     return app
 
 
-def _add_event_overlays(plot, behavior_df, ws_fs):
-    """Add tone bars + outcome lines onto a pyqtgraph plot, time in seconds."""
+def _add_event_overlays(plot, behavior_df, ws_fs,
+                        pre_exclusion_sec=None, post_exclusion_sec=None):
+    """Add tone bars + outcome lines onto a pyqtgraph plot, time in seconds.
+
+    When ``pre_exclusion_sec`` / ``post_exclusion_sec`` are given, also shade the
+    spontaneous-movement TONE-EXCLUSION window ``[tone - pre, tone + post]`` (in
+    light grey, behind the tone bar) around each stimulus tone, so the QC shows
+    which frames the detector rejects as tone-evoked.
+    """
     if behavior_df is None or 'state_id' not in behavior_df.columns:
         return
     if 'Wavesurfer' not in behavior_df.columns:
         return
+    _shade = (pre_exclusion_sec is not None) and (post_exclusion_sec is not None)
     wsamps = list(behavior_df['Wavesurfer'])
     states = list(behavior_df['state_id'])
     for ws, st in zip(wsamps, states):
@@ -97,6 +106,13 @@ def _add_event_overlays(plot, behavior_df, ws_fs):
             continue
         t = float(ws) / ws_fs
         if st in _TRIAL_COLORS:
+            # Exclusion window first (behind the crisp tone bar).
+            if _shade:
+                ex = pg.LinearRegionItem(
+                    values=[t - pre_exclusion_sec, t + post_exclusion_sec],
+                    brush=pg.mkBrush((150, 150, 150, 45)),
+                    pen=pg.mkPen(None), hoverPen=pg.mkPen(None), movable=False)
+                plot.addItem(ex)
             lr = pg.LinearRegionItem(
                 values=[t, t + _TONE_BAR_SEC],
                 brush=pg.mkBrush(_TRIAL_COLORS[st]),
@@ -112,7 +128,9 @@ def _add_event_overlays(plot, behavior_df, ws_fs):
 def qc_preview_dlc_sweep(df_dlc, behavior_df=None, cam_fs=CAM0_FS, ws_fs=WS_FS,
                          title="DLC QC preview",
                          pupil_p_thresh=None, pupil_min_open=None,
-                         pupil_min_close_frames=None):
+                         pupil_min_close_frames=None,
+                         pre_exclusion_sec=SOUND_PRE_EXCLUSION_SEC,
+                         post_exclusion_sec=SOUND_POST_EXCLUSION_SEC):
     """Show a 3-panel PyQt preview of the DLC tracking for one sweep.
 
     Panels (all in z-score, x-axis in seconds, linked):
@@ -181,6 +199,11 @@ def qc_preview_dlc_sweep(df_dlc, behavior_df=None, cam_fs=CAM0_FS, ws_fs=WS_FS,
             for _st, _pen in _legend_entries:
                 if _st in _present_states:
                     p.plot([], [], pen=_pen, name=_st)
+            # Exclusion-window legend proxy (only if there are stimulus tones).
+            if _present_states & set(_TRIAL_COLORS):
+                p.plot([], [], pen=pg.mkPen((150, 150, 150), width=8),
+                       name=(f'excluded tone window '
+                             f'(-{pre_exclusion_sec:g}..+{post_exclusion_sec:g} s)'))
         if i > 0:
             p.setXLink(plots[0])
         p.plot(time_s, signal, pen=pg.mkPen(color, width=1))
@@ -209,7 +232,9 @@ def qc_preview_dlc_sweep(df_dlc, behavior_df=None, cam_fs=CAM0_FS, ws_fs=WS_FS,
                         brush=pg.mkBrush((80, 80, 80, 50)),
                         pen=pg.mkPen(None), hoverPen=pg.mkPen(None), movable=False)
                     p.addItem(lr)
-        _add_event_overlays(p, behavior_df, ws_fs)
+        _add_event_overlays(p, behavior_df, ws_fs,
+                            pre_exclusion_sec=pre_exclusion_sec,
+                            post_exclusion_sec=post_exclusion_sec)
         if i == len(panels) - 1:
             p.setLabel('bottom', 'Time', units='s')
         plots.append(p)
@@ -286,3 +311,144 @@ class DLCQCRunner:
         return analyze_dlc_sweep(
             df_dlc, sound_ws_indices, cam_fs=cam_fs, ws_fs=ws_fs,
             **analyze_kwargs)
+
+
+# =========================================================
+# Spontaneous-lick QC (Section 2.2) — lick trace + detected events
+# =========================================================
+def qc_preview_spontaneous_licks(lick_trace, spont_lick_indices,
+                                 sound_ws_indices=None, ws_fs=WS_FS,
+                                 tone_pre_sec=0.3, tone_post_sec=1.0,
+                                 threshold=None, behavior_df=None,
+                                 title="Spontaneous-lick QC"):
+    """PyQt preview of a lick trace with the detected spontaneous licks marked.
+
+    Single-panel pyqtgraph window (x-axis in seconds):
+      * the raw lick voltage trace,
+      * a green vertical line at each DETECTED spontaneous first-lick onset
+        (``spont_lick_indices``, WaveSurfer samples),
+      * light-grey shaded spans over each EXCLUDED tone window
+        ``[tone - tone_pre_sec, tone + tone_post_sec]`` (the region the detector
+        rejected as tone-evoked — any lick inside it is NOT counted spontaneous),
+      * when ``behavior_df`` is given (a state-transitions df with ``Wavesurfer``
+        + ``state_id``), the individual tone events colored by type — Go (red) /
+        NoGo (green) / CatchTrial (purple) bars, Hit / FalseAlarm lines — via the
+        same overlay the DLC QC uses, and
+      * an optional dashed line at the lick detection ``threshold``.
+
+    Blocks until the window is closed. Returns None.
+    """
+    _ensure_qapp()
+    lick = np.asarray(lick_trace, dtype=float)
+    n = len(lick)
+    time_s = np.arange(n) / ws_fs
+
+    win = pg.GraphicsLayoutWidget(show=True, title=title)
+    win.resize(1200, 500)
+    p = win.addPlot(title=title)
+    p.setLabel('left', 'Lick (V)')
+    p.setLabel('bottom', 'Time', units='s')
+    p.showGrid(x=True, y=True)
+    p.addLegend(offset=(10, 10))
+
+    # Excluded tone windows (drawn first, behind the trace).
+    _n_excl = 0
+    for i, s in enumerate(sound_ws_indices or []):
+        try:
+            t = float(s) / ws_fs
+        except (TypeError, ValueError):
+            continue
+        lr = pg.LinearRegionItem(
+            values=[t - tone_pre_sec, t + tone_post_sec],
+            brush=pg.mkBrush((150, 150, 150, 45)),
+            pen=pg.mkPen(None), hoverPen=pg.mkPen(None), movable=False)
+        p.addItem(lr)
+        _n_excl += 1
+
+    # Lick trace.
+    p.plot(time_s, lick, pen=pg.mkPen((60, 120, 220), width=1), name='lick')
+
+    # Per-type tone events (Go/NoGo/Catch bars + Hit/FalseAlarm lines), same
+    # overlay style as the DLC QC. Only the states present in this sweep appear.
+    _present = (set(behavior_df['state_id'])
+                if behavior_df is not None
+                and 'state_id' in behavior_df.columns else set())
+    for _st, _pen in [
+        ('Go',         pg.mkPen((255, 0,   0),   width=5)),
+        ('NoGo',       pg.mkPen((0,   200, 0),   width=5)),
+        ('CatchTrial', pg.mkPen((160, 0,   200), width=5)),
+        ('Tone',       pg.mkPen((150, 150, 150), width=5)),
+    ]:
+        if _st in _present:
+            p.plot([], [], pen=_pen, name=_st)
+    _add_event_overlays(p, behavior_df, ws_fs)
+
+    # Detected spontaneous-lick onsets (green vertical lines).
+    _spont = list(spont_lick_indices or [])
+    for j, idx in enumerate(_spont):
+        try:
+            t = float(idx) / ws_fs
+        except (TypeError, ValueError):
+            continue
+        ln = pg.InfiniteLine(
+            pos=t, angle=90, movable=False,
+            pen=pg.mkPen((0, 190, 0), width=2))
+        p.addItem(ln)
+    # Legend proxies for the detected events and the excluded-window shading.
+    if _spont:
+        p.plot([], [], pen=pg.mkPen((0, 190, 0), width=2),
+               name=f'spontaneous lick (n={len(_spont)})')
+    if _n_excl:
+        p.plot([], [], pen=pg.mkPen((150, 150, 150), width=8),
+               name=f'excluded tone window '
+                    f'(-{tone_pre_sec:g}..+{tone_post_sec:g} s)')
+
+    if threshold is not None:
+        p.addLine(y=float(threshold), pen=pg.mkPen(
+            (140, 140, 140), style=pg.QtCore.Qt.DashLine))
+
+    pg.exec()
+
+
+class LickQCRunner:
+    """Ask-once preview gate for the Section 2.2 spontaneous-lick detection.
+
+    Mirrors :class:`DLCQCRunner`: on the first cell it asks
+    **"QC spontaneous licks for cell <id>?"**.
+      * YES → show :func:`qc_preview_spontaneous_licks` (blocks), then continue.
+      * NO  → continue AND silence future asks for the rest of the session.
+
+    Unlike ``DLCQCRunner`` this runner does NO analysis itself — the caller
+    already has the detected events; it only decides whether to preview. Call
+    :meth:`maybe_preview` per cell. Use :meth:`reset` to re-enable the question.
+    """
+
+    def __init__(self, ask_via_qt=True):
+        self._skip_preview = False
+        self._ask_via_qt = ask_via_qt
+
+    @property
+    def previewing(self):
+        return not self._skip_preview
+
+    def reset(self):
+        self._skip_preview = False
+
+    def maybe_preview(self, lick_trace, spont_lick_indices,
+                      sound_ws_indices=None, ws_fs=WS_FS, cell_id=None,
+                      behavior_df=None, **preview_kwargs):
+        """Ask (once) whether to QC this cell; if yes, show the lick preview."""
+        if self._skip_preview:
+            return
+        label = f"cell {cell_id}" if cell_id is not None else "this cell"
+        if _ask_yes_no(f"QC spontaneous licks for {label}?",
+                       default_yes=True, via_qt=self._ask_via_qt):
+            qc_preview_spontaneous_licks(
+                lick_trace, spont_lick_indices,
+                sound_ws_indices=sound_ws_indices, ws_fs=ws_fs,
+                behavior_df=behavior_df,
+                title=f"Spontaneous-lick QC — {label}", **preview_kwargs)
+        else:
+            self._skip_preview = True
+            print("   (spontaneous-lick QC disabled for the rest of this "
+                  "session; call runner.reset() to re-enable)")

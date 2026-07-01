@@ -21,7 +21,25 @@ from sippylab_analysis.analysis_helpers import (
     trace_mean_sem,
     per_bin_mannwhitney,
     stars_from_p,
+    read_parameter_file,
 )
+
+
+def _integer_cell_ticks(n_cells, max_ticks=12):
+    """Integer y-tick positions (1..n_cells) for the per-cell heatmaps.
+
+    Cell # is a count, so ticks must be whole numbers — matplotlib's autoticker
+    otherwise puts fractional ticks (0.6, 0.8, 1.0, ...) on a small range (e.g. a
+    single-cell heatmap). Thins to <= max_ticks integers for tall heatmaps.
+    """
+    n = int(max(1, n_cells))
+    if n <= max_ticks:
+        return np.arange(1, n + 1)
+    step = int(np.ceil(n / max_ticks))
+    ticks = list(np.arange(1, n + 1, step))
+    if ticks[-1] != n:
+        ticks.append(n)             # always label the last cell
+    return np.array(ticks)
 
 
 def plot_trace_compare_panel(traces_a, traces_b, cell_means_a, cell_means_b,
@@ -47,11 +65,14 @@ def plot_trace_compare_panel(traces_a, traces_b, cell_means_a, cell_means_b,
     Parameters
     ----------
     traces_a, traces_b : list of 1-D arrays
-        ALL single trials/epochs for each group (used for the mean±SEM band,
-        nan-safe via :func:`trace_mean_sem`).
+        ALL single trials/epochs for each group. Kept for backwards
+        compatibility; NO LONGER used for the band (which would give SEM across
+        trials, the wrong unit). Pass whatever you like — the band and stats both
+        use cell_means_*.
     cell_means_a, cell_means_b : list of 1-D arrays
-        One per-cell mean trace per group (used for the per-bin Mann-Whitney —
-        the cell is the statistical unit, matching Section 2).
+        One mean trace per statistical unit (cell or mouse) per group. Drives BOTH
+        the mean±SEM band AND the per-bin Mann-Whitney, so the SEM reflects
+        unit-to-unit spread and a single unit (N=1) shows no band.
     fs : float
         Samples/sec of the traces (CAM0_FS for movement, ws_fs for Vm@onset).
     ylabel : str
@@ -87,14 +108,19 @@ def plot_trace_compare_panel(traces_a, traces_b, cell_means_a, cell_means_b,
         _r += 1
     ax_lick = fig.add_subplot(gs[_r], sharex=ax_sig) if _has_lick else None
 
-    # Top: mean ± SEM for both groups (nan-safe)
-    for traces, color, label in [(traces_a, color_a, label_a),
-                                 (traces_b, color_b, label_b)]:
-        m, s, _ = trace_mean_sem(traces)
+    # Top: mean ± SEM ACROSS THE STATISTICAL UNIT (cells or mice), NOT across the
+    # pooled trials/epochs. The band uses cell_means_* — the same per-unit traces
+    # the per-bin Mann-Whitney below uses — so the band and the stats always agree,
+    # and a single unit (N=1) correctly shows NO band. (traces_a/traces_b are kept
+    # in the signature for backwards compatibility but no longer drive the band.)
+    for unit_means, color, label in [(cell_means_a, color_a, label_a),
+                                     (cell_means_b, color_b, label_b)]:
+        m, s, _ = trace_mean_sem(unit_means)
         if m is not None:
             time_x = np.linspace(-baseline_sec, recording_sec, len(m))
             ax_sig.plot(time_x, m, color=color, linewidth=2.5, label=label)
-            ax_sig.fill_between(time_x, m - s, m + s, color=color, alpha=0.2)
+            if s is not None and len(unit_means) > 1:
+                ax_sig.fill_between(time_x, m - s, m + s, color=color, alpha=0.2)
     ax_sig.axvline(0, color='orange', linewidth=2)
     ax_sig.set_ylabel(ylabel, fontweight='bold')
     ax_sig.set_title(title, fontweight='bold')
@@ -245,18 +271,19 @@ def plot_vm_ap_lick_panel(df_a, df_b,
         ax_lick = None
         ax_ap = fig.add_subplot(gs[2], sharex=ax_vm)
 
-    # Top: mean +/- SEM
-    for df, oc, color, label in [(df_a, outcome_a, color_a, label_a),
-                                  (df_b, outcome_b, color_b, label_b)]:
-        traces = []
-        for x in df[f'Vm_{oc}_all']:
-            traces.extend(safe_array_list(x))
-        vm_mean, vm_sem, _ = trace_mean_sem(traces)
+    # Top: mean +/- SEM ACROSS CELLS (the cell is the statistical unit, matching
+    # the per-bin Mann-Whitney below). Use the per-cell mean traces, NOT the raw
+    # trial pool, so SEM reflects cell-to-cell spread — and a single cell (N=1)
+    # correctly shows NO band.
+    for cell_means, color, label in [(cell_means_a, color_a, label_a),
+                                     (cell_means_b, color_b, label_b)]:
+        vm_mean, vm_sem, _ = trace_mean_sem(cell_means)
         if vm_mean is not None:
             time_x = np.linspace(-baseline_sec, recording_sec, len(vm_mean))
             ax_vm.plot(time_x, vm_mean, color=color, linewidth=2.5, label=label)
-            ax_vm.fill_between(time_x, vm_mean - vm_sem, vm_mean + vm_sem,
-                               color=color, alpha=0.2)
+            if vm_sem is not None and len(cell_means) > 1:
+                ax_vm.fill_between(time_x, vm_mean - vm_sem, vm_mean + vm_sem,
+                                   color=color, alpha=0.2)
     ax_vm.axvline(0, color='orange', linewidth=2)
     ax_vm.set_ylabel('ΔVm (mV)', fontweight='bold')
     ax_vm.set_title(title, fontweight='bold')
@@ -1090,20 +1117,28 @@ def plot_celltype_heatmaps(df, ctype,
         mat = mat[order]
 
         n_cells = mat.shape[0]
-        # (2) Cell IDs start at 1: y centers run 1 .. n_cells
-        y_centers = np.arange(1, n_cells + 1)
+        # (2) Cell IDs start at 1: explicit cell edges (0.5 .. n+0.5) + shading=
+        # 'flat' so a SINGLE-cell panel still renders. pcolormesh(shading=
+        # 'nearest') draws nothing when there is only one row.
+        y_edges = np.arange(0.5, n_cells + 1.5)
+        _dt = (time_x[1] - time_x[0]) if len(time_x) > 1 else 1.0
+        x_edges = np.concatenate([time_x - _dt / 2.0, [time_x[-1] + _dt / 2.0]])
 
         # (4) Fixed colorbar range via vmin/vmax
         last_mesh = ax.pcolormesh(
-            time_x, y_centers, mat,
+            x_edges, y_edges, mat,
             cmap=cmap, vmin=vmin, vmax=vmax,
-            shading='nearest',
+            shading='flat',
             rasterized=True,          # <-- rasterize just the mesh
         )
 
         ax.axvline(0, color='k', linewidth=1.5)
         ax.set_xlim(*vm_xlim)
         ax.set_ylim(n_cells + 0.5, 0.5)     # invert: cell 1 at top
+        # Cell # is a count -> integer ticks only.
+        _yt = _integer_cell_ticks(n_cells)
+        ax.set_yticks(_yt)
+        ax.set_yticklabels([str(int(v)) for v in _yt])
         ax.set_title(f'{disp_label}\n(n={n_cells} cells)', fontweight='bold')
         ax.set_xlabel('Time from Tone (s)', fontweight='bold')
         ax.set_ylabel('Cell #' if ax is axes[0] else '', fontweight='bold')
@@ -1127,3 +1162,310 @@ def plot_celltype_heatmaps(df, ctype,
     if preview:
         plt.show(block=True)
     plt.close(fig)
+
+
+def plot_paired_outcome_heatmaps(df, ctype, pair,
+                                 group_label='',
+                                 ws_fs=20000, baseline_sec=1.0, recording_sec=2.0,
+                                 vm_xlim=(-0.2, 1.0),
+                                 cmap='bwr', vmin=-15, vmax=15,
+                                 min_trials=5,
+                                 save_dir=None, save_name_base=None,
+                                 save_figures=True, save_svg=True, save_png=True,
+                                 png_dpi=300, preview=True):
+    """Two-panel per-cell Vm heatmap for ONE outcome pair, shared cells + order.
+
+    Unlike :func:`plot_celltype_heatmaps` (which filters and sorts each panel
+    independently), this includes only cells that reach ``min_trials`` in BOTH
+    outcomes of ``pair``, and draws the SAME cell on the SAME row of both panels.
+    Rows are sorted by the FIRST panel's post-tone change (mean Vm 0..1 s minus
+    baseline -0.2..0 s), descending, and that order is applied to both panels.
+
+    Parameters
+    ----------
+    pair : ((disp_a, key_a), (disp_b, key_b))
+        Display label + storage-key for each outcome. Storage keys index the
+        ``Vm_<key>_all`` / ``<key>_trial`` columns (FalseAlarm == 'Timeout').
+        Panel A is the LEFT panel and drives the row order.
+
+    Returns
+    -------
+    list of (Mouse_ID, Cell_counter) in row order (top->bottom), or [] if no
+    cell qualifies in both outcomes.
+    """
+    (disp_a, key_a), (disp_b, key_b) = pair
+    col_a, col_b = f'Vm_{key_a}_all', f'Vm_{key_b}_all'
+    tcol_a, tcol_b = f'{key_a}_trial', f'{key_b}_trial'
+
+    # Shared cell set: >= min_trials in BOTH outcomes AND non-empty traces in both.
+    means_a, means_b, cell_ids = [], [], []
+    for _, r in df.iterrows():
+        if r.get(tcol_a, 0) < min_trials or r.get(tcol_b, 0) < min_trials:
+            continue
+        ts_a = safe_array_list(r[col_a]) if col_a in df.columns else []
+        ts_b = safe_array_list(r[col_b]) if col_b in df.columns else []
+        if not ts_a or not ts_b:
+            continue
+        means_a.append(np.mean(np.vstack(ts_a), axis=0))
+        means_b.append(np.mean(np.vstack(ts_b), axis=0))
+        cell_ids.append((r.get('Mouse_ID'), r.get('Cell_counter')))
+
+    if len(cell_ids) == 0:
+        print(f"No paired-heatmap cells for {ctype} "
+              f"({disp_a} & {disp_b}) — skip")
+        return []
+
+    mat_a = np.vstack(means_a)
+    mat_b = np.vstack(means_b)
+    time_x = np.linspace(-baseline_sec, recording_sec, mat_a.shape[1])
+
+    # Order by panel A's post-tone change (descending), applied to BOTH panels.
+    base_mask = (time_x >= -0.2) & (time_x < 0)
+    post_mask = (time_x >= 0) & (time_x <= 1.0)
+    change_a = np.mean(mat_a[:, post_mask], axis=1) - np.mean(mat_a[:, base_mask], axis=1)
+    order = np.argsort(change_a)[::-1]
+    mat_a, mat_b = mat_a[order], mat_b[order]
+    ordered_ids = [cell_ids[i] for i in order]
+
+    n_cells = mat_a.shape[0]
+    # Explicit cell edges for BOTH axes + shading='flat'. pcolormesh(shading=
+    # 'nearest') fails to render when there is only ONE row (it can't infer the
+    # single cell's y-extent), which left the n=1 paired heatmaps blank. Explicit
+    # edges are unambiguous for any n >= 1 and look identical for n > 1.
+    y_edges = np.arange(0.5, n_cells + 1.5)                 # 0.5 .. n+0.5
+    dt = (time_x[1] - time_x[0]) if len(time_x) > 1 else 1.0
+    x_edges = np.concatenate([time_x - dt / 2.0, [time_x[-1] + dt / 2.0]])
+
+    fig, axes = plt.subplots(1, 2, figsize=(9, 6),
+                             constrained_layout=True, sharey=True)
+    last_mesh = None
+    for ax, mat, disp in [(axes[0], mat_a, disp_a), (axes[1], mat_b, disp_b)]:
+        last_mesh = ax.pcolormesh(
+            x_edges, y_edges, mat,
+            cmap=cmap, vmin=vmin, vmax=vmax,
+            shading='flat', rasterized=True)
+        ax.axvline(0, color='k', linewidth=1.5)
+        ax.set_xlim(*vm_xlim)
+        ax.set_ylim(n_cells + 0.5, 0.5)     # invert: cell 1 (row 1) at top
+        # Cell # is a count -> integer ticks only (matplotlib otherwise picks
+        # fractional ticks like 0.6/0.8/1.0 on a small 1-cell range).
+        _yt = _integer_cell_ticks(n_cells)
+        ax.set_yticks(_yt)
+        ax.set_yticklabels([str(int(v)) for v in _yt])
+        ax.set_title(f'{disp}\n(n={n_cells} cells)', fontweight='bold')
+        ax.set_xlabel('Time from Tone (s)', fontweight='bold')
+        ax.set_ylabel('Cell #' if ax is axes[0] else '', fontweight='bold')
+
+    if last_mesh is not None:
+        cb = fig.colorbar(last_mesh, ax=axes, location='right',
+                          fraction=0.025, pad=0.02)
+        cb.set_label('ΔVm (mV)', fontweight='bold')
+
+    suptitle = (f'{ctype} ({group_label}): {disp_a} vs {disp_b} '
+                f'(same cell per row)' if group_label
+                else f'{ctype}: {disp_a} vs {disp_b} (same cell per row)')
+    fig.suptitle(suptitle, fontweight='bold', fontsize=14)
+    save_figure_multi(fig, save_dir, save_name_base,
+                      save_figures, save_svg, save_png, png_dpi)
+    if preview:
+        plt.show(block=True)
+    plt.close(fig)
+    return ordered_ids
+
+
+def plot_two_panel_heatmap(means_a, means_b, label_a, label_b,
+                           fs, baseline_sec, recording_sec,
+                           title='', row_unit='Cell',
+                           xlim=(-0.2, 1.0), xlabel='Time from event (s)',
+                           cbar_label='Signal',
+                           cmap='bwr', vmin=-2, vmax=2,
+                           sort_window=(0.0, 1.0), baseline_window=(-0.2, 0.0),
+                           save_dir=None, save_name_base=None,
+                           save_figures=True, save_svg=True, save_png=True,
+                           png_dpi=300, preview=True):
+    """Two side-by-side per-unit heatmaps, EACH sorted independently.
+
+    Generic companion to :func:`plot_paired_outcome_heatmaps` for pre-pooled
+    inputs (Section 3.2): the caller passes a list of per-unit MEAN traces for
+    each panel (``means_a`` / ``means_b`` — one 1-D array per mouse or per cell),
+    already filtered. Each panel is sorted by its OWN post-event change (mean over
+    ``sort_window`` minus mean over ``baseline_window``), so the two panels can
+    have different row counts and there is no row correspondence between them
+    (used when the two panels are different units — e.g. D1 vs D2 cells, or
+    all-mice-per-outcome). ``row_unit`` labels the y-axis ("Cell" / "Mouse").
+
+    Returns (n_a, n_b) — the number of rows drawn in each panel.
+    """
+    def _mat(means):
+        arrs = safe_array_list(means)
+        return np.vstack(arrs) if arrs else None
+
+    mat_a, mat_b = _mat(means_a), _mat(means_b)
+    if mat_a is None and mat_b is None:
+        print(f"{title}: no rows for either panel — skip")
+        return 0, 0
+
+    ncol = (mat_a if mat_a is not None else mat_b).shape[1]
+    time_x = np.linspace(-baseline_sec, recording_sec, ncol)
+    base_mask = (time_x >= baseline_window[0]) & (time_x < baseline_window[1])
+    post_mask = (time_x >= sort_window[0]) & (time_x <= sort_window[1])
+
+    def _sorted(mat):
+        if mat is None:
+            return None
+        change = np.nanmean(mat[:, post_mask], axis=1) - \
+            np.nanmean(mat[:, base_mask], axis=1)
+        return mat[np.argsort(change)[::-1]]     # descending
+    mat_a, mat_b = _sorted(mat_a), _sorted(mat_b)
+
+    dt = (time_x[1] - time_x[0]) if len(time_x) > 1 else 1.0
+    x_edges = np.concatenate([time_x - dt / 2.0, [time_x[-1] + dt / 2.0]])
+
+    fig, axes = plt.subplots(1, 2, figsize=(9, 6), constrained_layout=True)
+    last_mesh = None
+    for ax, mat, disp in [(axes[0], mat_a, label_a), (axes[1], mat_b, label_b)]:
+        if mat is None or mat.shape[0] == 0:
+            ax.set_title(f'{disp}\n(n=0)', fontweight='bold')
+            ax.set_xlabel(xlabel, fontweight='bold')
+            ax.set_yticks([])
+            ax.set_xlim(*xlim)
+            continue
+        n_rows = mat.shape[0]
+        y_edges = np.arange(0.5, n_rows + 1.5)
+        last_mesh = ax.pcolormesh(x_edges, y_edges, mat, cmap=cmap,
+                                  vmin=vmin, vmax=vmax,
+                                  shading='flat', rasterized=True)
+        ax.axvline(0, color='k', linewidth=1.5)
+        ax.set_xlim(*xlim)
+        ax.set_ylim(n_rows + 0.5, 0.5)
+        _yt = _integer_cell_ticks(n_rows)
+        ax.set_yticks(_yt)
+        ax.set_yticklabels([str(int(v)) for v in _yt])
+        ax.set_title(f'{disp}\n(n={n_rows} {row_unit.lower()}s)',
+                     fontweight='bold')
+        ax.set_xlabel(xlabel, fontweight='bold')
+        ax.set_ylabel(f'{row_unit} #' if ax is axes[0] else '',
+                      fontweight='bold')
+
+    if last_mesh is not None:
+        cb = fig.colorbar(last_mesh, ax=axes, location='right',
+                          fraction=0.025, pad=0.02)
+        cb.set_label(cbar_label, fontweight='bold')
+
+    if title:
+        fig.suptitle(title, fontweight='bold', fontsize=14)
+    save_figure_multi(fig, save_dir, save_name_base,
+                      save_figures, save_svg, save_png, png_dpi)
+    if preview:
+        plt.show(block=True)
+    plt.close(fig)
+    n_a = 0 if mat_a is None else mat_a.shape[0]
+    n_b = 0 if mat_b is None else mat_b.shape[0]
+    return n_a, n_b
+
+
+def plot_analysis_pipeline(path, title='Analysis pipeline & parameters',
+                           box_color='#eef3fb', edge_color='#1f77b4',
+                           save_dir=None, save_name_base='analysis_pipeline',
+                           save_figures=True, save_svg=True, save_png=True,
+                           png_dpi=300, preview=True):
+    """Draw a vertical flowchart documenting the analysis pipeline + parameters.
+
+    Reads a SECTIONED ``analysis_parameters.txt`` (see
+    :func:`~sippylab_analysis.analysis_helpers.read_parameter_file`) and renders
+    ONE rounded box per section — the section name as a header and its parameters
+    listed inside — stacked top-to-bottom with arrows showing the data flow
+    (Section 1 -> 2 -> 2.1 -> ...). This is a documentation figure: it lets you
+    show, at a glance, exactly what each analysis step did and with which
+    parameters.
+
+    ``path`` may be the ``analysis_parameters.txt`` file or the folder holding it.
+
+    Returns the ordered section->params mapping that was drawn.
+    """
+    import os as _os
+    from matplotlib.patches import FancyBboxPatch, FancyArrowPatch
+
+    if _os.path.isdir(str(path)):
+        path = _os.path.join(str(path), 'analysis_parameters.txt')
+    sections = read_parameter_file(path)
+    if not sections:
+        print(f"plot_analysis_pipeline: no readable parameter file at {path}")
+        return {}
+
+    names = list(sections.keys())
+    n = len(names)
+    # Each box's height scales with how many parameters it lists.
+    line_h = 0.30                       # vertical units per parameter line
+    header_h = 0.55
+    gap = 0.55                          # gap between boxes (arrow lives here)
+    heights, texts = [], []
+    for sec in names:
+        params = sections[sec]
+        rows = [f"{k} = {_fmt_param(v)}" for k, v in params.items()]
+        texts.append(rows)
+        heights.append(header_h + max(1, len(rows)) * line_h + 0.2)
+
+    total_h = sum(heights) + gap * (n - 1) + 0.6
+    fig_w = 8.5
+    fig, ax = plt.subplots(figsize=(fig_w, max(4.0, total_h)))
+    ax.set_xlim(0, 10)
+    ax.set_ylim(0, total_h)
+    ax.axis('off')
+
+    # Lay boxes top-to-bottom.
+    y = total_h - 0.3
+    box_w = 8.6
+    x0 = (10 - box_w) / 2.0
+    centers = []
+    for sec, rows, h in zip(names, texts, heights):
+        y_top = y
+        y_bot = y - h
+        box = FancyBboxPatch(
+            (x0, y_bot), box_w, h,
+            boxstyle="round,pad=0.02,rounding_size=0.12",
+            linewidth=1.8, edgecolor=edge_color, facecolor=box_color)
+        ax.add_patch(box)
+        # Header
+        ax.text(x0 + 0.25, y_top - 0.32, sec, fontsize=12, fontweight='bold',
+                va='top', ha='left', color=edge_color)
+        # Parameter lines
+        ty = y_top - header_h
+        for row in rows:
+            ax.text(x0 + 0.45, ty, row, fontsize=9, va='top', ha='left',
+                    family='monospace')
+            ty -= line_h
+        centers.append((10 / 2.0, y_top, y_bot))
+        y = y_bot - gap
+
+    # Arrows between consecutive boxes.
+    for i in range(n - 1):
+        _, _, y_bot_upper = centers[i]
+        _, y_top_lower, _ = centers[i + 1]
+        arr = FancyArrowPatch(
+            (10 / 2.0, y_bot_upper), (10 / 2.0, y_top_lower),
+            arrowstyle='-|>', mutation_scale=18,
+            linewidth=1.8, color=edge_color)
+        ax.add_patch(arr)
+
+    if title:
+        ax.set_title(title, fontweight='bold', fontsize=14, pad=10)
+    fig.tight_layout()
+    save_figure_multi(fig, save_dir, save_name_base,
+                      save_figures, save_svg, save_png, png_dpi)
+    if preview:
+        plt.show(block=True)
+    plt.close(fig)
+    return sections
+
+
+def _fmt_param(v):
+    """Compact display for a parameter value in the pipeline diagram."""
+    if isinstance(v, float):
+        return f"{v:g}"
+    if isinstance(v, (list, tuple)):
+        return "(" + ", ".join(_fmt_param(x) for x in v) + ")" \
+            if isinstance(v, tuple) else \
+            "[" + ", ".join(_fmt_param(x) for x in v) + "]"
+    return str(v)
+    return labels, values
