@@ -799,6 +799,9 @@ firstlick_xlim = (-0.5, 0.5)          # x-window for the first-lick-aligned pane
 FIRSTLICK_WINDOW = (-0.5, 0.5)        # slice length around the first lick (s)
 FIRSTLICK_EXCLUDE_PRE_SEC = 0.2       # drop trials with first lick in (0, 0.2] s
 FIRSTLICK_LICK_DEBOUNCE_SEC = 0.1     # 100 ms debounce for the lick-count histogram
+# Shared ΔVm y-limit for the lick-aligned (§2.1 / §2.2) AND movement-onset (§3.2
+# Family B) panels. Defined here (before §2.1 runs) so all three can reuse it.
+vm_onset_ylim = (-4, 10)              # ΔVm panels y-range (mV)
 # (Vm_<outcome>_all is already -0.2..0 s pre-tone baselined by Datanormalizer.)
 # Outcomes to align (label -> storage key). FalseAlarm is stored as 'Timeout'.
 _FIRSTLICK_OUTCOMES = (('Hit', 'Hit'), ('FalseAlarm', 'Timeout'))
@@ -901,7 +904,7 @@ if not dataset_firstlick.empty:
                 title=f'{_ctype}: {_lbl} ΔVm at 1st lick (Naive vs Expert)',
                 fs=ws_fs, baseline_sec=-FIRSTLICK_WINDOW[0],
                 recording_sec=FIRSTLICK_WINDOW[1],
-                xlim=firstlick_xlim, ylabel='ΔVm (mV)',
+                xlim=firstlick_xlim, ylim=vm_onset_ylim, ylabel='ΔVm (mV)',
                 tone_times_a=tone_a, tone_times_b=tone_b,
                 tone_hist_label='Tone play',
                 lick_times_a=lick_a, lick_times_b=lick_b,
@@ -1024,6 +1027,7 @@ for _, _cell_row in dataset_cells_filtered.iterrows():
             tone_pre_sec=SPONTLICK_TONE_PRE_SEC,
             tone_post_sec=SPONTLICK_TONE_POST_SEC,
             threshold=lick_threshold, behavior_df=_bon_qc,
+            vm_trace=_vm_clean,
             cell_id=f"{_mouse} cell {_cell}")
 
     _spont_eps = vm_around_onsets(
@@ -1072,7 +1076,7 @@ if not dataset_spont_lick.empty and _SL_COL in dataset_spont_lick.columns:
             color_a=_EXPERTISE_COLORS['Naive'], color_b=_EXPERTISE_COLORS['Expert'],
             title=f'{_ctype}: ΔVm at spontaneous 1st lick (Naive vs Expert)',
             fs=ws_fs, baseline_sec=baseline_sec, recording_sec=recording_sec,
-            xlim=spont_lick_xlim, ylabel='ΔVm (mV)',
+            xlim=spont_lick_xlim, ylim=vm_onset_ylim, ylabel='ΔVm (mV)',
             save_dir=_spontlick_savedir,
             save_name_base=(f'{_ctype}_Naive_vs_Expert_Vm_at_spontaneous_lick_'
                             f'NaiveCells_{n_a}_ExpertCells_{n_b}'),
@@ -1097,16 +1101,22 @@ if not dataset_spont_lick.empty and _SL_COL in dataset_spont_lick.columns:
 # =========================================================
 #%%
 import glob as _glob
-from sippylab_analysis import (DLCQCRunner,
+from sippylab_analysis import (DLCQCRunner, pick_cam0_video,
                                signal_epochs_by_outcome, vm_around_onsets,
                                spontaneous_pupil_events, spontaneous_movement_events,
-                               directional_pupil_onsets)
+                               directional_pupil_onsets, filter_events_near_licks,
+                               first_lick_times_by_outcome)
 from sippylab_analysis.ephys_processing import remove_aps_and_interpolate
 from sippylab_analysis.io_utils import decode_data
 
 # Movement-onset z-score threshold for the Section 3.1 Vm@onset dataset
 # (tone-excluded). Matches the config default MOVEMENT_THRESHOLD_Z.
 MOVEMENT_ONSET_Z = 3.0
+
+# Section 3.1 Family B: drop spontaneous movement onsets within this many seconds
+# (before OR after) of a lick onset, so the Vm@movement-onset trace isn't
+# contaminated by licking.
+FAMILYB_LICK_EXCL_SEC = 0.5
 
 # Mice to exclude from Sections 3.1 AND 3.2 ONLY (Sections 1/2/4 keep them).
 # Section 3.1 iterates dataset_cells_sec3 (below); Section 3.2 honors the same
@@ -1133,19 +1143,30 @@ DLC_GOODTRACK_ROOT = (
 )
 DLC_TARGET_SWEEP = 'GoNoGo'
 
-def _find_dlc_h5(mouse, cell, sweep_type=DLC_TARGET_SWEEP, root=DLC_GOODTRACK_ROOT):
-    """Locate the whisker_dlc good-tracking .h5 for one cell.
+# Other sweep types a good-tracking folder may hold per cell (each has its OWN
+# video + tracking). _find_dlc_h5 must never return one of these when we asked
+# for GoNoGo — mismatched-sweep tracking would corrupt the movement analysis.
+_OTHER_SWEEP_TYPES = ('Chords', 'Whitenoise')
 
-    Tries the new naming (sweep_type embedded) first, then the old naming
-    (cell only). Returns None if nothing matches.
+
+def _find_dlc_h5(mouse, cell, sweep_type=DLC_TARGET_SWEEP, root=DLC_GOODTRACK_ROOT):
+    """Locate the whisker_dlc good-tracking .h5 for one cell + sweep type.
+
+    Prefers the exact ``{mouse}_cell{N}_{sweep_type}_*.h5``. If that's missing,
+    accepts ONLY legacy (no sweep-type token) files — never a DIFFERENT sweep's
+    file (Chords / Whitenoise), so the tracking always matches the requested
+    sweep. Returns None if nothing suitable is found.
     """
-    cand = _glob.glob(os.path.join(root, f"{mouse}_GoodTracking",
+    folder = os.path.join(root, f"{mouse}_GoodTracking")
+    cand = _glob.glob(os.path.join(folder,
                                    f"{mouse}_cell{int(cell)}_{sweep_type}_*.h5"))
     if cand:
         return cand[0]
-    cand = _glob.glob(os.path.join(root, f"{mouse}_GoodTracking",
-                                   f"{mouse}_cell{int(cell)}_*.h5"))
-    return cand[0] if cand else None
+    # Legacy files only: drop any that carry a DIFFERENT sweep-type token.
+    allc = _glob.glob(os.path.join(folder, f"{mouse}_cell{int(cell)}_*.h5"))
+    legacy = [c for c in allc
+              if not any(f"_{s}_" in os.path.basename(c) for s in _OTHER_SWEEP_TYPES)]
+    return legacy[0] if legacy else None
 
 
 dlc_results = {}                          # (mouse, cell) -> analyze_dlc_sweep dict
@@ -1180,6 +1201,18 @@ for _, _cr in dataset_cells_sec3.iterrows():
     cleaned_vm_by_cell[(_m, _c)] = (_vm_clean, float(np.nanmean(_vm_clean)))
 print(f"Section 3.1 pre-pass: AP-cleaned {len(cleaned_vm_by_cell)} cell Vm trace(s)")
 
+# --- QC video diagnostic (one-time) --------------------------------------------
+# The QC video panel needs a cam0 .avi per sweep, resolved from a column in
+# final_master_dataset. Report which video-ish column(s) exist so it's obvious
+# when the video panel can't be shown (it then falls back to the 3-panel layout).
+_video_cols = [c for c in final_master_dataset.columns if 'video' in c.lower()]
+print(f"[QC video] video-like columns in master dataset: {_video_cols or 'NONE'}")
+if _video_cols:
+    _ex = final_master_dataset[_video_cols[0]].dropna()
+    if len(_ex):
+        print(f"[QC video] example {_video_cols[0]!r} value: "
+              f"{repr(_ex.iloc[0])[:200]}")
+
 for _, _cell_row in dataset_cells_sec3.iterrows():
     _mouse = str(_cell_row['Mouse_ID'])
     _cell = int(_cell_row['Cell_counter'])
@@ -1206,6 +1239,7 @@ for _, _cell_row in dataset_cells_sec3.iterrows():
     # the existing Whisker_1 block uses; behavior_df adds Hit / FalseAlarm /
     # etc. for the QC overlay.
     _sound_ws_indices = []
+    _sound_cam_frames = None
     _behavior_df = None
     if _sweep_row['Bonsai_StateTransitions'] is not None:
         _bonsai = _sweep_row['Bonsai_StateTransitions'][0]
@@ -1221,22 +1255,59 @@ for _, _cell_row in dataset_cells_sec3.iterrows():
             {'CatchGo': 'CatchTrial', 'CatchNoGo': 'CatchTrial'})
         _tones = _bon_pd[_bon_pd['state_id'].isin(['Go', 'NoGo', 'CatchTrial', 'Tone'])]
         _sound_ws_indices = _tones['Wavesurfer'].dropna().astype(float).values.tolist()
+        # True per-tone CAMERA frames (video-aligned) for the tone-aligned pupil
+        # slice. cam0_index is on the camera clock the pupil trace uses; the
+        # WaveSurfer clock is offset by seconds, so slicing at ws/ratio would be
+        # ~seconds off. None -> analyzer falls back to the naive ws conversion.
+        _sound_cam_frames = None
+        if 'cam0_index' in _tones.columns:
+            _sound_cam_frames = (_tones['cam0_index'].dropna()
+                                 .astype(float).values.tolist())
         # State transitions for the QC overlay. Drop the explicit `Lick` rows
         # the newer Python acquisition (maotinghsu/gonogo_task) writes at every
         # detected lick, plus the long-standing non-trial rows, so the overlay
         # shows only real trial events.
         _drop_states = {'Lick', 'ManualReward', 'ITIProlonged',
                         'Joystick', 'Annotation'}
-        _behavior_df = (
-            _bon_pd[['Wavesurfer', 'state_id']]
-            .dropna(subset=['Wavesurfer'])
-        )
+        # Include cam0_index (true per-event camera frame) so the QC places events
+        # on the SAME camera clock as the movement trace + video (the WaveSurfer
+        # clock is offset from the camera by seconds).
+        _qc_cols = (['Wavesurfer', 'cam0_index', 'state_id']
+                    if 'cam0_index' in _bon_pd.columns
+                    else ['Wavesurfer', 'state_id'])
+        _behavior_df = _bon_pd[_qc_cols].dropna(subset=['Wavesurfer'])
         _behavior_df = _behavior_df[~_behavior_df['state_id'].isin(_drop_states)]
 
     _df_dlc = pd.read_hdf(_dlc_h5)
+    # Resolve this sweep's cam0 video for the QC video panel. Match it to the DLC
+    # h5's embedded video stem (e.g. Camera0_2026-02-24T11_54_53) so the video is
+    # the EXACT one the GoNoGo tracking came from — each sweep (GoNoGo / Chords /
+    # Whitenoise) has its own video, and a sweep-agnostic 'cam0' pick can grab the
+    # wrong sweep's video and misalign the playhead. None -> 3-panel fallback.
+    _dlc_stem = os.path.splitext(os.path.basename(_dlc_h5))[0]
+    _vname = _sweep_row.get('Video_name')
+    if _vname is None:
+        for _vc in _video_cols:
+            if _vc in _sweep_row and _sweep_row.get(_vc) is not None:
+                _vname = _sweep_row.get(_vc); break
+    _cam0_video = pick_cam0_video(_vname, prefer_stem=_dlc_stem)
+    if _cam0_video and not os.path.exists(_cam0_video):
+        print(f"  - {_label}: cam0 video not found on disk: {_cam0_video}")
+    elif _cam0_video:
+        # Confirm the resolved video matches the DLC tracking sweep.
+        _vbase = os.path.splitext(os.path.basename(_cam0_video))[0]
+        _match = "OK" if _vbase.lower() in _dlc_stem.lower() else "MISMATCH!"
+        print(f"  - {_label}: QC video -> {os.path.basename(_cam0_video)} "
+              f"[DLC {os.path.basename(_dlc_h5)} : {_match}]")
+    else:
+        print(f"  - {_label}: no cam0 video resolved "
+              f"(Video_name={'set' if _vname is not None else 'missing'}); "
+              f"QC will use 3-panel layout")
     _res = runner.analyze(
         _df_dlc, _sound_ws_indices,
         behavior_df=_behavior_df, cell_id=_label,
+        video_path=_cam0_video,
+        tone_cam_frames=_sound_cam_frames,
     )
     dlc_results[(_mouse, _cell)] = _res
     print(f"  - {_label}: pupil_spont={len(_res['pupil_spont_ws_indices'])}  "
@@ -1262,6 +1333,23 @@ for _, _cell_row in dataset_cells_sec3.iterrows():
         _bon_clean = normalize_bonsai_dataframe(
             _sweep_row['Bonsai_StateTransitions'][0])
 
+    # Camera<->WaveSurfer offset for THIS sweep, from the (cam0_index, Wavesurfer)
+    # tone pairs: ws = (ws_fs/cam_fs)*cam0_index + offset. cam0_index is aligned to
+    # the video; the WaveSurfer clock is offset by seconds. Used so movement
+    # camera frames map to the CORRECT WaveSurfer sample for Vm slicing (and the
+    # tone-exclusion). 0 if cam0_index is unavailable (old data -> naive mapping).
+    _cam_ws_offset = 0.0
+    if _bon_clean is not None and 'cam0_index' in _bon_clean.columns:
+        _ratio = ws_fs / CAM0_FS
+        _pair = _bon_clean.dropna(subset=['Wavesurfer', 'cam0_index'])
+        _pw = _pair['Wavesurfer'].to_numpy(float)
+        _pc = _pair['cam0_index'].to_numpy(float)
+        _valid = _pc > 0
+        if _valid.sum() >= 1:
+            _cam_ws_offset = float(np.median(_pw[_valid] - _ratio * _pc[_valid]))
+    print(f"    [align] {_label}: cam<->ws offset = {_cam_ws_offset:.0f} ws "
+          f"(~{_cam_ws_offset/ws_fs:.2f}s)")
+
     # ---- (A) tone-aligned movement, split by outcome (3 signals) ----
     _pupil_df = _res['pupil_df']
     _whisk_df = _res['whisker_df']
@@ -1285,6 +1373,17 @@ for _, _cell_row in dataset_cells_sec3.iterrows():
             for _oc in _MOV_OUTCOMES:
                 _tone_row[f'{_sig}_{_oc}_all'] = _by_oc[_oc]
                 _tone_row[f'{_oc}_{_sig}_trial'] = len(_by_oc[_oc])
+        # First-lick times after each tone, per outcome (tone-relative, s), for the
+        # Family A first-lick PSTH row. WaveSurfer-native (lick trace + tone
+        # Wavesurfer col), same trial grouping as signal_epochs_by_outcome.
+        _lick_raw_a = _sweep_row.get('Sweep_ws_licks')
+        if _lick_raw_a is not None:
+            _fl_by_oc = first_lick_times_by_outcome(
+                np.asarray(_lick_raw_a, dtype=float), _bon_clean, ws_fs=ws_fs,
+                threshold=lick_threshold, min_ili_sec=min_ili_sec,
+                record_sec=recording_sec)
+            for _oc in _MOV_OUTCOMES:
+                _tone_row[f'{_oc}_firstlick_t'] = _fl_by_oc.get(_oc, [])
     tone_mov_rows.append(_tone_row)
 
     # ---- (B) Vm around spontaneous movement onsets at z = 2 ----
@@ -1300,26 +1399,91 @@ for _, _cell_row in dataset_cells_sec3.iterrows():
         # the single magnitude-based onset set (speed has no sign).
         _pupil_dir = directional_pupil_onsets(
             _pupil_df, _sound_ws_indices, threshold=MOVEMENT_ONSET_Z,
-            cam_fs=CAM0_FS, ws_fs=ws_fs)
+            cam_fs=CAM0_FS, ws_fs=ws_fs, offset=_cam_ws_offset)
         _, _, _whisk_spont2 = spontaneous_movement_events(
             _df_dlc, 'Whisker_1', _sound_ws_indices, threshold=MOVEMENT_ONSET_Z,
-            cam_fs=CAM0_FS, ws_fs=ws_fs)
+            cam_fs=CAM0_FS, ws_fs=ws_fs, offset=_cam_ws_offset)
         _, _, _face_spont2 = spontaneous_movement_events(
             _df_dlc, 'face_2', _sound_ws_indices, threshold=MOVEMENT_ONSET_Z,
-            cam_fs=CAM0_FS, ws_fs=ws_fs)
+            cam_fs=CAM0_FS, ws_fs=ws_fs, offset=_cam_ws_offset)
+        # Pupil (split by direction) keeps a single onset set. Whisker/face get
+        # THREE lick variants (built below): all / nolick / withlick.
         _onset_map = {
             'PupilDilation':     _pupil_dir['dilation_ws_indices'],
             'PupilConstriction': _pupil_dir['constriction_ws_indices'],
             'Whisker':           _whisk_spont2,
             'Face':              _face_spont2,
         }
-        for _sig, _spont in _onset_map.items():
-            _vm_eps = vm_around_onsets(_vm_array, _spont,
+
+        # Lick onsets (WaveSurfer samples) for this sweep — same clock as the
+        # movement onsets, so no conversion. Used to split whisker/face onsets by
+        # proximity to licking (within FAMILYB_LICK_EXCL_SEC before OR after).
+        _lick_raw_b = _sweep_row.get('Sweep_ws_licks')
+        _lick_ws_onsets = None
+        if _lick_raw_b is not None:
+            _lick_ws_onsets = detect_lick_events(
+                np.asarray(_lick_raw_b, dtype=float), fs=ws_fs,
+                threshold=lick_threshold, min_ili_sec=min_ili_sec)
+
+        # All lick events (WaveSurfer samples), not just bout onsets, for the lick
+        # PSTH rows below the "all" and "WithLick" panels. Same clock as the
+        # movement onsets, so lick-relative time = (lick - onset) / ws_fs.
+        _all_lick_ws = None
+        if _lick_raw_b is not None:
+            _all_lick_ws = np.asarray(_lick_ws_onsets, dtype=float)
+
+        def _lick_times_rel(onsets):
+            """Lick times (s) relative to each movement onset, within the slice
+            window [-baseline_sec, +recording_sec]. Flat list across all onsets;
+            used as the lick-PSTH input (t=0 = movement onset)."""
+            if _all_lick_ws is None or len(_all_lick_ws) == 0:
+                return []
+            lo, hi = -baseline_sec * ws_fs, recording_sec * ws_fs
+            out = []
+            for o in onsets:
+                d = _all_lick_ws - float(o)
+                out.extend((d[(d >= lo) & (d <= hi)] / ws_fs).tolist())
+            return out
+
+        def _slice_and_store(sig_name, onsets, collect_licks=False):
+            """Slice ΔVm around `onsets` -> Vm_at_{sig_name}_onset_all. When
+            collect_licks, also store the lick-PSTH times for this variant."""
+            _vm_eps = vm_around_onsets(_vm_array, onsets,
                                        baseline_sec=baseline_sec,
                                        record_sec=recording_sec, ws_fs=ws_fs,
                                        delta=True, baseline_value=_vm_base)
-            _onset_row[f'Vm_at_{_sig}_onset_all'] = _vm_eps
-            _onset_row[f'{_sig}_onset_n'] = len(_vm_eps)
+            _onset_row[f'Vm_at_{sig_name}_onset_all'] = _vm_eps
+            _onset_row[f'{sig_name}_onset_n'] = len(_vm_eps)
+            if collect_licks:
+                _onset_row[f'{sig_name}_onset_lick_t'] = _lick_times_rel(onsets)
+
+        # Pupil: single set (no lick split).
+        _slice_and_store('PupilDilation',     _onset_map['PupilDilation'])
+        _slice_and_store('PupilConstriction', _onset_map['PupilConstriction'])
+
+        # Whisker + face: three variants each —
+        #   (1) <sig>            : ALL onsets, licking NOT excluded   (+ lick PSTH)
+        #   (2) <sig>NoLick      : onsets NOT within ±FAMILYB_LICK_EXCL_SEC of a lick
+        #   (3) <sig>WithLick    : onsets that ARE within that window (+ lick PSTH)
+        # (2)+(3) partition (1). If no lick trace, NoLick == all and WithLick empty.
+        for _sig in ('Whisker', 'Face'):
+            _all_onsets = _onset_map[_sig]
+            if _lick_ws_onsets is not None:
+                _nolick = filter_events_near_licks(
+                    _all_onsets, _lick_ws_onsets, ws_fs=ws_fs,
+                    window_sec=FAMILYB_LICK_EXCL_SEC, mode='exclude')
+                _withlick = filter_events_near_licks(
+                    _all_onsets, _lick_ws_onsets, ws_fs=ws_fs,
+                    window_sec=FAMILYB_LICK_EXCL_SEC, mode='keep')
+            else:
+                _nolick, _withlick = list(_all_onsets), []
+            print(f"    [FamilyB] {_label}: {_sig} onsets "
+                  f"all={len(_all_onsets)} "
+                  f"nolick={len(_nolick)} withlick={len(_withlick)} "
+                  f"(±{FAMILYB_LICK_EXCL_SEC:g}s)")
+            _slice_and_store(_sig,             _all_onsets, collect_licks=True)
+            _slice_and_store(f'{_sig}NoLick',   _nolick)
+            _slice_and_store(f'{_sig}WithLick', _withlick, collect_licks=True)
     onset_vm_rows.append(_onset_row)
 
 print(f"DLC analysis complete: {len(dlc_results)} cell(s)")
@@ -1351,11 +1515,12 @@ pupil_xlim = (-0.2, 1.0)          # x-window for the tone-aligned movement panel
 vm_onset_xlim = (-0.5, 0.5)       # x-window for the ΔVm @ movement-onset panels
 # Default y-limits for the Section 3.2 TRACE panels: z-scored movement (Family A)
 # and ΔVm @ movement onset (Family B).
-movement_z_ylim = (-2, 2)         # Family A: tone-aligned movement z-score
-vm_onset_ylim   = (-3, 3)         # Family B: ΔVm @ movement onset (mV)
+movement_z_ylim = (-0.75, 2)         # Family A: tone-aligned movement z-score
+# vm_onset_ylim is defined once, up in the §2.1 constants block (shared by
+# §2.1 / §2.2 / §3.2 Family B), so §2.1 and §2.2 can reference it too.
 # Color scales for the Section 3.2 HEATMAPS (separate from the trace ylims).
-movement_z_heatmap_vlim = (-2, 2)     # Family A heatmap (z)
-vm_onset_heatmap_vlim   = (-10, 10)   # Family B heatmap (ΔVm, mV)
+movement_z_heatmap_vlim = (-5, 5)     # Family A heatmap (z)
+vm_onset_heatmap_vlim   = (-15, 15)   # Family B heatmap (ΔVm, mV)
 
 # --- Section 3.2 manual mouse exclusion -------------------------------------
 # Drop specific mice from the Section 3.2 movement / ΔVm figures. Kept in sync
@@ -1456,6 +1621,13 @@ def _movement_outcome_pairs(df_all, sig, fs, ylabel, savedir):
             print(f"{sig} {group}: {la} {n_a} mice | {lb} {n_b} mice")
             if n_a == 0 and n_b == 0:
                 continue
+            # First-lick PSTH row (tone-relative), pooled across this group's
+            # mice for each outcome of the pair. Omitted if the column is absent.
+            _fl_a_col, _fl_b_col = f'{oc_a}_firstlick_t', f'{oc_b}_firstlick_t'
+            _fl_a = _fl_pool_events(df_g, _fl_a_col) \
+                if _fl_a_col in df_g.columns else None
+            _fl_b = _fl_pool_events(df_g, _fl_b_col) \
+                if _fl_b_col in df_g.columns else None
             # Per-MOUSE heatmap before the comparison graph (same setup as the
             # Section 2 heatmaps): two panels (outcome A / outcome B), each with
             # all qualifying mice, sorted independently by post-tone change.
@@ -1481,6 +1653,8 @@ def _movement_outcome_pairs(df_all, sig, fs, ylabel, savedir):
                 title=f'{group}: {la} vs {lb} ({sig})',
                 fs=fs, baseline_sec=baseline_sec, recording_sec=recording_sec,
                 xlim=pupil_xlim, ylim=movement_z_ylim, ylabel=ylabel,
+                lick_times_a=_fl_a, lick_times_b=_fl_b,
+                lick_hist_label='First lick',
                 save_dir=savedir,
                 save_name_base=(f'AllCells_{group}_{oc_a}_vs_{oc_b}_{sig}_'
                                 f'mice_{n_a}_{n_b}'),
@@ -1514,7 +1688,14 @@ print(f"\n{'='*30}\nSection 3.2 — Family B: ΔVm @ movement onset (D1 vs D2)\n
 _familyB_savedir = os.path.join(analysis_folder, 'Vm_at_movement_onset')
 os.makedirs(_familyB_savedir, exist_ok=True)
 _onset_vm = _drop_excluded_mice(dataset_onset_vm)
-for _sig in ('PupilDilation', 'PupilConstriction', 'Whisker', 'Face'):
+# Pupil: single set. Whisker/face: three lick variants each —
+#   <sig>          all onsets (licking NOT excluded)
+#   <sig>NoLick    onsets NOT within ±FAMILYB_LICK_EXCL_SEC of a lick
+#   <sig>WithLick  onsets that ARE within that window of a lick
+_FAMB_SIGNALS = ('PupilDilation', 'PupilConstriction',
+                 'Whisker', 'WhiskerNoLick', 'WhiskerWithLick',
+                 'Face',    'FaceNoLick',    'FaceWithLick')
+for _sig in _FAMB_SIGNALS:
     _vm_col = f'Vm_at_{_sig}_onset_all'
     _vm_trial = f'{_sig}_onset_n'
     if _vm_col not in _onset_vm.columns:
@@ -1533,6 +1714,13 @@ for _sig in ('PupilDilation', 'PupilConstriction', 'Whisker', 'Face'):
             continue
         tr_a, cm_a = _pool_and_means(df_a, _vm_col)
         tr_b, cm_b = _pool_and_means(df_b, _vm_col)
+        # Lick PSTH row (only for the "all" and "WithLick" whisker/face variants,
+        # which stored a per-cell {sig}_onset_lick_t column). t=0 = movement onset.
+        _lick_t_col = f'{_sig}_onset_lick_t'
+        _lick_a = _lick_b = None
+        if _lick_t_col in _onset_vm.columns:
+            _lick_a = _fl_pool_events(df_a, _lick_t_col)
+            _lick_b = _fl_pool_events(df_b, _lick_t_col)
         # Per-CELL heatmap before the comparison graph (specific cell types:
         # D1 vs D2). Two panels, each with all its cells, sorted independently by
         # post-onset ΔVm. Window -0.5..+0.5 s; cell is the unit.
@@ -1555,6 +1743,7 @@ for _sig in ('PupilDilation', 'PupilConstriction', 'Whisker', 'Face'):
             title=f'{_group}: ΔVm at {_sig} onset (D1 vs D2)',
             fs=ws_fs, baseline_sec=baseline_sec, recording_sec=recording_sec,
             xlim=vm_onset_xlim, ylim=vm_onset_ylim, ylabel='ΔVm (mV)',
+            lick_times_a=_lick_a, lick_times_b=_lick_b, lick_hist_label='Lick',
             save_dir=_familyB_savedir,
             save_name_base=(f'{_group}_D1_vs_D2_Vm_at_{_sig}_onset_'
                             f'D1Cells_{n_a}_D2Cells_{n_b}'),

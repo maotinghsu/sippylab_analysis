@@ -176,7 +176,11 @@ def plot_trace_compare_panel(traces_a, traces_b, cell_means_a, cell_means_b,
                 flat.append(float(el))
         return np.asarray(flat, dtype=float)
 
-    def _draw_hist(ax, data_a, data_b, bin_ms, ylab):
+    def _draw_hist(ax, data_a, data_b, bin_ms, ylab, prob=False):
+        """Histogram row. When ``prob``, each group's bars are the FRACTION of
+        that group's events per bin (weights = 1/N), so the row reads as a
+        probability distribution (bars sum to <=1 over the full range) and the
+        two groups are comparable regardless of event count."""
         bin_w = max(1e-3, bin_ms / 1000.0)
         edges = np.arange(xlim[0], xlim[1] + bin_w, bin_w)
         drawn = False
@@ -185,10 +189,12 @@ def plot_trace_compare_panel(traces_a, traces_b, cell_means_a, cell_means_b,
             arr = _flatten(data)
             if arr.size == 0:
                 continue
-            ax.hist(arr, bins=edges, color=color, alpha=0.45, label=label)
+            _w = (np.full(arr.size, 1.0 / arr.size) if prob else None)
+            ax.hist(arr, bins=edges, weights=_w, color=color,
+                    alpha=0.45, label=label)
             drawn = True
         ax.axvline(0, color='orange', linewidth=2)
-        ax.set_ylabel(ylab, fontweight='bold')
+        ax.set_ylabel('P' if prob else ylab, fontweight='bold')
         ax.set_xlim(*xlim)
         if drawn:
             ax.legend(frameon=False, loc='upper left', fontsize=7)
@@ -204,7 +210,7 @@ def plot_trace_compare_panel(traces_a, traces_b, cell_means_a, cell_means_b,
         if ax_tone is not None:
             ax_tone.tick_params(labelbottom=False)
         _draw_hist(ax_lick, lick_times_a, lick_times_b,
-                   lick_hist_bin_ms, lick_hist_label)
+                   lick_hist_bin_ms, lick_hist_label, prob=True)
         _bottom_ax = ax_lick
     _bottom_ax.set_xlabel('Time from event (s)', fontweight='bold')
 

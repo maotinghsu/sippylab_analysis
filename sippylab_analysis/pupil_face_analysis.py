@@ -59,13 +59,21 @@ def _ws_to_cam(sound_ws_indices, ws_fs=WS_FS, cam_fs=CAM0_FS):
 def pupil_tone_aligned_epochs(pupil_df, sound_ws_indices,
                               baseline_sec=DEFAULT_BASELINE_SEC,
                               record_sec=DEFAULT_RECORD_SEC,
-                              ws_fs=WS_FS, cam_fs=CAM0_FS):
+                              ws_fs=WS_FS, cam_fs=CAM0_FS,
+                              tone_cam_frames=None):
     """Slice pupil diameter around each tone event.
 
     Each row is one tone trial; columns are time samples in camera frames over
     ``[-baseline_sec, +record_sec]``. Closed-eye frames inside an epoch are NaN,
     so ``nanmean`` / ``nanstd`` across rows give an honest tone-evoked average
     that ignores blinks.
+
+    ``tone_cam_frames`` (preferred): the tones' true CAMERA frames — i.e. the
+    ``cam0_index`` values from the Bonsai state transitions, which are already
+    video-aligned. When given, these are used directly. Only if it is ``None``
+    do we fall back to the naive ``_ws_to_cam(sound_ws_indices)`` conversion,
+    which assumes the camera and WaveSurfer clocks share an origin (they do NOT
+    — they are offset by seconds per sweep), so the fallback is approximate.
 
     Returns
     -------
@@ -79,7 +87,13 @@ def pupil_tone_aligned_epochs(pupil_df, sound_ws_indices,
     diam = pupil_df['diameter'].to_numpy(dtype=float)
     closed = pupil_df['eye_closed'].to_numpy(dtype=bool)
     n = len(diam)
-    tone_frames = _ws_to_cam(sound_ws_indices, ws_fs, cam_fs)
+    if tone_cam_frames is not None:
+        tone_frames = np.asarray([int(round(f)) for f in tone_cam_frames
+                                  if f is not None
+                                  and not (isinstance(f, float) and np.isnan(f))],
+                                 dtype=int)
+    else:
+        tone_frames = _ws_to_cam(sound_ws_indices, ws_fs, cam_fs)
 
     rows, idx = [], []
     for tf in tone_frames:
@@ -107,7 +121,8 @@ def spontaneous_pupil_events(pupil_df, sound_ws_indices,
                              base_thres=MOVEMENT_BASELINE_THRESHOLD,
                              cam_fs=CAM0_FS, ws_fs=WS_FS,
                              pre_exclusion_sec=SOUND_PRE_EXCLUSION_SEC,
-                             post_exclusion_sec=SOUND_POST_EXCLUSION_SEC):
+                             post_exclusion_sec=SOUND_POST_EXCLUSION_SEC,
+                             offset=0.0):
     """Detect large pupil-diameter changes outside the tone window.
 
     Operates on ``Z-score_DiameterChange`` (filled with 0 during closures), so
@@ -128,7 +143,7 @@ def spontaneous_pupil_events(pupil_df, sound_ws_indices,
     spont = filter_spontaneous_movements(
         onsets, sound_ws_indices, cam_fs=cam_fs, ws_fs=ws_fs,
         pre_exclusion_sec=pre_exclusion_sec,
-        post_exclusion_sec=post_exclusion_sec)
+        post_exclusion_sec=post_exclusion_sec, offset=offset)
     return onsets, spont
 
 
@@ -139,7 +154,8 @@ def directional_pupil_onsets(pupil_df, sound_ws_indices,
                              base_thres=MOVEMENT_BASELINE_THRESHOLD,
                              cam_fs=CAM0_FS, ws_fs=WS_FS,
                              pre_exclusion_sec=SOUND_PRE_EXCLUSION_SEC,
-                             post_exclusion_sec=SOUND_POST_EXCLUSION_SEC):
+                             post_exclusion_sec=SOUND_POST_EXCLUSION_SEC,
+                             offset=0.0):
     """Detect DILATION vs CONSTRICTION pupil onsets separately, tone-excluded.
 
     Uses the SIGNED z-score (``Z-score_DiameterChange_signed``), so direction is
@@ -167,7 +183,7 @@ def directional_pupil_onsets(pupil_df, sound_ws_indices,
         ws = filter_spontaneous_movements(
             on, sound_ws_indices, cam_fs=cam_fs, ws_fs=ws_fs,
             pre_exclusion_sec=pre_exclusion_sec,
-            post_exclusion_sec=post_exclusion_sec)
+            post_exclusion_sec=post_exclusion_sec, offset=offset)
         return on, ws
 
     # Dilation: positive crossings of the signed signal.
@@ -197,7 +213,8 @@ def spontaneous_movement_events(df_dlc, bodypart, sound_ws_indices,
                                 base_thres=MOVEMENT_BASELINE_THRESHOLD,
                                 cam_fs=CAM0_FS, ws_fs=WS_FS,
                                 pre_exclusion_sec=SOUND_PRE_EXCLUSION_SEC,
-                                post_exclusion_sec=SOUND_POST_EXCLUSION_SEC):
+                                post_exclusion_sec=SOUND_POST_EXCLUSION_SEC,
+                                offset=0.0):
     """Z-score movement onsets for ``bodypart``, with tone exclusion.
 
     Same recipe used in run_analysis.py for Whisker_1, generalized so callers
@@ -216,7 +233,7 @@ def spontaneous_movement_events(df_dlc, bodypart, sound_ws_indices,
     spont = filter_spontaneous_movements(
         onsets, sound_ws_indices, cam_fs=cam_fs, ws_fs=ws_fs,
         pre_exclusion_sec=pre_exclusion_sec,
-        post_exclusion_sec=post_exclusion_sec)
+        post_exclusion_sec=post_exclusion_sec, offset=offset)
     return kin, onsets, spont
 
 
@@ -231,7 +248,8 @@ def analyze_dlc_sweep(df_dlc, sound_ws_indices,
                       cam_fs=CAM0_FS, ws_fs=WS_FS,
                       pupil_p_thresh=PUPIL_CLOSE_P,
                       pupil_min_open=PUPIL_MIN_OPEN_POINTS,
-                      pupil_min_close_frames=PUPIL_CLOSE_MIN_FRAMES):
+                      pupil_min_close_frames=PUPIL_CLOSE_MIN_FRAMES,
+                      tone_cam_frames=None):
     """One-shot analyzer: pupil + face_2 + Whisker_1 for one DLC sweep.
 
     Pass the loaded ``df_dlc`` and the sweep's ``sound_ws_indices`` (same list
@@ -258,7 +276,7 @@ def analyze_dlc_sweep(df_dlc, sound_ws_indices,
     tone_epochs = pupil_tone_aligned_epochs(
         pupil_df, sound_ws_indices,
         baseline_sec=pupil_baseline_sec, record_sec=pupil_record_sec,
-        ws_fs=ws_fs, cam_fs=cam_fs)
+        ws_fs=ws_fs, cam_fs=cam_fs, tone_cam_frames=tone_cam_frames)
 
     pupil_onsets, pupil_spont = spontaneous_pupil_events(
         pupil_df, sound_ws_indices, cam_fs=cam_fs, ws_fs=ws_fs)
@@ -384,7 +402,16 @@ def signal_epochs_by_outcome(signal, bon_pd,
         if bucket is None:
             continue
 
-        tf = _ws_to_cam([ws_index], ws_fs, cam_fs)[0]
+        # Tone CAMERA frame: prefer the pre-computed, alignment-correct
+        # 'cam0_index' (the true frame of this tone; the WaveSurfer clock is
+        # offset from the camera). Fall back to the naive ws/ratio only if
+        # cam0_index is absent.
+        _c0 = stim_rows.iloc[0].get('cam0_index', np.nan) \
+            if 'cam0_index' in stim_rows.columns else np.nan
+        if np.isfinite(_c0):
+            tf = int(_c0)
+        else:
+            tf = _ws_to_cam([ws_index], ws_fs, cam_fs)[0]
         a, b = tf - pre_n, tf + post_n
         if a < 0 or b > n:
             continue
@@ -398,6 +425,82 @@ def signal_epochs_by_outcome(signal, bon_pd,
             seg = seg - base
         out[bucket].append(seg)
 
+    return out
+
+
+def first_lick_times_by_outcome(lick_trace, bon_pd, ws_fs=WS_FS,
+                                threshold=0.2, min_ili_sec=0.05,
+                                record_sec=DEFAULT_RECORD_SEC):
+    """First-lick time after each tone, RELATIVE to the tone, grouped by outcome.
+
+    Companion to :func:`signal_epochs_by_outcome`: uses the SAME trial grouping
+    (filter to trial states, NaN-fill Wavesurfer by interpolating on
+    elapsed_time_s, group by trial, stimulus row -> tone ws-index, last outcome
+    row -> bucket). For each trial it finds the first lick crossing in
+    ``(tone, tone + record_sec]`` on the WaveSurfer-native ``lick_trace`` and
+    records ``(first_lick_ws - tone_ws) / ws_fs`` — a positive time in seconds.
+
+    Everything here is on the WaveSurfer clock (lick trace + tone ``Wavesurfer``
+    column), so NO camera conversion is needed. This is why the tone frame uses
+    ``Wavesurfer`` (not ``cam0_index``): the lick PSTH is drawn on the same
+    "time from tone" axis as the movement panel, each measured against its own
+    tone marker at t=0.
+
+    Returns
+    -------
+    dict {outcome_bucket: list[float]} — first-lick times (s) per outcome. Trials
+    with no lick in the window contribute nothing.
+    """
+    lick = np.asarray(lick_trace, dtype=float)
+    n = len(lick)
+    out = {oc: [] for oc in _OUTCOME_BUCKETS}
+    if n == 0 or bon_pd is None or 'state_id' not in bon_pd.columns:
+        return out
+
+    df = bon_pd.loc[bon_pd['state_id'].isin(_TRIAL_STATES)].reset_index(drop=True)
+    if df.empty or 'trial' not in df.columns:
+        return out
+    x_full = df['Wavesurfer'].to_numpy(dtype=float).copy()
+    x_valid = df['elapsed_time_s'].to_numpy(dtype=float).copy()
+    nan_mask = np.isnan(x_full)
+    if nan_mask.any() and (~nan_mask).any():
+        x_full[nan_mask] = np.interp(x_valid[nan_mask],
+                                     x_valid[~nan_mask], x_full[~nan_mask])
+    df = df.assign(Wavesurfer=x_full)
+
+    bucket_of = {oc: oc for oc in _OUTCOME_BUCKETS}
+    bucket_of['FalseAlarm'] = 'Timeout'
+
+    # Rising-edge lick crossings over the whole trace (same recipe as
+    # analysis_helpers.detect_lick_events), then per trial keep the first after
+    # the tone within the record window.
+    above = lick >= threshold
+    rising = np.where(np.diff(above.astype(int)) == 1)[0] + 1
+    if rising.size:
+        min_samp = int(min_ili_sec * ws_fs)
+        keep = [rising[0]]
+        for idx in rising[1:]:
+            if idx - keep[-1] >= min_samp:
+                keep.append(idx)
+        rising = np.asarray(keep, dtype=int)
+    post = int(round(record_sec * ws_fs))
+
+    for _, trialdata in df.groupby('trial'):
+        stim_rows = trialdata[trialdata['state_id'].isin(_STIMULUS_STATES)]
+        if stim_rows.empty:
+            continue
+        outcome_rows = trialdata[trialdata['state_id'].isin(_OUTCOME_STATES)]
+        if outcome_rows.empty:
+            continue
+        bucket = bucket_of.get(outcome_rows.iloc[-1]['state_id'])
+        if bucket is None:
+            continue
+        tone_ws = float(stim_rows.iloc[0]['Wavesurfer'])
+        if not np.isfinite(tone_ws):
+            continue
+        win = rising[(rising > tone_ws) & (rising <= tone_ws + post)]
+        if win.size:
+            out[bucket].append((win[0] - tone_ws) / ws_fs)
     return out
 
 

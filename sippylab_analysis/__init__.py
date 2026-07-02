@@ -20,6 +20,7 @@ from .behavior_alignment import (Datanormalizer, normalize_epoch_data, process_b
 from .dlc_kinematics import (compute_whisker_kinematics, compute_bodypart_kinematics,
                              compute_pupil_diameter,
                              detect_movement_onsets, filter_spontaneous_movements,
+                             filter_events_near_licks,
                              PUPIL_PARTS, PUPIL_CLOSE_P, PUPIL_MIN_OPEN_POINTS,
                              PUPIL_CLOSE_MIN_FRAMES)
 from .pupil_face_analysis import (pupil_tone_aligned_epochs,
@@ -27,16 +28,19 @@ from .pupil_face_analysis import (pupil_tone_aligned_epochs,
                                   spontaneous_movement_events,
                                   analyze_dlc_sweep,
                                   signal_epochs_by_outcome,
+                                  first_lick_times_by_outcome,
                                   vm_around_onsets,
                                   directional_pupil_onsets)
 try:
     from .pupil_face_qc import (qc_preview_dlc_sweep, DLCQCRunner,
-                                qc_preview_spontaneous_licks, LickQCRunner)
+                                qc_preview_spontaneous_licks, LickQCRunner,
+                                pick_cam0_video)
 except Exception as _e:   # PyQt5/pyqtgraph might not be importable
     qc_preview_dlc_sweep = None
     DLCQCRunner = None
     qc_preview_spontaneous_licks = None
     LickQCRunner = None
+    pick_cam0_video = None
 from .lfp_spectral import (bandpass_filter_lfp, calculate_welch_psd, calculate_raw_fft,
                            compute_paper_bandpower, compute_band_power)
 from .plotting import classify_expertise, get_mean_sem_n, safe_sem, dataplotting

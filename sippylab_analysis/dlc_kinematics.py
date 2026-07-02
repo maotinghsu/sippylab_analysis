@@ -172,14 +172,74 @@ def detect_movement_onsets(data, threshold=MOVEMENT_THRESHOLD_Z, datatype='Z-sco
 
 def filter_spontaneous_movements(move_frames_cam, sound_ws_indices, cam_fs=CAM0_FS, ws_fs=WS_FS,
                                  pre_exclusion_sec=SOUND_PRE_EXCLUSION_SEC,
-                                 post_exclusion_sec=SOUND_POST_EXCLUSION_SEC):
-    """Keep only movements NOT within a sound exclusion window."""
+                                 post_exclusion_sec=SOUND_POST_EXCLUSION_SEC,
+                                 offset=0.0):
+    """Keep only movements NOT within a sound exclusion window; return WS indices.
+
+    A movement onset is at camera frame ``cam_frame``; its WaveSurfer sample is
+    ``cam_frame * (ws_fs/cam_fs) + offset``. ``offset`` (WS samples) is the
+    camera<->WaveSurfer alignment recovered per sweep as
+    ``median(tone_Wavesurfer - ratio * tone_cam0_index)`` (the two clocks can be
+    offset by seconds). With ``offset=0`` this reduces to the old naive mapping.
+    The returned WS indices are correct real-WaveSurfer samples (for Vm slicing),
+    and the exclusion compares them against ``sound_ws_indices`` (real WS) in the
+    same clock.
+    """
     ratio = ws_fs / cam_fs
     pre = pre_exclusion_sec * ws_fs
     post = post_exclusion_sec * ws_fs
     out = []
     for cam_frame in move_frames_cam:
-        idx = cam_frame * ratio
+        idx = cam_frame * ratio + offset
         if all(not (s - pre <= idx <= s + post) for s in sound_ws_indices):
             out.append(int(idx))
+    return out
+
+
+def filter_events_near_licks(event_ws_indices, lick_ws_indices, ws_fs=WS_FS,
+                             window_sec=1.0, mode='exclude'):
+    """Split movement onsets by proximity to licking (same WaveSurfer clock).
+
+    Both ``event_ws_indices`` and ``lick_ws_indices`` are WaveSurfer samples (the
+    same clock), so this is a pure same-clock comparison — no camera<->WaveSurfer
+    conversion needed. An event is "near a lick" if it falls in
+    ``[lick - window_sec, lick + window_sec]`` for ANY lick.
+
+    Used by Section 3.1 Family B to build the three Vm@movement-onset variants:
+    ``mode='exclude'`` (onsets NOT near a lick) and ``mode='keep'`` (onsets near a
+    lick) are complementary — together they partition the full onset set.
+
+    Parameters
+    ----------
+    event_ws_indices : iterable of int
+        Event (movement-onset) WaveSurfer samples to filter.
+    lick_ws_indices : iterable of int
+        Lick-onset WaveSurfer samples (e.g. from ``detect_lick_events``).
+    window_sec : float
+        Half-width of the lick window (seconds).
+    mode : {'exclude', 'keep'}
+        ``'exclude'`` returns onsets that are NOT near any lick (default);
+        ``'keep'`` returns only onsets that ARE near a lick.
+
+    Returns
+    -------
+    list of int — the selected event WaveSurfer samples.
+    """
+    if mode not in ('exclude', 'keep'):
+        raise ValueError(f"mode must be 'exclude' or 'keep', got {mode!r}")
+    win = window_sec * ws_fs
+    # Note: inputs may be numpy arrays; `x or []` raises on multi-element arrays,
+    # so normalize with an explicit None check instead.
+    _events = [] if event_ws_indices is None else list(event_ws_indices)
+    _licks = [] if lick_ws_indices is None else list(lick_ws_indices)
+    licks = [float(l) for l in _licks]
+    if not licks:
+        # No licks: nothing is "near a lick".
+        return [] if mode == 'keep' else [int(e) for e in _events]
+    out = []
+    for e in _events:
+        ef = float(e)
+        near = any(l - win <= ef <= l + win for l in licks)
+        if (near and mode == 'keep') or (not near and mode == 'exclude'):
+            out.append(int(e))
     return out

@@ -146,13 +146,47 @@ Behavior events from `behavior_df` are drawn on every panel:
 
 ## Lessons learned (do not relearn these the hard way)
 
-### Tone alignment
-- Tone events live in **WaveSurfer samples** (`WS_FS`), DLC data in **camera
-  frames** (`CAM0_FS`). Convert with `ratio = WS_FS / CAM0_FS` (= 100).
-- For GoNoGo/Chords sweeps the tone events come from Bonsai state transitions
-  filtered to `Id ∈ {Go, NoGo, CatchTrial, Tone}`. For Whitenoise it's the
-  `Sound` column filtered to `{15,16,17,18}` (the dB indices). Don't confuse
-  the two — they use different Bonsai columns.
+### Event ↔ WaveSurfer alignment — THE canonical rule (read this before touching any slicing)
+There are **two clocks** in every sweep and they are **offset by seconds** (not
+a rate/drift difference — the slope is exactly `WS_FS/CAM0_FS`; only the origin
+differs, because WaveSurfer arms before the camera starts):
+
+- **WaveSurfer clock** (`WS_FS = 20000`): Vm, LFP, the lick analog trace
+  (`Sweep_ws_Vm` / `Sweep_ws_LFP` / `Sweep_ws_licks`), and the tone
+  **`Wavesurfer`** column in `Bonsai_StateTransitions`.
+- **Camera clock** (`CAM0_FS = 200`): all DLC / movement signals (pupil, whisker,
+  face — one sample per video frame). The video-aligned camera frame of each
+  Bonsai row is the **`cam0_index`** column (built by `align_gostate_behavior`
+  from `Camera_timestamp` / `Camera_harp_timestamp`).
+
+**Rule: slice/place each event on the clock its TRACE lives on. NEVER mix.**
+
+- Slicing a **camera-native** signal (movement, pupil) at a tone? Use the tone's
+  **`cam0_index`** directly (`t = cam0_index / CAM0_FS`). Do **not** use
+  `Wavesurfer / ratio` — that is off by the per-sweep offset (~2–9 s on real
+  data; e.g. MTH084 cell1 ≈ 4.51 s ≈ 903 frames). `signal_epochs_by_outcome`
+  and `pupil_tone_aligned_epochs(..., tone_cam_frames=...)` already do this;
+  the naive `_ws_to_cam` is a **fallback only** for old data with no `cam0_index`.
+- Detecting a movement onset in **camera frames** and then slicing **Vm**
+  (WaveSurfer-native) around it? Map the frame to a WaveSurfer sample with the
+  **per-sweep offset**: `ws = (WS_FS/CAM0_FS) * cam_frame + offset`, where
+  `offset = median(tone_Wavesurfer − ratio * tone_cam0_index)` over that sweep's
+  tone rows. This is the `offset=` argument of
+  `filter_spontaneous_movements` (threaded through `spontaneous_pupil_events`,
+  `directional_pupil_onsets`, `spontaneous_movement_events`); `run_analysis.py`
+  Section 3.1 computes `_cam_ws_offset` per sweep and prints an `[align]` line.
+- Purely **WaveSurfer-native** work (spontaneous-lick onsets → Vm slicing in
+  Section 2.2; tone-exclusion of lick bouts) needs **no conversion** — lick
+  trace and Vm and `Wavesurfer` are all the same clock. Compare directly.
+- **QC overlays** (`_add_event_overlays`) take an explicit `clock=` argument:
+  `'cam'` for the DLC movement panels + video (camera-native trace), `'ws'` for
+  the lick/Vm panels (WaveSurfer-native trace). Auto-detecting `cam0_index` is
+  the wrong default for a WS-native panel — pass `clock='ws'` there (this was the
+  Section 2.2 lick-QC misalignment bug).
+
+Tone-event source (unchanged): for GoNoGo/Chords sweeps, Bonsai state
+transitions filtered to `state_id ∈ {Go, NoGo, CatchTrial, Tone}`; for
+Whitenoise, the `Sound` column filtered to `{15,16,17,18}` (dB indices).
 
 ### Movement onset detector quirk
 - `detect_movement_onsets` has a subtle issue carried over from the original
@@ -226,6 +260,16 @@ Behavior events from `behavior_df` are drawn on every panel:
 - NOT headless: `interactive_preview.py` (PyQtGraph), any GUI file dialogs.
 
 ## Current status
+- **2026-07-02 — clock-alignment overhaul (see "Event ↔ WaveSurfer alignment").**
+  Fixed the systemic camera-vs-WaveSurfer clock mixing: tone-aligned movement and
+  tone exclusion now use `cam0_index` / the per-sweep `offset` (previously off by
+  ~2–9 s per sweep). `_add_event_overlays` got an explicit `clock=` arg — the
+  Section 2.2 lick QC was drawing tone/outcome bars on the camera clock over a
+  WaveSurfer-native lick trace; now `clock='ws'`. DLC QC uses `clock='cam'`.
+  Section 3.1 Family B now also drops movement onsets within
+  `FAMILYB_LICK_EXCL_SEC` (= 1.0 s) of a lick onset via the new
+  `filter_events_near_licks` (WS-vs-WS, no conversion). NOTE: Section 3.1/3.2
+  movement results changed vs. earlier runs because of the corrected alignment.
 - Pupil/face/whisker analysis added 2026-06-21: `compute_pupil_diameter`,
   generalized `compute_bodypart_kinematics`, plus `pupil_face_analysis.py` with
   per-sweep `analyze_dlc_sweep` and tone-aligned epoch extraction.

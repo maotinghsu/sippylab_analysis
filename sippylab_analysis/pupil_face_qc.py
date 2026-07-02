@@ -49,13 +49,70 @@ from .pupil_face_analysis import analyze_dlc_sweep
 
 try:
     import pyqtgraph as pg
-    from PyQt5.QtWidgets import QApplication, QMessageBox
+    from PyQt5.QtWidgets import (QApplication, QMessageBox, QWidget, QVBoxLayout,
+                                 QHBoxLayout, QPushButton, QSlider, QLabel)
+    from PyQt5.QtCore import Qt, QTimer
     _HAS_QT = True
 except Exception:                # noqa: BLE001
     pg = None
     QApplication = None
     QMessageBox = None
+    QWidget = QVBoxLayout = QHBoxLayout = QPushButton = QSlider = QLabel = None
+    Qt = QTimer = None
     _HAS_QT = False
+
+# cam0-video basename patterns (mirrors whisker_dlc.config.CAM0_PATTERNS).
+_CAM0_PATTERNS = ("cam0", "camera0")
+
+
+def pick_cam0_video(video_name_field, prefer_stem=None):
+    """Resolve the cam0 .avi path from a sweep's ``Video_name`` field.
+
+    ``Video_name`` in ``final_master_dataset`` is a ragged per-sweep list of
+    video paths (bytes or str), sometimes wrapped one level deep like the other
+    per-sweep object fields (``row['Video_name'][0]``).
+
+    ``prefer_stem`` (recommended): a string — typically the DLC good-tracking h5
+    basename (e.g. ``MTH055_cell1_GoNoGo_Camera0_2026-02-24T11_54_53``) — whose
+    embedded video stem identifies the EXACT video the tracking came from. When
+    given, the entry whose basename (minus extension) is contained in
+    ``prefer_stem`` is returned first, so the QC video always matches the tracking
+    (each sweep has its own video; a sweep-agnostic 'cam0' pick can grab the wrong
+    sweep's video and misalign the playhead). Falls back to the first entry whose
+    basename contains 'cam0' / 'camera0', then the first path. None if nothing
+    usable is found.
+    """
+    import os as _os
+    field = video_name_field
+    # Unwrap a length-1 object wrapper (same pattern as Bonsai_StateTransitions).
+    if isinstance(field, (list, tuple, np.ndarray)) and len(field) == 1 \
+            and isinstance(field[0], (list, tuple, np.ndarray)):
+        field = field[0]
+    if field is None or (isinstance(field, float)):
+        return None
+    try:
+        items = list(field)
+    except TypeError:
+        return None
+
+    def _dec(x):
+        return x.decode('utf-8', 'ignore') if isinstance(x, bytes) else str(x)
+
+    paths = [_dec(v) for v in items if v is not None]
+    paths = [p for p in paths if p and p.lower() != 'nan']
+    # 1. Prefer the video whose basename matches the DLC-tracking stem, so the QC
+    #    video is the exact one the tracking was produced from.
+    if prefer_stem:
+        _ps = str(prefer_stem).lower()
+        for p in paths:
+            _vb = _os.path.splitext(_os.path.basename(p))[0].lower()
+            if _vb and _vb in _ps:
+                return p
+    # 2. Otherwise the first cam0/camera0 entry.
+    for p in paths:
+        if any(pat in _os.path.basename(p).lower() for pat in _CAM0_PATTERNS):
+            return p
+    return paths[0] if paths else None
 
 
 # colors / patterns for the behavior overlays (BGRA-style alpha=90 = light)
@@ -85,26 +142,45 @@ def _ensure_qapp():
     return app
 
 
-def _add_event_overlays(plot, behavior_df, ws_fs,
-                        pre_exclusion_sec=None, post_exclusion_sec=None):
+def _add_event_overlays(plot, behavior_df, ws_fs, cam_fs=CAM0_FS,
+                        pre_exclusion_sec=None, post_exclusion_sec=None,
+                        clock='auto'):
     """Add tone bars + outcome lines onto a pyqtgraph plot, time in seconds.
 
+    The event time depends on the clock the underlying TRACE is drawn on — mixing
+    the two clocks (which are offset by seconds per sweep) is the classic bug:
+
+    * ``clock='cam'`` — the trace is CAMERA-native (DLC movement panels / video):
+      each event's time = ``cam0_index / cam_fs`` (the true per-event camera
+      frame, computed by the acquisition's timestamp alignment).
+    * ``clock='ws'`` — the trace is WAVESURFER-native (lick / Vm panels): each
+      event's time = ``Wavesurfer / ws_fs``.
+    * ``clock='auto'`` (default) — use ``cam0_index`` if the column exists, else
+      ``Wavesurfer``. Only correct when the trace is camera-native; callers with
+      a WaveSurfer-native trace MUST pass ``clock='ws'``.
+
     When ``pre_exclusion_sec`` / ``post_exclusion_sec`` are given, also shade the
-    spontaneous-movement TONE-EXCLUSION window ``[tone - pre, tone + post]`` (in
-    light grey, behind the tone bar) around each stimulus tone, so the QC shows
-    which frames the detector rejects as tone-evoked.
+    spontaneous-movement TONE-EXCLUSION window ``[tone - pre, tone + post]``.
     """
     if behavior_df is None or 'state_id' not in behavior_df.columns:
         return
-    if 'Wavesurfer' not in behavior_df.columns:
+    if clock == 'ws':
+        _use_cam = False
+    elif clock == 'cam':
+        _use_cam = 'cam0_index' in behavior_df.columns
+    else:  # 'auto'
+        _use_cam = 'cam0_index' in behavior_df.columns
+    if not _use_cam and 'Wavesurfer' not in behavior_df.columns:
         return
     _shade = (pre_exclusion_sec is not None) and (post_exclusion_sec is not None)
-    wsamps = list(behavior_df['Wavesurfer'])
+    tvals = list(behavior_df['cam0_index'] if _use_cam
+                 else behavior_df['Wavesurfer'])
     states = list(behavior_df['state_id'])
-    for ws, st in zip(wsamps, states):
-        if ws is None or (isinstance(ws, float) and np.isnan(ws)):
+    _divisor = float(cam_fs) if _use_cam else float(ws_fs)
+    for tv, st in zip(tvals, states):
+        if tv is None or (isinstance(tv, float) and np.isnan(tv)):
             continue
-        t = float(ws) / ws_fs
+        t = float(tv) / _divisor
         if st in _TRIAL_COLORS:
             # Exclusion window first (behind the crisp tone bar).
             if _shade:
@@ -130,25 +206,27 @@ def qc_preview_dlc_sweep(df_dlc, behavior_df=None, cam_fs=CAM0_FS, ws_fs=WS_FS,
                          pupil_p_thresh=None, pupil_min_open=None,
                          pupil_min_close_frames=None,
                          pre_exclusion_sec=SOUND_PRE_EXCLUSION_SEC,
-                         post_exclusion_sec=SOUND_POST_EXCLUSION_SEC):
-    """Show a 3-panel PyQt preview of the DLC tracking for one sweep.
+                         post_exclusion_sec=SOUND_POST_EXCLUSION_SEC,
+                         video_path=None):
+    """PyQt QC preview of one sweep's DLC tracking, optionally with the video.
 
-    Panels (all in z-score, x-axis in seconds, linked):
-        1) Pupil ΔDiameter (signed) — `Z-score_DiameterChange_signed`
-           (dilation > 0, constriction < 0; open-eye only). A dashed line is
-           drawn at both +thr and -thr.
-        2) face_2 distance    — `Z-score_Distance`.
-        3) Whisker_1 distance — `Z-score_Distance`.
+    Movement panels (z-score, x-axis in seconds, linked): Pupil ΔDiameter
+    (signed), face_2 distance, Whisker_1 distance — each with a dashed
+    ``MOVEMENT_THRESHOLD_Z`` line and the behavior overlays (Go/NoGo/Catch bars,
+    Hit/FalseAlarm lines, shaded tone-exclusion windows).
 
-    ``behavior_df`` is the per-sweep state-transitions DataFrame with
-    `Wavesurfer` (sample index) and `state_id` columns (same format the
-    existing `Behavior_ephys_preview` uses). When given, Go / NoGo / CatchGo /
-    Tone are shown as filled vertical bars and Hit / FalseAlarm as vertical
-    lines, on every panel.
+    ``video_path`` (optional): a cam0 ``.avi`` for this sweep. When given and
+    openable, the layout becomes a **2×2 grid** — top-left Pupil, top-right
+    Whisker, bottom-left face_2, bottom-right the video — with Play/Pause + a
+    scrub slider + a frame readout beneath it. A vertical PLAYHEAD line on the
+    three movement panels tracks the current video frame (frame ``f`` ↔ time
+    ``f / cam_fs`` s, since DLC tracked the cam0 video at ``cam_fs``). Without a
+    usable video it falls back to the original stacked 3-panel layout.
 
     Blocks until the window is closed. Returns None.
     """
     _ensure_qapp()
+    from .config import MOVEMENT_THRESHOLD_Z
 
     pupil_kwargs = {}
     if pupil_p_thresh is not None: pupil_kwargs['p_thresh'] = pupil_p_thresh
@@ -167,17 +245,6 @@ def qc_preview_dlc_sweep(df_dlc, behavior_df=None, cam_fs=CAM0_FS, ws_fs=WS_FS,
     n = min(len(pupil_z), len(face_z), len(whisk_z))
     time_s = np.arange(n) / cam_fs
 
-    win = pg.GraphicsLayoutWidget(show=True, title=title)
-    win.resize(1100, 800)
-
-    panels = [
-        ("Pupil ΔDiameter (signed)", pupil_z[:n], (220, 130, 30)),  # orange
-        ("face_2 distance",   face_z[:n],  (60,  170, 220)),  # cyan
-        ("Whisker_1 distance", whisk_z[:n], (180, 220, 80)),  # green-yellow
-    ]
-    # Build the legend from the states ACTUALLY present in this sweep, so e.g.
-    # GoNoGo shows Go/NoGo/CatchTrial (no 'Tone'), while Whitenoise/Chords show
-    # 'Tone' (their tone state). Order is fixed; only present entries are drawn.
     _present_states = (set(behavior_df['state_id'])
                        if behavior_df is not None
                        and 'state_id' in behavior_df.columns else set())
@@ -191,56 +258,255 @@ def qc_preview_dlc_sweep(df_dlc, behavior_df=None, cam_fs=CAM0_FS, ws_fs=WS_FS,
                                 style=pg.QtCore.Qt.DashLine)),
     ]
 
-    plots = []
-    for i, (name, signal, color) in enumerate(panels):
-        p = win.addPlot(title=name)
-        if i == 0:
+    def _style_panel(p, name, signal, color, add_legend, add_xlabel):
+        """Apply the shared movement-panel styling (signal, threshold, overlays,
+        eye-closed shading, legend) to plot ``p``. Returns nothing."""
+        p.setTitle(name)
+        if add_legend:
             p.addLegend(offset=(10, 10))
             for _st, _pen in _legend_entries:
                 if _st in _present_states:
                     p.plot([], [], pen=_pen, name=_st)
-            # Exclusion-window legend proxy (only if there are stimulus tones).
             if _present_states & set(_TRIAL_COLORS):
                 p.plot([], [], pen=pg.mkPen((150, 150, 150), width=8),
                        name=(f'excluded tone window '
                              f'(-{pre_exclusion_sec:g}..+{post_exclusion_sec:g} s)'))
-        if i > 0:
-            p.setXLink(plots[0])
-        p.plot(time_s, signal, pen=pg.mkPen(color, width=1))
+        p.plot(time_s, signal[:n], pen=pg.mkPen(color, width=1))
         p.setLabel('left', 'Z-score')
         p.showGrid(x=True, y=True)
-        # threshold reference line (movement detector default). The pupil panel
-        # is signed, so mark both +thr (dilation) and -thr (constriction); the
-        # magnitude panels (face/whisker) only need +thr.
-        from .config import MOVEMENT_THRESHOLD_Z
-        p.addLine(y=MOVEMENT_THRESHOLD_Z, pen=pg.mkPen((140, 140, 140),
-                                                       style=pg.QtCore.Qt.DashLine))
-        if i == 0:
-            p.addLine(y=-MOVEMENT_THRESHOLD_Z, pen=pg.mkPen((140, 140, 140),
-                                                           style=pg.QtCore.Qt.DashLine))
-        # mark closed-eye frames on the pupil panel with light shading
-        if i == 0 and 'eye_closed' in pupil_df:
-            closed = pupil_df['eye_closed'].to_numpy(dtype=bool)[:n]
-            if closed.any():
-                # find contiguous runs of closed frames
-                edges = np.diff(np.r_[0, closed.astype(int), 0])
-                starts = np.where(edges == 1)[0]
-                ends = np.where(edges == -1)[0]
-                for s, e in zip(starts, ends):
-                    lr = pg.LinearRegionItem(
-                        values=[time_s[s], time_s[min(e, n - 1)]],
-                        brush=pg.mkBrush((80, 80, 80, 50)),
-                        pen=pg.mkPen(None), hoverPen=pg.mkPen(None), movable=False)
-                    p.addItem(lr)
-        _add_event_overlays(p, behavior_df, ws_fs,
+        p.addLine(y=MOVEMENT_THRESHOLD_Z, pen=pg.mkPen(
+            (140, 140, 140), style=pg.QtCore.Qt.DashLine))
+        is_pupil = (name.startswith('Pupil'))
+        if is_pupil:
+            p.addLine(y=-MOVEMENT_THRESHOLD_Z, pen=pg.mkPen(
+                (140, 140, 140), style=pg.QtCore.Qt.DashLine))
+            if 'eye_closed' in pupil_df:
+                closed = pupil_df['eye_closed'].to_numpy(dtype=bool)[:n]
+                if closed.any():
+                    edges = np.diff(np.r_[0, closed.astype(int), 0])
+                    for s, e in zip(np.where(edges == 1)[0],
+                                    np.where(edges == -1)[0]):
+                        p.addItem(pg.LinearRegionItem(
+                            values=[time_s[s], time_s[min(e, n - 1)]],
+                            brush=pg.mkBrush((80, 80, 80, 50)),
+                            pen=pg.mkPen(None), hoverPen=pg.mkPen(None),
+                            movable=False))
+        # Movement panels are CAMERA-native → place events on the camera clock.
+        _add_event_overlays(p, behavior_df, ws_fs, cam_fs=cam_fs,
                             pre_exclusion_sec=pre_exclusion_sec,
-                            post_exclusion_sec=post_exclusion_sec)
-        if i == len(panels) - 1:
+                            post_exclusion_sec=post_exclusion_sec, clock='cam')
+        if add_xlabel:
             p.setLabel('bottom', 'Time', units='s')
+
+    # --- 2x2 layout with video, if a usable cam0 video was supplied ----------
+    if video_path:
+        # Per-frame (x, y) tracking points to overlay on the video: pupil points,
+        # Whisker_1, face_2 (the bodyparts the movement panels use). Colored by
+        # group. Coordinates are DLC pixels (x=col, y=row), which overlay the
+        # row-major ImageItem directly.
+        _scorer = df_dlc.columns[0][0] if len(df_dlc.columns) else None
+        _track_groups = [
+            ('Pupil', ['Pupil_up', 'Pupil_down', 'Pupil_left', 'Pupil_right'],
+             (255, 80, 80)),    # pupil — red
+            ('Whisker_1', ['Whisker_1'], (90, 180, 255)),   # whisker — blue
+            ('face_2',    ['face_2'],    (90, 230, 120)),   # face — green
+        ]
+        _track = []            # list of (x_array, y_array, (r,g,b))
+        _track_legend = []     # list of (label, (r,g,b)) for groups with data
+        for _label, _bps, _col in _track_groups:
+            _found = False
+            for _bp in _bps:
+                try:
+                    _x = df_dlc[(_scorer, _bp, 'x')].to_numpy(dtype=float)
+                    _y = df_dlc[(_scorer, _bp, 'y')].to_numpy(dtype=float)
+                except (KeyError, TypeError, ValueError):
+                    continue
+                _track.append((_x, _y, _col))
+                _found = True
+            if _found:
+                _track_legend.append((_label, _col))
+        if _qc_video_layout(video_path, cam_fs, time_s, n,
+                            pupil_z, whisk_z, face_z, _style_panel, title,
+                            track_points=_track, track_legend=_track_legend):
+            return                                # video window shown + closed
+        # else: fell through (video unopenable) -> stacked layout below
+
+    # --- Fallback: stacked 3-panel layout (no video) -------------------------
+    win = pg.GraphicsLayoutWidget(show=True, title=title)
+    win.resize(1100, 800)
+    panels = [
+        ("Pupil ΔDiameter (signed)", pupil_z, (220, 130, 30)),
+        ("face_2 distance",   face_z,  (60,  170, 220)),
+        ("Whisker_1 distance", whisk_z, (180, 220, 80)),
+    ]
+    plots = []
+    for i, (name, signal, color) in enumerate(panels):
+        p = win.addPlot()
+        if i > 0:
+            p.setXLink(plots[0])
+        _style_panel(p, name, signal, color,
+                     add_legend=(i == 0), add_xlabel=(i == len(panels) - 1))
         plots.append(p)
         win.nextRow()
-
     pg.exec()
+
+
+def _qc_video_layout(video_path, cam_fs, time_s, n,
+                     pupil_z, whisk_z, face_z, style_panel, title,
+                     track_points=None, track_legend=None):
+    """2x2 QC layout with a draggable/playable video (bottom-right) synced to a
+    playhead on the three movement panels. ``track_points`` (list of
+    ``(x_array, y_array, (r,g,b))``) is overlaid on the video as scatter dots,
+    updated to the current frame; ``track_legend`` (list of ``(label, (r,g,b))``)
+    draws a color key on the video. Returns True if the video opened and the
+    window was shown; False if the video could not be opened (caller then falls
+    back to the stacked layout)."""
+    try:
+        import cv2
+    except Exception as _e:
+        print(f"   [QC video] OpenCV (cv2) import failed: {_e!r}\n"
+              f"   -> install it in THIS env, e.g.  pip install opencv-python\n"
+              f"   Using the 3-panel layout for now.")
+        return False
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        cap.release()
+        print(f"   [QC video] could not open video ({video_path}); "
+              f"using 3-panel layout.")
+        return False
+    n_video = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    fps = cap.get(cv2.CAP_PROP_FPS) or cam_fs
+    if n_video <= 0:
+        n_video = n                               # trust the tracking length
+    n_frames = min(n_video, n) if n else n_video
+    if n_frames <= 0:
+        cap.release()
+        print("   [QC video] zero frames; using 3-panel layout.")
+        return False
+
+    root = QWidget()
+    root.setWindowTitle(title)
+    vbox = QVBoxLayout(root)
+    glw = pg.GraphicsLayoutWidget()
+    vbox.addWidget(glw, stretch=1)
+
+    # 2x2: TL pupil, TR whisker, BL face, BR video.
+    p_pupil = glw.addPlot(row=0, col=0)
+    p_whisk = glw.addPlot(row=0, col=1)
+    p_face = glw.addPlot(row=1, col=0)
+    vb_video = glw.addViewBox(row=1, col=1, lockAspect=True, invertY=True,
+                              enableMouse=True)
+    # axisOrder is an ImageItem option (NOT a setImage kwarg): array[row, col] ->
+    # (y, x); with invertY on the ViewBox, row 0 sits at the top -> upright frame.
+    img_item = pg.ImageItem(axisOrder='row-major')
+    vb_video.addItem(img_item)
+    # DLC tracking overlay (drawn on top of the frame; updated per frame).
+    track_points = track_points or []
+    track_scatter = pg.ScatterPlotItem(size=9, pen=pg.mkPen(None))
+    vb_video.addItem(track_scatter)
+    # Color key for the tracking dots, anchored top-left inside the video.
+    if track_legend:
+        vid_legend = pg.LegendItem(offset=(8, 8),
+                                   brush=pg.mkBrush(0, 0, 0, 130),
+                                   labelTextColor=(235, 235, 235))
+        vid_legend.setParentItem(vb_video)
+        for _lname, _lcol in track_legend:
+            _sample = pg.ScatterPlotItem(size=10, brush=pg.mkBrush(_lcol),
+                                         pen=pg.mkPen(None))
+            vid_legend.addItem(_sample, _lname)
+
+    style_panel(p_pupil, "Pupil ΔDiameter (signed)", pupil_z,
+                (220, 130, 30), add_legend=True, add_xlabel=True)
+    style_panel(p_whisk, "Whisker_1 distance", whisk_z,
+                (180, 220, 80), add_legend=False, add_xlabel=True)
+    style_panel(p_face, "face_2 distance", face_z,
+                (60, 170, 220), add_legend=False, add_xlabel=True)
+    p_whisk.setXLink(p_pupil)
+    p_face.setXLink(p_pupil)
+
+    # Playhead lines (one per movement panel), synced to the video frame.
+    playheads = []
+    for p in (p_pupil, p_whisk, p_face):
+        ln = pg.InfiniteLine(pos=0.0, angle=90, movable=False,
+                             pen=pg.mkPen((255, 140, 0), width=2))
+        p.addItem(ln)
+        playheads.append(ln)
+
+    # Controls: Play/Pause + scrub slider + frame readout.
+    hbox = QHBoxLayout()
+    btn = QPushButton("Play")
+    slider = QSlider(Qt.Horizontal)
+    slider.setRange(0, max(0, n_frames - 1))
+    lbl = QLabel(f"frame 0 / {n_frames - 1}   t=0.000 s")
+    hbox.addWidget(btn)
+    hbox.addWidget(slider, stretch=1)
+    hbox.addWidget(lbl)
+    vbox.addLayout(hbox)
+
+    state = {'frame': -1, 'playing': False}
+
+    def _display(frame_bgr, f):
+        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        img_item.setImage(rgb, autoLevels=False, levels=(0, 255))
+        # DLC tracking dots for THIS frame (skip NaN / out-of-range).
+        spots = []
+        for x_arr, y_arr, col in track_points:
+            if f < len(x_arr):
+                xv, yv = x_arr[f], y_arr[f]
+                if np.isfinite(xv) and np.isfinite(yv):
+                    spots.append({'pos': (float(xv), float(yv)),
+                                  'brush': pg.mkBrush(col)})
+        track_scatter.setData(spots)
+        t = f / cam_fs
+        for ln in playheads:
+            ln.setValue(t)
+        lbl.setText(f"frame {f} / {n_frames - 1}   t={t:.3f} s")
+        state['frame'] = f
+
+    def seek(f):
+        f = int(max(0, min(f, n_frames - 1)))
+        cap.set(cv2.CAP_PROP_POS_FRAMES, f)
+        ok, fr = cap.read()
+        if ok:
+            _display(fr, f)
+
+    def advance():
+        # Sequential read (fast; no per-frame seek) for smooth playback.
+        ok, fr = cap.read()
+        if not ok:
+            seek(0)                               # loop back to the start
+            return
+        _display(fr, state['frame'] + 1)
+        slider.blockSignals(True)
+        slider.setValue(state['frame'])
+        slider.blockSignals(False)
+        if state['frame'] >= n_frames - 1:
+            seek(0)
+
+    timer = QTimer()
+    timer.setInterval(int(1000.0 / (fps if fps and fps > 0 else cam_fs)))
+    timer.timeout.connect(advance)
+
+    def on_slider(v):                             # user drag (programmatic sets
+        seek(v)                                   # are blocked, so only users)
+
+    slider.valueChanged.connect(on_slider)
+
+    def toggle():
+        if state['playing']:
+            timer.stop(); btn.setText("Play"); state['playing'] = False
+        else:
+            timer.start(); btn.setText("Pause"); state['playing'] = True
+
+    btn.clicked.connect(toggle)
+
+    seek(0)                                        # show first frame
+    root.resize(1400, 950)
+    root.show()
+    pg.exec()
+    timer.stop()
+    cap.release()
+    return True
 
 
 def _ask_yes_no(question, default_yes=True, via_qt=True):
@@ -292,8 +558,11 @@ class DLCQCRunner:
         self._skip_preview = False
 
     def analyze(self, df_dlc, sound_ws_indices, behavior_df=None, cell_id=None,
-                cam_fs=CAM0_FS, ws_fs=WS_FS, **analyze_kwargs):
-        """Optionally preview, then run :func:`analyze_dlc_sweep`. Returns its dict."""
+                cam_fs=CAM0_FS, ws_fs=WS_FS, video_path=None, **analyze_kwargs):
+        """Optionally preview, then run :func:`analyze_dlc_sweep`. Returns its dict.
+
+        ``video_path`` (optional cam0 .avi) is forwarded to the preview, giving
+        the 2×2 movement-panels + draggable/playable video layout."""
         if not self._skip_preview:
             label = f"cell {cell_id}" if cell_id is not None else "this cell"
             want_preview = _ask_yes_no(f"Preview DLC tracking for {label}?",
@@ -302,7 +571,7 @@ class DLCQCRunner:
                 qc_preview_dlc_sweep(
                     df_dlc, behavior_df=behavior_df,
                     cam_fs=cam_fs, ws_fs=ws_fs,
-                    title=f"DLC QC — {label}")
+                    title=f"DLC QC — {label}", video_path=video_path)
             else:
                 # decline silences future asks for this session
                 self._skip_preview = True
@@ -320,10 +589,11 @@ def qc_preview_spontaneous_licks(lick_trace, spont_lick_indices,
                                  sound_ws_indices=None, ws_fs=WS_FS,
                                  tone_pre_sec=0.3, tone_post_sec=1.0,
                                  threshold=None, behavior_df=None,
+                                 vm_trace=None,
                                  title="Spontaneous-lick QC"):
     """PyQt preview of a lick trace with the detected spontaneous licks marked.
 
-    Single-panel pyqtgraph window (x-axis in seconds):
+    pyqtgraph window (x-axis in seconds). The lick panel shows:
       * the raw lick voltage trace,
       * a green vertical line at each DETECTED spontaneous first-lick onset
         (``spont_lick_indices``, WaveSurfer samples),
@@ -336,6 +606,12 @@ def qc_preview_spontaneous_licks(lick_trace, spont_lick_indices,
         same overlay the DLC QC uses, and
       * an optional dashed line at the lick detection ``threshold``.
 
+    ``vm_trace`` (optional): the sweep's whole-trace Vm (same length/clock as the
+    lick trace — WaveSurfer samples at ``ws_fs``). When given, a **Vm panel is
+    stacked ABOVE the lick panel** with a LINKED x-axis, carrying the same tone
+    windows / event bars / spontaneous-lick lines, so you can see the membrane
+    potential around each detected spontaneous lick.
+
     Blocks until the window is closed. Returns None.
     """
     _ensure_qapp()
@@ -344,27 +620,49 @@ def qc_preview_spontaneous_licks(lick_trace, spont_lick_indices,
     time_s = np.arange(n) / ws_fs
 
     win = pg.GraphicsLayoutWidget(show=True, title=title)
-    win.resize(1200, 500)
-    p = win.addPlot(title=title)
-    p.setLabel('left', 'Lick (V)')
+
+    # Optional Vm panel on top (linked x). Both panels share the same overlays.
+    p_vm = None
+    vm = None
+    if vm_trace is not None:
+        vm = np.asarray(vm_trace, dtype=float)
+        win.resize(1200, 750)
+        p_vm = win.addPlot(row=0, col=0, title=title)
+        p_vm.setLabel('left', 'Vm (mV)')
+        p_vm.showGrid(x=True, y=True)
+        win.nextRow()
+        p = win.addPlot(row=1, col=0)
+        p.setLabel('left', 'Lick (V)')
+        p.setXLink(p_vm)
+    else:
+        win.resize(1200, 500)
+        p = win.addPlot(title=title)
+        p.setLabel('left', 'Lick (V)')
     p.setLabel('bottom', 'Time', units='s')
     p.showGrid(x=True, y=True)
     p.addLegend(offset=(10, 10))
 
-    # Excluded tone windows (drawn first, behind the trace).
+    # Excluded tone windows (drawn first, behind the trace) — on BOTH panels.
     _n_excl = 0
+    _panels = [p] + ([p_vm] if p_vm is not None else [])
     for i, s in enumerate(sound_ws_indices or []):
         try:
             t = float(s) / ws_fs
         except (TypeError, ValueError):
             continue
-        lr = pg.LinearRegionItem(
-            values=[t - tone_pre_sec, t + tone_post_sec],
-            brush=pg.mkBrush((150, 150, 150, 45)),
-            pen=pg.mkPen(None), hoverPen=pg.mkPen(None), movable=False)
-        p.addItem(lr)
+        for _pnl in _panels:
+            lr = pg.LinearRegionItem(
+                values=[t - tone_pre_sec, t + tone_post_sec],
+                brush=pg.mkBrush((150, 150, 150, 45)),
+                pen=pg.mkPen(None), hoverPen=pg.mkPen(None), movable=False)
+            _pnl.addItem(lr)
         _n_excl += 1
 
+    # Vm trace (top panel), then the lick trace (bottom / only panel).
+    if p_vm is not None:
+        m = min(len(vm), n)
+        p_vm.plot(time_s[:m], vm[:m], pen=pg.mkPen((230, 160, 60), width=1),
+                  name='Vm')
     # Lick trace.
     p.plot(time_s, lick, pen=pg.mkPen((60, 120, 220), width=1), name='lick')
 
@@ -381,19 +679,23 @@ def qc_preview_spontaneous_licks(lick_trace, spont_lick_indices,
     ]:
         if _st in _present:
             p.plot([], [], pen=_pen, name=_st)
-    _add_event_overlays(p, behavior_df, ws_fs)
+    # Lick/Vm trace is WaveSurfer-native → place events on the WS clock.
+    # Draw the tone/outcome overlays on every panel (lick + optional Vm).
+    for _pnl in _panels:
+        _add_event_overlays(_pnl, behavior_df, ws_fs, clock='ws')
 
-    # Detected spontaneous-lick onsets (green vertical lines).
+    # Detected spontaneous-lick onsets (green vertical lines) — on every panel.
     _spont = list(spont_lick_indices or [])
     for j, idx in enumerate(_spont):
         try:
             t = float(idx) / ws_fs
         except (TypeError, ValueError):
             continue
-        ln = pg.InfiniteLine(
-            pos=t, angle=90, movable=False,
-            pen=pg.mkPen((0, 190, 0), width=2))
-        p.addItem(ln)
+        for _pnl in _panels:
+            ln = pg.InfiniteLine(
+                pos=t, angle=90, movable=False,
+                pen=pg.mkPen((0, 190, 0), width=2))
+            _pnl.addItem(ln)
     # Legend proxies for the detected events and the excluded-window shading.
     if _spont:
         p.plot([], [], pen=pg.mkPen((0, 190, 0), width=2),
