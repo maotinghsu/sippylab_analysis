@@ -30,6 +30,8 @@ import sys
 import traceback
 import contextlib
 
+import numpy as np
+
 # The scripts (and this GUI) need a Qt app + matplotlib that cooperates with it.
 import matplotlib
 try:                                   # keep interactive figures working w/ Qt
@@ -42,10 +44,15 @@ from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QTabWidget, QVBoxLayout, QHBoxLayout,
     QGridLayout, QLabel, QLineEdit, QCheckBox, QPushButton, QPlainTextEdit,
     QComboBox, QFileDialog, QInputDialog, QMessageBox, QGroupBox, QScrollArea,
-    QSizePolicy,
+    QSizePolicy, QDialog, QDialogButtonBox,
 )
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QFont
+
+try:                                   # embedded preview plots (optional)
+    import pyqtgraph as pg
+except Exception:                      # pragma: no cover
+    pg = None
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -208,17 +215,30 @@ def parse_cells(path):
 class GuiInput:
     """Callable that replaces ``input`` inside a running cell.
 
-    ``answers`` maps a normalized prompt-substring -> canned answer (from the
-    tab form). On a miss it opens a live Qt text prompt so in-loop /
-    preview-driven prompts still work. Every prompt+answer is logged.
+    Resolution order for each prompt:
+      1. ``dynamic`` — a prompt-substring -> zero-arg callable, evaluated at call
+         time (used for per-cell answers produced during the run, e.g. the R
+         current step collected in the intrinsic preview dialog);
+      2. ``answers`` — a prompt-substring -> canned string (from the tab form);
+      3. a live Qt text prompt (in-loop / preview-driven prompts still work).
+    Every prompt+answer is logged.
     """
 
     def __init__(self, log_fn):
         self.answers = {}          # normalized-substring -> str
+        self.dynamic = {}          # normalized-substring -> callable()->str
         self._log = log_fn
 
     def set_answers(self, mapping):
         self.answers = {self._norm(k): v for k, v in (mapping or {}).items()}
+
+    def set_dynamic(self, substr, fn):
+        """Register a callable that produces the answer for prompts containing
+        ``substr`` (evaluated fresh on each matching call)."""
+        self.dynamic[self._norm(substr)] = fn
+
+    def clear_dynamic(self):
+        self.dynamic = {}
 
     @staticmethod
     def _norm(s):
@@ -226,12 +246,18 @@ class GuiInput:
 
     def __call__(self, prompt=""):
         key = self._norm(prompt)
-        # Prefer an exact-substring match against the pre-answers.
+        # 1. Dynamic answerers (per-cell values produced during the run).
+        for pat, fn in self.dynamic.items():
+            if pat and pat in key:
+                val = str(fn())
+                self._log(f"[input] {prompt!r} -> {val!r} (auto)")
+                return val
+        # 2. Exact-substring match against the pre-answers (form fields).
         for pat, val in self.answers.items():
             if pat and (pat in key or key in pat):
                 self._log(f"[input] {prompt!r} -> {val!r} (form)")
                 return val
-        # Fall back to a live dialog.
+        # 3. Fall back to a live dialog.
         text, ok = QInputDialog.getText(None, "Input requested", str(prompt))
         val = text if ok else ""
         self._log(f"[input] {prompt!r} -> {val!r} (dialog)")
@@ -306,6 +332,121 @@ class FileDialogPatch:
         return False
 
 
+class IntrinsicPreviewDialog(QDialog):
+    """Embedded per-cell intrinsic preview: Vm trace + one combined form.
+
+    Replaces the package's ``intrinsic_plotting_preview`` when running under the
+    GUI. The package version calls ``pg.exec()`` — a BLOCKING nested Qt loop —
+    which deadlocks the already-running GUI (the "Not Responding" freeze). This
+    dialog instead renders the trace inline and gathers all the per-cell answers
+    (Include? / neuron type / height / R current step) in a single form, driven
+    by ``QDialog.exec_()`` (a proper modal loop that keeps the main window
+    responsive). One dialog per cell in the pre-check loop.
+
+    Collected values map back to the package's call sites:
+      * returns ``(user_ans, cell_type, height)`` exactly like the original;
+      * stashes the R current step (pA) so the verbatim ``input('...which
+        current step...')`` that follows is answered per cell (see
+        ``install_intrinsic_preview``).
+    """
+
+    def __init__(self, data, sample_rate, cell_no, default_step=-200, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"Cell {cell_no} — intrinsic preview")
+        self.setModal(True)
+        self.resize(900, 620)
+        self.result_step = default_step
+        v = QVBoxLayout(self)
+
+        # --- embedded Vm trace ---
+        if pg is not None:
+            pw = pg.PlotWidget(title=f"Cell {cell_no}: intrinsic data")
+            t = np.arange(len(data)) / float(sample_rate)
+            pw.plot(t, np.asarray(data), pen='w')
+            pw.setLabel('left', 'Vm (mV)')
+            pw.setLabel('bottom', 'Time', units='s')
+            pw.showGrid(x=True, y=True)
+            v.addWidget(pw, stretch=1)
+        else:                              # pragma: no cover - pg missing
+            v.addWidget(QLabel("(pyqtgraph unavailable — trace not shown)"))
+
+        # --- combined per-cell form ---
+        form = QGroupBox("This cell")
+        grid = QGridLayout(form)
+        self.include = QCheckBox("Include this cell in the dataset")
+        self.include.setChecked(True)
+        grid.addWidget(self.include, 0, 0, 1, 2)
+        grid.addWidget(QLabel("Neuron type (MSN / CIN / FSI …)"), 1, 0)
+        self.ctype = QLineEdit("MSN")
+        grid.addWidget(self.ctype, 1, 1)
+        grid.addWidget(QLabel("Height for this cell"), 2, 0)
+        self.height = QLineEdit("")
+        grid.addWidget(self.height, 2, 1)
+        grid.addWidget(QLabel("R current step (pA)"), 3, 0)
+        self.step = QLineEdit(str(default_step))
+        self.step.setPlaceholderText(str(default_step))
+        grid.addWidget(self.step, 3, 1)
+        v.addWidget(form)
+
+        # Grey out type/height/step when "Include" is unchecked.
+        self.include.toggled.connect(self._sync_enabled)
+        self._sync_enabled(self.include.isChecked())
+
+        bb = QDialogButtonBox()
+        bb.addButton("Next cell ▶", QDialogButtonBox.AcceptRole)
+        bb.accepted.connect(self.accept)
+        v.addWidget(bb)
+
+    def _sync_enabled(self, on):
+        self.ctype.setEnabled(on)
+        self.height.setEnabled(on)
+        self.step.setEnabled(on)
+
+    def values(self):
+        """Return ((user_ans, cell_type, height), r_step)."""
+        if not self.include.isChecked():
+            return ("NO", None, None), self.result_step
+        ctype = self.ctype.text().strip().upper() or "MSN"
+        try:
+            height = float(self.height.text().strip())
+        except ValueError:
+            height = 0.0
+        try:
+            step = int(float(self.step.text().strip())) if self.step.text().strip() \
+                else self.result_step
+        except ValueError:
+            step = self.result_step
+        return ("YES", ctype, height), step
+
+
+def install_intrinsic_preview(ns, gui_input, parent=None):
+    """Install a GUI ``intrinsic_plotting_preview`` into the namespace.
+
+    The replacement shows :class:`IntrinsicPreviewDialog` (embedded trace + one
+    combined form) instead of the package's blocking ``pg.exec()`` popup, and
+    queues each cell's R current step so the verbatim ``input('...which current
+    step...')`` that runs right after is answered per cell. ``gui_input`` is the
+    session :class:`GuiInput` shim; we register a dynamic answerer on it.
+    """
+    state = {"cell_no": 0, "steps": []}   # steps: FIFO of chosen R-steps (pA)
+
+    def _preview(data, sample_rate):
+        state["cell_no"] += 1
+        dlg = IntrinsicPreviewDialog(data, sample_rate, state["cell_no"],
+                                     default_step=-200, parent=parent)
+        dlg.exec_()                       # responsive modal loop (no freeze)
+        (ans, ctype, height), step = dlg.values()
+        if ans == "YES":
+            state["steps"].append(step)   # consumed by the input() shim below
+        return ans, ctype, height
+
+    ns["intrinsic_plotting_preview"] = _preview
+    # Teach the input shim to answer the per-cell R-step prompt from the queue.
+    gui_input.set_dynamic("which current step",
+                          lambda: str(state["steps"].pop(0))
+                          if state["steps"] else "-200")
+
+
 class ScriptRunner:
     """Owns one script's persistent namespace and executes cells into it."""
 
@@ -336,10 +477,15 @@ class ScriptRunner:
     def configure_io(self, input_answers, file_preset, log_fn):
         self._gui_input._log = log_fn
         self._gui_input.set_answers(input_answers)
+        self._gui_input.clear_dynamic()
         self._file_preset = file_preset or {}
         self._log_fn = log_fn
         # Re-point input's logger and ensure the ns input is our shim.
         self.ns["__builtins__"]["input"] = self._gui_input
+        # Replace the package's blocking intrinsic_plotting_preview with the
+        # embedded GUI dialog (fixes the "Not Responding" freeze) and wire the
+        # per-cell R-step answerer. Re-installed each run so state is fresh.
+        install_intrinsic_preview(self.ns, self._gui_input)
 
     def run_cell(self, cell, log_fn):
         """Exec one cell into the shared namespace. Returns (ok, error_str).
