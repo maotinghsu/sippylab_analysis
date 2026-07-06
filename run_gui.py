@@ -73,6 +73,17 @@ SCRIPTS = [
 # in exploratory code. Cells at/after it are still listed but flagged risky.
 STANDALONE_MARKER = "# STANDALONE BEHAVIORAL CHARACTERIZATION"
 
+# Cells to merge into a single tab, keyed by script basename. Each group is a
+# list of (cell_index, run_label). The cells appear as stacked sections in one
+# tab, each with its own Run button. Here: intermediate-structure Pre-check
+# (cell 2) + Read-Characterization (cell 3) share a tab; Pre-check's button reads
+# "Read metafile", Read-Characterization keeps "Run cell".
+MERGE_CELLS = {
+    "run_intermediate_structure.py": [
+        [(2, "▶ Read metafile"), (3, "▶ Run cell")],
+    ],
+}
+
 
 # =====================================================================
 # 1. Cell parser  (verbatim split on #%%)
@@ -634,11 +645,14 @@ def script_defaults(path):
 # 4. Per-tab UI
 # =====================================================================
 class CellTab(QWidget):
-    def __init__(self, runner, cell, step_no=None):
+    def __init__(self, runner, cell, step_no=None, run_label="▶ Run cell",
+                 head_prefix="Step"):
         super().__init__()
         self.runner = runner
         self.cell = cell
         self.step_no = step_no if step_no is not None else cell.index
+        self.run_label = run_label          # text on this section's Run button
+        self.head_prefix = head_prefix      # "Step" normally; "Sub-step" merged
         self._param_widgets = {}     # ns_name -> (widget, kind)
         self._input_widgets = {}     # prompt-substring -> (widget, kind)
         self._file_widgets = {}      # kind -> QLineEdit
@@ -648,7 +662,7 @@ class CellTab(QWidget):
     def _build(self):
         outer = QVBoxLayout(self)
 
-        head = QLabel(f"<b>Step {self.step_no}</b> — {self.cell.title}"
+        head = QLabel(f"<b>{self.head_prefix} {self.step_no}</b> — {self.cell.title}"
                       + ("  <span style='color:#c00'>[exploratory tail — may "
                          "error]</span>" if self.cell.risky else ""))
         head.setTextFormat(Qt.RichText)
@@ -708,7 +722,7 @@ class CellTab(QWidget):
                 left.addWidget(gb)
 
         run_row = QHBoxLayout()
-        self.run_btn = QPushButton("▶ Run cell")
+        self.run_btn = QPushButton(self.run_label)
         self.run_btn.clicked.connect(self.run)
         run_row.addWidget(self.run_btn)
         self.status = QLabel("● not run")
@@ -886,6 +900,53 @@ class CellTab(QWidget):
             self.status.setStyleSheet("color:#c00")
 
 
+class CombinedTab(QWidget):
+    """One tab hosting several cell sections stacked vertically.
+
+    Each section is a full :class:`CellTab` with its OWN Run button, so a section
+    runs only its own cell. Used to merge e.g. the intermediate-structure
+    Pre-check (Step 2) and Read-Characterization (Step 3) into a single tab while
+    keeping a separate Run button per section (Step 2's relabeled "Read
+    metafile", Step 3's staying "Run cell"). Exposes ``.run()`` (runs all its
+    sections in order, for "Run all steps above") and ``.status`` (reflects the
+    combined outcome) so it drops into ScriptPanel's cell_tabs list transparently.
+    """
+
+    def __init__(self, sections):
+        """``sections``: list of (runner, cell, step_no, run_label)."""
+        super().__init__()
+        v = QVBoxLayout(self)
+        self.status = QLabel("● not run")   # aggregate status for _run_above
+        self.sub_tabs = []
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        inner = QWidget()
+        iv = QVBoxLayout(inner)
+        for i, (runner, cell, step_no, run_label) in enumerate(sections):
+            sub = CellTab(runner, cell, step_no=step_no, run_label=run_label,
+                          head_prefix="Step")
+            self.sub_tabs.append(sub)
+            iv.addWidget(sub)
+            if i < len(sections) - 1:       # divider line between sections
+                line = QLabel()
+                line.setFrameShape(QLabel.HLine)
+                iv.addWidget(line)
+        iv.addStretch(1)
+        scroll.setWidget(inner)
+        v.addWidget(scroll, stretch=1)
+
+    def run(self):
+        """Run every section in order (used by 'Run all steps above current')."""
+        for sub in self.sub_tabs:
+            sub.run()
+        # aggregate: error if any sub errored, else ok
+        texts = [s.status.text() for s in self.sub_tabs]
+        if any("error" in t for t in texts):
+            self.status.setText("● error"); self.status.setStyleSheet("color:#c00")
+        else:
+            self.status.setText("● ok"); self.status.setStyleSheet("color:#2a2")
+
+
 class ScriptPanel(QWidget):
     """A QTabWidget of CellTabs for one script, plus a control bar."""
 
@@ -913,15 +974,43 @@ class ScriptPanel(QWidget):
         self.tabs = QTabWidget()
         self.tabs.setTabPosition(QTabWidget.West)
         self.cell_tabs = []          # index-aligned with the SHOWN tabs
+
+        # Which cell indices are merged into a combined tab, and their labels.
+        merge_groups = MERGE_CELLS.get(os.path.basename(path), [])
+        merged_index = {}            # cell_index -> (group, run_label)
+        for grp in merge_groups:
+            for idx, run_label in grp:
+                merged_index[idx] = (grp, run_label)
+
+        cells_by_index = {c.index: c for c in self.runner.cells}
+        emitted_groups = set()       # id(grp) already turned into a tab
         shown = [c for c in self.runner.cells
                  if not (autorun_cell0 and c.index == 0)]
         for cell in shown:
             step = cell.index + self._step_offset
-            tab = CellTab(self.runner, cell, step_no=step)
-            self.cell_tabs.append(tab)
-            title = cell.title[:28] if cell.title else ""
-            name = f"Step {step}: {title}" if title else f"Step {step}"
-            self.tabs.addTab(tab, name)
+            if cell.index in merged_index:
+                grp, _lbl = merged_index[cell.index]
+                if id(grp) in emitted_groups:
+                    continue                 # already emitted this combined tab
+                emitted_groups.add(id(grp))
+                sections = [
+                    (self.runner, cells_by_index[idx],
+                     idx + self._step_offset, run_label)
+                    for idx, run_label in grp
+                ]
+                tab = CombinedTab(sections)
+                self.cell_tabs.append(tab)
+                steps = [idx + self._step_offset for idx, _ in grp]
+                titles = [cells_by_index[idx].title[:18] for idx, _ in grp]
+                name = ("Steps " + "+".join(str(s) for s in steps)
+                        + ": " + " / ".join(titles))
+                self.tabs.addTab(tab, name)
+            else:
+                tab = CellTab(self.runner, cell, step_no=step)
+                self.cell_tabs.append(tab)
+                title = cell.title[:28] if cell.title else ""
+                name = f"Step {step}: {title}" if title else f"Step {step}"
+                self.tabs.addTab(tab, name)
         v.addWidget(self.tabs, stretch=1)
 
         # Auto-run cell 0 (imports/helpers) at load, without a tab.
@@ -946,8 +1035,10 @@ class ScriptPanel(QWidget):
     def _reset_ns(self):
         self.runner.reset()
         for t in self.cell_tabs:
-            t.status.setText("● not run")
-            t.status.setStyleSheet("color:#888")
+            # reset the tab's own status chip and, for a CombinedTab, each section
+            for chip in [t] + list(getattr(t, "sub_tabs", [])):
+                chip.status.setText("● not run")
+                chip.status.setStyleSheet("color:#888")
         QMessageBox.information(self, "Namespace reset",
                                 "Shared namespace cleared. Re-run from the top.")
 
