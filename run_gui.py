@@ -346,6 +346,44 @@ class FileDialogPatch:
         return False
 
 
+class QuitGuard:
+    """Neutralize ``QApplication.quit``/``exit`` while a cell runs.
+
+    Some verbatim cells call ``app.quit()`` to tear down the standalone script's
+    Qt loop before saving (e.g. the intermediate-structure Step 7 save cell,
+    ``app.quit()`` right after the save-dir dialog). Under the GUI, ``app`` is a
+    QApplication sharing the SAME underlying Qt application as the GUI, so
+    ``quit()`` closes the whole window. Patch ``quit``/``exit`` on the
+    QApplication + QCoreApplication classes to no-ops for the duration of the
+    exec, then restore. The cell's save logic still runs; only the shutdown is
+    swallowed. Log a note so the swallow is visible.
+    """
+
+    def __init__(self, log_fn):
+        self._log = log_fn
+        self._orig = []
+
+    def __enter__(self):
+        from PyQt5.QtWidgets import QApplication as _QA
+        from PyQt5.QtCore import QCoreApplication as _QCA
+        log = self._log
+
+        def _noop_quit(*_a, **_k):
+            log("[QuitGuard] app.quit()/exit() suppressed (GUI stays open)")
+
+        for cls in (_QA, _QCA):
+            for name in ("quit", "exit"):
+                if hasattr(cls, name):
+                    self._orig.append((cls, name, getattr(cls, name)))
+                    setattr(cls, name, _noop_quit)
+        return self
+
+    def __exit__(self, *exc):
+        for cls, name, fn in self._orig:
+            setattr(cls, name, fn)
+        return False
+
+
 class IntrinsicPreviewDialog(QDialog):
     """Embedded per-cell intrinsic preview: Vm trace + one combined form.
 
@@ -679,6 +717,7 @@ class ScriptRunner:
         tee = _Tee()
         try:
             with FileDialogPatch(self._file_preset, log_fn), \
+                    QuitGuard(log_fn), \
                     contextlib.redirect_stdout(tee), \
                     contextlib.redirect_stderr(tee):
                 exec(code, self.ns)
