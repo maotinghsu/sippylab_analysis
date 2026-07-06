@@ -1378,16 +1378,42 @@ class MainWindow(QMainWindow):
                 top.addTab(ph, label + " (missing)")
         self.setCentralWidget(top)
 
+    def closeEvent(self, event):
+        """Closing the main window shuts the whole program down.
+
+        A cell may have opened matplotlib figure windows (which also count as
+        top-level Qt windows) or left a second QApplication around, so relying on
+        "quit on last window closed" isn't enough — close the figures and quit
+        the app explicitly. ``QApplication.quit`` may be swallowed by an active
+        QuitGuard in some edge case, so call it on the concrete instance and fall
+        back to a hard exit.
+        """
+        try:
+            plt.close("all")
+        except Exception:
+            pass
+        app = QApplication.instance()
+        if app is not None:
+            app.closeAllWindows()
+            QApplication.quit()          # unpatched here (guard only wraps exec)
+        super().closeEvent(event)
+
 
 def main():
     app = QApplication.instance() or QApplication(sys.argv)
+    # Ensure closing the last window ends the app; the main window's closeEvent
+    # reinforces this even when stray matplotlib figure windows linger.
+    app.setQuitOnLastWindowClosed(True)
     try:
         plt.ion()                       # non-blocking figures alongside the GUI
     except Exception:
         pass
     win = MainWindow()
     win.show()
-    app.exec_()
+    rc = app.exec_()
+    # Hard-exit so any lingering Qt/matplotlib state or non-daemon helper can't
+    # keep python.exe alive after the window is closed.
+    sys.exit(rc)
 
 
 if __name__ == "__main__":
