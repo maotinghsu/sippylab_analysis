@@ -307,6 +307,7 @@ class ScriptRunner:
     def __init__(self, path):
         self.path = path
         self.cells = parse_cells(path)
+        self.defaults = script_defaults(path)   # {name: default-display-text}
         self.ns = None
         self._gui_input = None
         self.reset()
@@ -440,6 +441,44 @@ def _params_for_title(title):
     return picks
 
 
+# Match a top-level ``name = <literal>`` assignment (not indented, no augmented
+# assign). Captures the RHS up to a trailing comment / newline.
+_ASSIGN_RE = re.compile(r"^([A-Za-z_]\w*)\s*=\s*([^#\n]+?)\s*(?:#.*)?$")
+
+
+def script_defaults(path):
+    """Scan a script's source for top-level ``name = literal`` assignments and
+    return ``{name: default_display_text}``.
+
+    Used to PRE-FILL the parameter fields with the values the code actually
+    defaults to, so the form shows (and lets you edit) the real current
+    settings. The FIRST top-level assignment of a name wins (that's the one the
+    settings block establishes before later cells reference it). Values are
+    stored as the source text (e.g. ``'(-0.2, 1.0)'``) trimmed for display.
+    """
+    out = {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return out
+    for ln in lines:
+        if ln[:1].isspace():                    # indented -> not a top-level def
+            continue
+        m = _ASSIGN_RE.match(ln)
+        if not m:
+            continue
+        name, rhs = m.group(1), m.group(2).strip()
+        if name in out:                         # keep the first (settings) value
+            continue
+        # Present tuples without the enclosing parens for a tidier field.
+        disp = rhs
+        if disp.startswith("(") and disp.endswith(")"):
+            disp = disp[1:-1].strip()
+        out[name] = disp
+    return out
+
+
 # =====================================================================
 # 4. Per-tab UI
 # =====================================================================
@@ -472,11 +511,12 @@ class CellTab(QWidget):
 
         params = _params_for_title(self.cell.title)
         if params:
-            gb = QGroupBox("Parameters")
+            gb = QGroupBox("Parameters (pre-filled with the code's defaults)")
             grid = QGridLayout(gb)
             for r, (label, (ns_name, kind)) in enumerate(params.items()):
                 grid.addWidget(QLabel(label), r, 0)
-                w = self._make_param_widget(kind)
+                default = self.runner.defaults.get(ns_name)
+                w = self._make_param_widget(kind, default)
                 grid.addWidget(w, r, 1)
                 self._param_widgets[ns_name] = (w, kind)
             left.addWidget(gb)
@@ -545,11 +585,18 @@ class CellTab(QWidget):
         self.log.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         right.addWidget(self.log, stretch=1)
 
-    def _make_param_widget(self, kind):
+    def _make_param_widget(self, kind, default=None):
+        """Build a widget for a parameter, pre-filled with the code's default."""
         if kind == "bool":
-            return QCheckBox()
+            w = QCheckBox()
+            if default is not None:
+                w.setChecked(str(default).strip().lower() in ("true", "1", "yes"))
+            return w
         le = QLineEdit()
         le.setMaximumWidth(180)
+        if default is not None:
+            le.setText(str(default))
+            le.setPlaceholderText(str(default))     # show default even if cleared
         return le
 
     def _input_forms_for_cell(self):
@@ -655,6 +702,13 @@ class CellTab(QWidget):
         QApplication.processEvents()
 
         ok, _err = self.runner.run_cell(self.cell, self._log_fn)
+        # Re-apply the form params AFTER the cell runs too: the settings cell
+        # re-assigns these names in its own source (ws_fs = 20000, ...), so
+        # applying only before exec would let the code overwrite the user's
+        # edits. Re-applying after makes the form value win. Plain scalar/tuple
+        # assignments are idempotent, so this is safe for any cell.
+        if ok:
+            self._apply_params_to_ns()
         # keep matplotlib windows interactive without blocking the GUI loop
         try:
             plt.show(block=False)
