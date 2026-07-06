@@ -47,7 +47,7 @@ from PyQt5.QtWidgets import (
     QSizePolicy, QDialog, QDialogButtonBox,
 )
 from PyQt5.QtCore import Qt
-from PyQt5.QtGui import QFont
+from PyQt5.QtGui import QFont, QPixmap, QImage
 
 try:                                   # embedded preview plots (optional)
     import pyqtgraph as pg
@@ -393,67 +393,112 @@ class QuitGuard:
         return False
 
 
+# Live Qt figure-preview windows are tracked here so they can be reused/closed
+# (they are top-level QWidgets; we keep refs so they aren't garbage-collected).
+_QT_FIGURE_WINDOWS = []
+
+
+class QtFigureWindow(QMainWindow):
+    """A plain Qt window that displays a rendered matplotlib figure as an image.
+
+    The figure is rasterized to PNG by matplotlib (so it looks identical to the
+    saved PNG) and shown in a scrollable, resizable label — no matplotlib
+    backend window involved. Closing it drops its reference.
+    """
+
+    def __init__(self, png_bytes, title="Figure"):
+        super().__init__()
+        self.setWindowTitle(title)
+        img = QImage.fromData(png_bytes, "PNG")
+        self._pix = QPixmap.fromImage(img)
+        self._label = QLabel()
+        self._label.setAlignment(Qt.AlignCenter)
+        self._label.setPixmap(self._pix)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(self._label)
+        self.setCentralWidget(scroll)
+        w = min(self._pix.width() + 40, 1400)
+        h = min(self._pix.height() + 60, 1000)
+        self.resize(max(w, 400), max(h, 300))
+
+    def closeEvent(self, event):
+        try:
+            _QT_FIGURE_WINDOWS.remove(self)
+        except ValueError:
+            pass
+        super().closeEvent(event)
+
+
+def close_all_qt_figures():
+    """Close every open Qt preview window (used on GUI exit / namespace reset)."""
+    for win in list(_QT_FIGURE_WINDOWS):
+        try:
+            win.close()
+        except Exception:
+            pass
+    _QT_FIGURE_WINDOWS.clear()
+
+
 class MatplotlibPreviewPatch:
-    """Make ``preview=True`` figures actually appear under the GUI's event loop.
+    """Preview figures in native Qt windows; keep saving via matplotlib.
 
-    The plotting helpers end with ``if preview: plt.show(block=True)`` followed
-    by ``plt.close(fig)``. Under the GUI a *blocking* ``plt.show`` inside the
-    already-running Qt loop doesn't display (or flashes) and the immediate
-    ``plt.close(fig)`` then destroys the figure — so nothing is previewed. For
-    the duration of a cell run this patch:
+    The plotting helpers end with ``save_figure_multi(...)`` (matplotlib SVG/PNG,
+    gated on ``save_figures``) then ``if preview: plt.show(block=True)`` and
+    ``plt.close(fig)``. A blocking ``plt.show`` inside the GUI's running Qt loop
+    doesn't display, and the close destroys the figure. For the duration of a
+    cell run, when ``preview_figures`` is truthy this patch replaces ``plt.show``
+    so that instead of matplotlib drawing, it RENDERS the current figure to a PNG
+    and shows it in a :class:`QtFigureWindow` (a Qt-owned window). ``plt.close``
+    is left intact, so the matplotlib figure is freed normally right after — the
+    Qt window keeps the rendered image, so nothing leaks. Saving is untouched
+    (it already ran in ``save_figure_multi`` before ``plt.show``).
 
-      * forces ``plt.show`` non-blocking and pumps the event loop so figure
-        windows render; and
-      * when ``preview_figures`` is truthy in the namespace, turns ``plt.close``
-        into a no-op so the just-shown windows PERSIST for viewing (they are
-        cleaned up on GUI exit / Reset). When preview is off, ``plt.close`` is
-        left alone so non-previewed figures are still freed.
-
-    The save path is untouched: ``save_figure_multi`` still runs before the
-    show/close and is gated on ``save_figures``.
+    When preview is off, ``plt.show`` is a harmless no-op (headless) and
+    ``plt.close`` is normal.
     """
 
     def __init__(self, ns, log_fn):
         self._ns = ns
         self._log = log_fn
         self._orig_show = None
-        self._orig_close = None
 
     def __enter__(self):
         self._orig_show = plt.show
-        self._orig_close = plt.close
         preview_on = bool(self._ns.get("preview_figures"))
         app = QApplication.instance()
         log = self._log
 
         def _show(*_a, **_k):
+            if not preview_on:
+                return                       # headless: don't pop mpl windows
             try:
-                self._orig_show(block=False)
-            except Exception:
-                try:
-                    self._orig_show()
-                except Exception:
-                    pass
-            if app is not None:
-                app.processEvents()
-            log("[preview] figure shown (non-blocking)")
-
-        def _close(*a, **k):
-            # With preview on, keep windows open so they stay visible after the
-            # cell's `plt.close(fig)`; with preview off, free figures normally.
-            if preview_on:
-                return
-            return self._orig_close(*a, **k)
+                import io as _io
+                fig = plt.gcf()
+                if fig is None or not fig.get_axes():
+                    return
+                buf = _io.BytesIO()
+                fig.savefig(buf, format="png", dpi=fig.get_dpi(),
+                            bbox_inches="tight")
+                title = (fig._suptitle.get_text() if fig._suptitle
+                         else f"Figure {fig.number}")
+                win = QtFigureWindow(buf.getvalue(), title=title or "Figure")
+                _QT_FIGURE_WINDOWS.append(win)
+                win.show()
+                if app is not None:
+                    app.processEvents()
+                log(f"[preview] figure shown in Qt window: {title!r}")
+            except Exception as _e:          # never let preview break a run
+                log(f"[preview] Qt preview failed ({_e})")
 
         plt.show = _show
-        plt.close = _close
+        # plt.close is left as-is: the mpl figure is freed after we've captured
+        # its image, so no matplotlib figures accumulate.
         return self
 
     def __exit__(self, *exc):
         if self._orig_show is not None:
             plt.show = self._orig_show
-        if self._orig_close is not None:
-            plt.close = self._orig_close
         return False
 
 
@@ -1416,6 +1461,7 @@ class ScriptPanel(QWidget):
 
     def _reset_ns(self):
         self.runner.reset()
+        close_all_qt_figures()           # drop any open Qt preview windows
         # Re-apply the load-time preloads so packages/params are available again.
         if self.autorun_cell0:
             self._autorun_setup_cell()
@@ -1466,6 +1512,7 @@ class MainWindow(QMainWindow):
             plt.close("all")
         except Exception:
             pass
+        close_all_qt_figures()           # close the Qt preview windows too
         app = QApplication.instance()
         if app is not None:
             app.closeAllWindows()
