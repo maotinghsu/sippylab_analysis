@@ -57,16 +57,19 @@ except Exception:                      # pragma: no cover
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # The two scripts this GUI drives, in the order they are meant to be run.
-# Third field ``autorun_cell0``: when True, cell 0 (pure imports + helper defs)
-# is executed automatically when the panel loads and is NOT shown as a tab. The
-# intermediate-structure cell 0 is just imports/argparse, so it's safe to run at
-# load; the analysis cell 0 carries USER SETTINGS + file pickers, so it keeps its
-# own tab (autorun_cell0=False).
+# Fields: (label, path, autorun_cell0, preload_setup).
+#   autorun_cell0 — run cell 0 at load and hide its tab (intermediate: just
+#     imports/argparse, safe). Analysis cell 0 has file pickers, so it keeps its
+#     tab (False).
+#   preload_setup — at load, preload the PACKAGES + PARAMETER defaults (imports
+#     + the USER SETTINGS constant assignments) WITHOUT running the file pickers
+#     or save prompts. Used for Analysis so later cells see np/pd/params without
+#     popping dialogs; the h5 load still happens when the user runs Step 1.
 SCRIPTS = [
     ("Intermediate structure (ingestion)",
-     os.path.join(HERE, "run_intermediate_structure.py"), True),
+     os.path.join(HERE, "run_intermediate_structure.py"), True, False),
     ("Analysis",
-     os.path.join(HERE, "run_analysis.py"), False),
+     os.path.join(HERE, "run_analysis.py"), False, True),
 ]
 
 # Past this marker in run_analysis.py lives a known, pre-existing IndentationError
@@ -727,23 +730,57 @@ class ScriptRunner:
             log_fn("\n" + err, raw=True)
             return False, err
 
+    def preload_setup(self, log_fn=None):
+        """Preload PACKAGES + PARAMETER defaults into the namespace at load.
+
+        Execs only the safe import + parameter-assignment lines (see
+        :func:`safe_preload_source`) so later cells see ``np``/``pd``/``ws_fs``…
+        without popping the file pickers or save prompts. Errors are swallowed
+        (best-effort) — the full Step 1 still runs when the user clicks Run.
+        """
+        log = log_fn or (lambda *_a, **_k: None)
+        src = safe_preload_source(self.cells)
+        try:
+            with QuitGuard(log):
+                exec(compile(src, self.path, "exec"), self.ns)
+            log("[preload] packages + parameters loaded (no dialogs)")
+        except Exception as _e:                    # pragma: no cover
+            log(f"[preload] skipped ({_e})")
+
     def missing_upstream(self, cell):
         """Best-effort hint: names the cell references but the namespace lacks.
 
         Only flags a curated set of known cross-cell globals so we don't nag on
-        every undefined-until-runtime local.
+        every undefined-until-runtime local. A name is considered satisfied if
+        the cell assigns it ITSELF (plain, tuple-unpack, augmented, or ``for``
+        target) — otherwise the settings cell, which builds h5filepath/dataset
+        via ``h5filepath, _ = ...``, would false-positive.
         """
         known = ("final_master_dataset", "dataset_cells", "cell_types_final",
                  "analysis_folder", "base_savedir", "h5filepath", "dataset",
                  "generalinfo", "m_name", "final_dataset")
+        # Scan CODE only: drop triple-quoted docstrings and #-comments so a name
+        # mentioned in prose (e.g. the module docstring "...cell-level dataset")
+        # doesn't count as a reference and trigger a false "missing" warning.
+        src = re.sub(r'""".*?"""', "", cell.source, flags=re.S)
+        src = re.sub(r"'''.*?'''", "", src, flags=re.S)
+        src = re.sub(r"(?m)#.*$", "", src)
         missing = []
         for name in known:
-            if re.search(rf"(?<![\w.])({re.escape(name)})(?![\w])", cell.source):
-                # referenced; is it also assigned in THIS cell? then it's fine
-                if re.search(rf"(?m)^\s*{re.escape(name)}\s*=", cell.source):
-                    continue
-                if name not in self.ns:
-                    missing.append(name)
+            n = re.escape(name)
+            if not re.search(rf"(?<![\w.])({n})(?![\w])", src):
+                continue                        # not referenced at all
+            # Assigned in THIS cell? Accept plain (a =), tuple-unpack (a, b =),
+            # augmented (a +=), and for-loop (for a in / for a, b in) targets.
+            assigned = (
+                re.search(rf"(?m)^\s*{n}\s*(?:[:+\-*/|&^]?=|,)", src) or
+                re.search(rf"(?m)[(,]\s*{n}\s*[,)]\s*=", src) or
+                re.search(rf"(?m)^\s*for\s+.*\b{n}\b.*\sin\s", src)
+            )
+            if assigned:
+                continue
+            if name not in self.ns:
+                missing.append(name)
         return missing
 
 
@@ -842,6 +879,66 @@ def script_defaults(path):
             disp = disp[1:-1].strip()
         out[name] = disp
     return out
+
+
+# Substrings that mark an interactive / picker-dependent line we must NOT run at
+# preload time (they pop dialogs or need the picked h5 path).
+_PRELOAD_SKIP = (
+    "QFileDialog", "QApplication", "input(", "merge_h5_files", "os.makedirs",
+    "getExistingDirectory", "getOpenFileNames", "base_savedir",
+    "analysis_folder", "_default_savedir", "final_master_dataset",
+    "print(", "SAVE_KW", "save_answer", "save_figures", "save_svg", "save_png",
+    "preview_figures", "h5filepath",
+)
+
+
+def safe_preload_source(cells, n_cells=2):
+    """Build a source string that preloads PACKAGES + PARAMETERS only.
+
+    Scans the first ``n_cells`` cells (imports + USER SETTINGS live there) and
+    keeps only lines that are safe to run at load with no user input:
+      * ``import`` / ``from ... import`` statements;
+      * top-level simple assignments (``name = literal``) that don't touch any
+        interactive / picker-dependent machinery (see ``_PRELOAD_SKIP``).
+    File pickers, ``input()`` prompts, and the h5 load are left out — those run
+    only when the user clicks Run on Step 1. Continuation lines of a kept
+    assignment (e.g. a tuple spanning lines) are included; ``#%%`` markers and
+    comments are dropped.
+    """
+    keep = []
+    for cell in cells[:n_cells]:
+        lines = cell.source.splitlines()
+        i = 0
+        while i < len(lines):
+            ln = lines[i]
+            indented = bool(ln[:1].isspace())        # only column-0 statements
+            # top-level imports (may be parenthesized/multiline)
+            if not indented and re.match(r"^(import|from)\s", ln):
+                keep.append(ln)
+                if "(" in ln and ")" not in ln:          # multiline import
+                    i += 1
+                    while i < len(lines):
+                        keep.append(lines[i])
+                        if ")" in lines[i]:
+                            break
+                        i += 1
+                i += 1
+                continue
+            # top-level simple assignment, safe (no interactive markers)
+            m = re.match(r"^([A-Za-z_]\w*)\s*=\s*(.+)$", ln)
+            if m and not indented \
+                    and not any(tok in ln for tok in _PRELOAD_SKIP):
+                keep.append(ln)
+                # include continuation lines of an unclosed (...)/[.../{...}
+                opens = ln.count("(") + ln.count("[") + ln.count("{")
+                closes = ln.count(")") + ln.count("]") + ln.count("}")
+                while opens > closes and i + 1 < len(lines):
+                    i += 1
+                    keep.append(lines[i])
+                    opens += lines[i].count("(") + lines[i].count("[") + lines[i].count("{")
+                    closes += lines[i].count(")") + lines[i].count("]") + lines[i].count("}")
+            i += 1
+    return "\n".join(keep) + "\n"
 
 
 # =====================================================================
@@ -1153,10 +1250,11 @@ class CombinedTab(QWidget):
 class ScriptPanel(QWidget):
     """A QTabWidget of CellTabs for one script, plus a control bar."""
 
-    def __init__(self, label, path, autorun_cell0=False):
+    def __init__(self, label, path, autorun_cell0=False, preload_setup=False):
         super().__init__()
         self.runner = ScriptRunner(path)
         self.autorun_cell0 = autorun_cell0
+        self.preload_setup = preload_setup
         # Steps are numbered from 1. When cell 0 is auto-run and hidden, the
         # first visible tab (cell 1) is "Step 1"; otherwise cell 0 is "Step 1".
         self._step_offset = 0 if autorun_cell0 else 1
@@ -1219,11 +1317,18 @@ class ScriptPanel(QWidget):
         # Auto-run cell 0 (imports/helpers) at load, without a tab.
         if autorun_cell0:
             self._autorun_setup_cell()
+        # Preload packages + parameter defaults (no dialogs) at load.
+        elif preload_setup:
+            self.runner.preload_setup()
         self._refresh_head()
 
     def _refresh_head(self):
-        note = (" — Step 0 (imports) auto-run at load"
-                if self.autorun_cell0 else "")
+        if self.autorun_cell0:
+            note = " — Step 0 (imports) auto-run at load"
+        elif self.preload_setup:
+            note = " — packages + parameters preloaded at load"
+        else:
+            note = ""
         self._head.setText(
             f"<b>{os.path.basename(self.runner.path)}</b> "
             f"({len(self.cell_tabs)} steps){note}")
@@ -1237,6 +1342,11 @@ class ScriptPanel(QWidget):
 
     def _reset_ns(self):
         self.runner.reset()
+        # Re-apply the load-time preloads so packages/params are available again.
+        if self.autorun_cell0:
+            self._autorun_setup_cell()
+        elif self.preload_setup:
+            self.runner.preload_setup()
         for t in self.cell_tabs:
             # reset the tab's own status chip and, for a CombinedTab, each section
             for chip in [t] + list(getattr(t, "sub_tabs", [])):
@@ -1259,9 +1369,10 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("sippylab — cell runner")
         self.resize(1300, 850)
         top = QTabWidget()
-        for label, path, autorun_cell0 in SCRIPTS:
+        for label, path, autorun_cell0, preload_setup in SCRIPTS:
             if os.path.exists(path):
-                top.addTab(ScriptPanel(label, path, autorun_cell0), label)
+                top.addTab(ScriptPanel(label, path, autorun_cell0,
+                                       preload_setup), label)
             else:
                 ph = QLabel(f"Not found: {path}")
                 top.addTab(ph, label + " (missing)")
