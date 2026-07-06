@@ -458,6 +458,166 @@ def install_intrinsic_preview(ns, gui_input, parent=None):
                           if state["steps"] else "-200")
 
 
+# Overlay colors for behavior tone/trial bars (RGBA), matching the package.
+_BEHAVIOR_BAR = {
+    'Go':          (255, 0, 0, 90),
+    'NoGo':        (0, 255, 0, 90),
+    'CatchTrial':  (128, 0, 128, 90),
+    'CatchGo':     (128, 0, 128, 90),
+    'CatchNoGo':   (128, 0, 128, 90),
+    'Tone':        (150, 150, 150, 90),
+}
+
+
+class BehaviorPreviewDialog(QDialog):
+    """Embedded per-sweep behavior-ephys preview + one combined form.
+
+    Replaces the package's ``Behavior_ephys_preview`` (Step 5, "Read ws file -
+    Sound"), which calls ``pg.exec()`` — the same blocking nested Qt loop that
+    freezes the GUI. Renders the Vm/LFP/Licks panels inline (with the Go/NoGo/
+    Catch/Tone overlay bars) and gathers EVERY per-sweep prompt in one form:
+
+      * Include this sweep?            -> maps to the package's ``user_ans``;
+      * Onset / Offset (s)             -> the trim window (``start_ans``/``end_ans``);
+      * Remove other sweeps of cell?   -> the follow-up ``input()`` on reject;
+      * Keep LFP data?                 -> the follow-up ``input()`` on accept.
+
+    ``values()`` returns ``((user_ans, onset, offset), remove_other, keep_lfp)``.
+    Driven by ``QDialog.exec_()`` (responsive modal loop) — no freeze.
+    """
+
+    def __init__(self, data, sample_rate, pulse_frame, sweep_type,
+                 sweep_no, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"Sweep {sweep_no} — behavior preview ({sweep_type})")
+        self.setModal(True)
+        self.resize(1000, 780)
+        self._tmax = 0.0
+        v = QVBoxLayout(self)
+
+        # --- embedded multi-panel ephys trace with overlay bars ---
+        if pg is not None:
+            glw = pg.GraphicsLayoutWidget()
+            try:
+                pulse = list(pulse_frame['Wavesurfer'])
+                tone = list(pulse_frame['state_id'])
+            except Exception:
+                pulse, tone = [], []
+            first = None
+            for i, (name, ephys) in enumerate(data.items()):
+                color = {'Vm': 'w', 'LFP': 'c', 'Licks': 'y'}.get(name, 'g')
+                unit = {'Vm': 'mV', 'LFP': 'uV', 'Licks': 'V'}.get(name, 'a.u.')
+                tx = np.arange(len(ephys)) / float(sample_rate)
+                self._tmax = max(self._tmax, float(tx[-1]) if len(tx) else 0.0)
+                p = glw.addPlot(title=name)
+                if first is None:
+                    first = p
+                else:
+                    p.setXLink(first)
+                p.plot(tx, np.asarray(ephys), pen=color)
+                p.setLabel('left', name, units=unit)
+                p.showGrid(x=True, y=True)
+                for idx, pv in enumerate(pulse):
+                    if pv is None or (isinstance(pv, float) and np.isnan(pv)):
+                        continue
+                    s0 = pv / float(sample_rate)
+                    bar = _BEHAVIOR_BAR.get(tone[idx] if idx < len(tone) else None,
+                                            (150, 150, 150, 90))
+                    p.addItem(pg.LinearRegionItem(
+                        values=[s0, s0 + 0.1], brush=pg.mkBrush(bar),
+                        pen=pg.mkPen(None), movable=False))
+                glw.nextRow()
+            v.addWidget(glw, stretch=1)
+        else:                              # pragma: no cover
+            v.addWidget(QLabel("(pyqtgraph unavailable — trace not shown)"))
+
+        # --- combined per-sweep form ---
+        form = QGroupBox("This sweep")
+        grid = QGridLayout(form)
+        self.include = QCheckBox("Include this sweep in the dataset")
+        self.include.setChecked(True)
+        grid.addWidget(self.include, 0, 0, 1, 2)
+        grid.addWidget(QLabel("Onset time (s)"), 1, 0)
+        self.onset = QLineEdit("0")
+        grid.addWidget(self.onset, 1, 1)
+        grid.addWidget(QLabel("Offset time (s)"), 2, 0)
+        self.offset = QLineEdit(f"{self._tmax:.4f}")
+        self.offset.setPlaceholderText(f"{self._tmax:.4f}")
+        grid.addWidget(self.offset, 2, 1)
+        grid.addWidget(QLabel("Keep LFP data for this sweep?"), 3, 0)
+        self.keep_lfp = QComboBox(); self.keep_lfp.addItems(["YES", "NO"])
+        grid.addWidget(self.keep_lfp, 3, 1)
+        grid.addWidget(QLabel("If excluded: remove other sweeps of this cell?"), 4, 0)
+        self.remove_other = QComboBox(); self.remove_other.addItems(["NO", "YES"])
+        grid.addWidget(self.remove_other, 4, 1)
+        v.addWidget(form)
+
+        # Enable the include-only fields vs the exclude-only field.
+        self.include.toggled.connect(self._sync_enabled)
+        self._sync_enabled(self.include.isChecked())
+
+        bb = QDialogButtonBox()
+        bb.addButton("Next sweep ▶", QDialogButtonBox.AcceptRole)
+        bb.accepted.connect(self.accept)
+        v.addWidget(bb)
+
+    def _sync_enabled(self, on):
+        self.onset.setEnabled(on)
+        self.offset.setEnabled(on)
+        self.keep_lfp.setEnabled(on)
+        self.remove_other.setEnabled(not on)
+
+    def values(self):
+        """Return ((user_ans, onset, offset), remove_other, keep_lfp)."""
+        if not self.include.isChecked():
+            return ("NO", None, None), self.remove_other.currentText(), "YES"
+        try:
+            onset = float(self.onset.text().strip() or 0.0)
+        except ValueError:
+            onset = 0.0
+        try:
+            offset = float(self.offset.text().strip()) if self.offset.text().strip() \
+                else self._tmax
+        except ValueError:
+            offset = self._tmax
+        if self._tmax and offset > self._tmax:     # clamp like the package does
+            offset = self._tmax
+        return ("YES", onset, offset), "NO", self.keep_lfp.currentText()
+
+
+def install_behavior_preview(ns, gui_input, parent=None):
+    """Install a GUI ``Behavior_ephys_preview`` into the namespace.
+
+    Shows :class:`BehaviorPreviewDialog` (embedded trace + one combined form)
+    instead of the package's blocking ``pg.exec()`` popup, and QUEUES the two
+    per-sweep follow-up answers so the verbatim ``input()`` calls that run after
+    each preview ("Remove other sweeps of this cell?" and "Keep LFP data for this
+    sweep?") are answered per sweep. Returns the package's
+    ``(user_ans, start_ans, end_ans)`` 3-tuple.
+    """
+    state = {"sweep_no": 0, "remove": [], "keep_lfp": []}
+
+    def _preview(data, sample_rate, pulse_frame, sweep_type):
+        state["sweep_no"] += 1
+        dlg = BehaviorPreviewDialog(data, sample_rate, pulse_frame, sweep_type,
+                                    state["sweep_no"], parent=parent)
+        dlg.exec_()
+        (ans, onset, offset), remove_other, keep_lfp = dlg.values()
+        if ans == "NO":
+            state["remove"].append(remove_other)     # -> "Remove other sweeps?"
+        else:
+            state["keep_lfp"].append(keep_lfp)       # -> "Keep LFP data?"
+        return ans, onset, offset
+
+    ns["Behavior_ephys_preview"] = _preview
+    gui_input.set_dynamic("remove other sweeps",
+                          lambda: state["remove"].pop(0)
+                          if state["remove"] else "NO")
+    gui_input.set_dynamic("keep lfp data",
+                          lambda: state["keep_lfp"].pop(0)
+                          if state["keep_lfp"] else "YES")
+
+
 class ScriptRunner:
     """Owns one script's persistent namespace and executes cells into it."""
 
@@ -493,10 +653,11 @@ class ScriptRunner:
         self._log_fn = log_fn
         # Re-point input's logger and ensure the ns input is our shim.
         self.ns["__builtins__"]["input"] = self._gui_input
-        # Replace the package's blocking intrinsic_plotting_preview with the
-        # embedded GUI dialog (fixes the "Not Responding" freeze) and wire the
-        # per-cell R-step answerer. Re-installed each run so state is fresh.
+        # Replace the package's blocking preview functions with embedded GUI
+        # dialogs (fixes the "Not Responding" freeze) and wire the per-cell /
+        # per-sweep answerers. Re-installed each run so state is fresh.
         install_intrinsic_preview(self.ns, self._gui_input)
+        install_behavior_preview(self.ns, self._gui_input)
 
     def run_cell(self, cell, log_fn):
         """Exec one cell into the shared namespace. Returns (ok, error_str).
