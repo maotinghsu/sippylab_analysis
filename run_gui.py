@@ -572,17 +572,23 @@ class CellTab(QWidget):
         left.addLayout(run_row)
         left.addStretch(1)
 
-        # -- right column: source preview + log --
+        # -- right column: (toggleable) source preview + log --
         right = QVBoxLayout()
         body.addLayout(right, stretch=1)
 
-        right.addWidget(QLabel("Source (verbatim, read-only):"))
-        src = QPlainTextEdit()
-        src.setReadOnly(True)
-        src.setPlainText(self.cell.source)
-        src.setFont(QFont("Consolas", 9))
-        src.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        right.addWidget(src, stretch=1)
+        # Source is hidden by default behind a toggle button; click to read it.
+        self.src_btn = QPushButton("▸ Show source")
+        self.src_btn.setCheckable(True)
+        self.src_btn.toggled.connect(self._toggle_source)
+        right.addWidget(self.src_btn)
+
+        self.src = QPlainTextEdit()
+        self.src.setReadOnly(True)
+        self.src.setPlainText(self.cell.source)
+        self.src.setFont(QFont("Consolas", 9))
+        self.src.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.src.setVisible(False)          # collapsed until the button is on
+        right.addWidget(self.src, stretch=1)
 
         right.addWidget(QLabel("Output log:"))
         self.log = QPlainTextEdit()
@@ -590,6 +596,11 @@ class CellTab(QWidget):
         self.log.setFont(QFont("Consolas", 9))
         self.log.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         right.addWidget(self.log, stretch=1)
+
+    def _toggle_source(self, on):
+        """Show/hide the verbatim source view behind its button."""
+        self.src.setVisible(on)
+        self.src_btn.setText("▾ Hide source" if on else "▸ Show source")
 
     def _make_param_widget(self, kind, default=None):
         """Build a widget for a parameter, pre-filled with the code's default."""
