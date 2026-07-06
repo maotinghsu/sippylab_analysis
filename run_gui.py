@@ -50,11 +50,16 @@ from PyQt5.QtGui import QFont
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # The two scripts this GUI drives, in the order they are meant to be run.
+# Third field ``autorun_cell0``: when True, cell 0 (pure imports + helper defs)
+# is executed automatically when the panel loads and is NOT shown as a tab. The
+# intermediate-structure cell 0 is just imports/argparse, so it's safe to run at
+# load; the analysis cell 0 carries USER SETTINGS + file pickers, so it keeps its
+# own tab (autorun_cell0=False).
 SCRIPTS = [
     ("Intermediate structure (ingestion)",
-     os.path.join(HERE, "run_intermediate_structure.py")),
+     os.path.join(HERE, "run_intermediate_structure.py"), True),
     ("Analysis",
-     os.path.join(HERE, "run_analysis.py")),
+     os.path.join(HERE, "run_analysis.py"), False),
 ]
 
 # Past this marker in run_analysis.py lives a known, pre-existing IndentationError
@@ -483,10 +488,11 @@ def script_defaults(path):
 # 4. Per-tab UI
 # =====================================================================
 class CellTab(QWidget):
-    def __init__(self, runner, cell):
+    def __init__(self, runner, cell, step_no=None):
         super().__init__()
         self.runner = runner
         self.cell = cell
+        self.step_no = step_no if step_no is not None else cell.index
         self._param_widgets = {}     # ns_name -> (widget, kind)
         self._input_widgets = {}     # prompt-substring -> (widget, kind)
         self._file_widgets = {}      # kind -> QLineEdit
@@ -496,7 +502,7 @@ class CellTab(QWidget):
     def _build(self):
         outer = QVBoxLayout(self)
 
-        head = QLabel(f"<b>Cell {self.cell.index}</b> — {self.cell.title}"
+        head = QLabel(f"<b>Step {self.step_no}</b> — {self.cell.title}"
                       + ("  <span style='color:#c00'>[exploratory tail — may "
                          "error]</span>" if self.cell.risky else ""))
         head.setTextFormat(Qt.RichText)
@@ -726,32 +732,59 @@ class CellTab(QWidget):
 class ScriptPanel(QWidget):
     """A QTabWidget of CellTabs for one script, plus a control bar."""
 
-    def __init__(self, label, path):
+    def __init__(self, label, path, autorun_cell0=False):
         super().__init__()
         self.runner = ScriptRunner(path)
+        self.autorun_cell0 = autorun_cell0
+        # Steps are numbered from 1. When cell 0 is auto-run and hidden, the
+        # first visible tab (cell 1) is "Step 1"; otherwise cell 0 is "Step 1".
+        self._step_offset = 0 if autorun_cell0 else 1
         v = QVBoxLayout(self)
 
         bar = QHBoxLayout()
-        bar.addWidget(QLabel(f"<b>{label}</b> — {os.path.basename(path)} "
-                             f"({len(self.runner.cells)} cells)"))
+        self._head = QLabel()
+        bar.addWidget(self._head)
         bar.addStretch(1)
         reset = QPushButton("Reset namespace")
         reset.clicked.connect(self._reset_ns)
         bar.addWidget(reset)
-        run_above = QPushButton("Run all cells above current")
+        run_above = QPushButton("Run all steps above current")
         run_above.clicked.connect(self._run_above)
         bar.addWidget(run_above)
         v.addLayout(bar)
 
         self.tabs = QTabWidget()
         self.tabs.setTabPosition(QTabWidget.West)
-        self.cell_tabs = []
-        for cell in self.runner.cells:
-            tab = CellTab(self.runner, cell)
+        self.cell_tabs = []          # index-aligned with the SHOWN tabs
+        shown = [c for c in self.runner.cells
+                 if not (autorun_cell0 and c.index == 0)]
+        for cell in shown:
+            step = cell.index + self._step_offset
+            tab = CellTab(self.runner, cell, step_no=step)
             self.cell_tabs.append(tab)
-            name = f"{cell.index}: {cell.title[:28]}" if cell.title else str(cell.index)
+            title = cell.title[:28] if cell.title else ""
+            name = f"Step {step}: {title}" if title else f"Step {step}"
             self.tabs.addTab(tab, name)
         v.addWidget(self.tabs, stretch=1)
+
+        # Auto-run cell 0 (imports/helpers) at load, without a tab.
+        if autorun_cell0:
+            self._autorun_setup_cell()
+        self._refresh_head()
+
+    def _refresh_head(self):
+        note = (" — Step 0 (imports) auto-run at load"
+                if self.autorun_cell0 else "")
+        self._head.setText(
+            f"<b>{os.path.basename(self.runner.path)}</b> "
+            f"({len(self.cell_tabs)} steps){note}")
+
+    def _autorun_setup_cell(self):
+        """Execute cell 0 into the shared namespace at load (no tab)."""
+        cell0 = self.runner.cells[0]
+        self.runner.configure_io(input_answers={}, file_preset={},
+                                 log_fn=lambda *_a, **_k: None)
+        self.runner.run_cell(cell0, log_fn=lambda *_a, **_k: None)
 
     def _reset_ns(self):
         self.runner.reset()
@@ -775,9 +808,9 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("sippylab — cell runner")
         self.resize(1300, 850)
         top = QTabWidget()
-        for label, path in SCRIPTS:
+        for label, path, autorun_cell0 in SCRIPTS:
             if os.path.exists(path):
-                top.addTab(ScriptPanel(label, path), label)
+                top.addTab(ScriptPanel(label, path, autorun_cell0), label)
             else:
                 ph = QLabel(f"Not found: {path}")
                 top.addTab(ph, label + " (missing)")
