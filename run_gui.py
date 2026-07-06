@@ -88,6 +88,12 @@ MERGE_CELLS = {
         [(2, "▶ Read metafile"), (3, "▶ Run cell")],
         [(5, "▶ Run cell"), (6, "▶ Run cell")],
     ],
+    # Analysis (no hidden cell 0, so cell index N shows as Step N+1). Merge the
+    # "Ask where to save" setup (cell 1 -> Step 2) with "SECTION 1 build pooled
+    # dataset" (cell 2 -> Step 3); each keeps its own "Run cell" button.
+    "run_analysis.py": [
+        [(1, "▶ Run cell"), (2, "▶ Run cell")],
+    ],
 }
 
 
@@ -759,12 +765,15 @@ class ScriptRunner:
         known = ("final_master_dataset", "dataset_cells", "cell_types_final",
                  "analysis_folder", "base_savedir", "h5filepath", "dataset",
                  "generalinfo", "m_name", "final_dataset")
-        # Scan CODE only: drop triple-quoted docstrings and #-comments so a name
-        # mentioned in prose (e.g. the module docstring "...cell-level dataset")
-        # doesn't count as a reference and trigger a false "missing" warning.
+        # Scan CODE only: drop triple-quoted docstrings, #-comments, AND
+        # single-line string literals, so a name mentioned in prose or inside a
+        # string (e.g. the section label 'Section 1 — pooled cell dataset') does
+        # not count as a reference and trigger a false "missing" warning.
         src = re.sub(r'""".*?"""', "", cell.source, flags=re.S)
         src = re.sub(r"'''.*?'''", "", src, flags=re.S)
         src = re.sub(r"(?m)#.*$", "", src)
+        src = re.sub(r'"(?:\\.|[^"\\])*"', '""', src)   # drop "..." contents
+        src = re.sub(r"'(?:\\.|[^'\\])*'", "''", src)   # drop '...' contents
         missing = []
         for name in known:
             n = re.escape(name)
