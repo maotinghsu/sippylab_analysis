@@ -75,12 +75,15 @@ STANDALONE_MARKER = "# STANDALONE BEHAVIORAL CHARACTERIZATION"
 
 # Cells to merge into a single tab, keyed by script basename. Each group is a
 # list of (cell_index, run_label). The cells appear as stacked sections in one
-# tab, each with its own Run button. Here: intermediate-structure Pre-check
-# (cell 2) + Read-Characterization (cell 3) share a tab; Pre-check's button reads
-# "Read metafile", Read-Characterization keeps "Run cell".
+# tab, each with its own Run button. For the intermediate structure:
+#   - Pre-check (cell 2) + Read-Characterization (cell 3): button "Read metafile"
+#     / "Run cell".
+#   - Read-Sound (cell 5) + Remove-unsaved-cells (cell 6): the sweep reader keeps
+#     "Run cell"; the cleanup step keeps "Run cell".
 MERGE_CELLS = {
     "run_intermediate_structure.py": [
         [(2, "▶ Read metafile"), (3, "▶ Run cell")],
+        [(5, "▶ Run cell"), (6, "▶ Run cell")],
     ],
 }
 
