@@ -393,6 +393,70 @@ class QuitGuard:
         return False
 
 
+class MatplotlibPreviewPatch:
+    """Make ``preview=True`` figures actually appear under the GUI's event loop.
+
+    The plotting helpers end with ``if preview: plt.show(block=True)`` followed
+    by ``plt.close(fig)``. Under the GUI a *blocking* ``plt.show`` inside the
+    already-running Qt loop doesn't display (or flashes) and the immediate
+    ``plt.close(fig)`` then destroys the figure — so nothing is previewed. For
+    the duration of a cell run this patch:
+
+      * forces ``plt.show`` non-blocking and pumps the event loop so figure
+        windows render; and
+      * when ``preview_figures`` is truthy in the namespace, turns ``plt.close``
+        into a no-op so the just-shown windows PERSIST for viewing (they are
+        cleaned up on GUI exit / Reset). When preview is off, ``plt.close`` is
+        left alone so non-previewed figures are still freed.
+
+    The save path is untouched: ``save_figure_multi`` still runs before the
+    show/close and is gated on ``save_figures``.
+    """
+
+    def __init__(self, ns, log_fn):
+        self._ns = ns
+        self._log = log_fn
+        self._orig_show = None
+        self._orig_close = None
+
+    def __enter__(self):
+        self._orig_show = plt.show
+        self._orig_close = plt.close
+        preview_on = bool(self._ns.get("preview_figures"))
+        app = QApplication.instance()
+        log = self._log
+
+        def _show(*_a, **_k):
+            try:
+                self._orig_show(block=False)
+            except Exception:
+                try:
+                    self._orig_show()
+                except Exception:
+                    pass
+            if app is not None:
+                app.processEvents()
+            log("[preview] figure shown (non-blocking)")
+
+        def _close(*a, **k):
+            # With preview on, keep windows open so they stay visible after the
+            # cell's `plt.close(fig)`; with preview off, free figures normally.
+            if preview_on:
+                return
+            return self._orig_close(*a, **k)
+
+        plt.show = _show
+        plt.close = _close
+        return self
+
+    def __exit__(self, *exc):
+        if self._orig_show is not None:
+            plt.show = self._orig_show
+        if self._orig_close is not None:
+            plt.close = self._orig_close
+        return False
+
+
 class IntrinsicPreviewDialog(QDialog):
     """Embedded per-cell intrinsic preview: Vm trace + one combined form.
 
@@ -727,6 +791,7 @@ class ScriptRunner:
         try:
             with FileDialogPatch(self._file_preset, log_fn), \
                     QuitGuard(log_fn), \
+                    MatplotlibPreviewPatch(self.ns, log_fn), \
                     contextlib.redirect_stdout(tee), \
                     contextlib.redirect_stderr(tee):
                 exec(code, self.ns)
