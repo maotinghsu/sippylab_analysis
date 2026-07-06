@@ -32,13 +32,18 @@ import contextlib
 
 import numpy as np
 
-# The scripts (and this GUI) need a Qt app + matplotlib that cooperates with it.
+# Force the NON-interactive Agg backend: matplotlib must NOT open its own figure
+# windows. Previews are rendered into Qt windows by MatplotlibPreviewPatch, and
+# saving goes through save_figure_multi. With an interactive backend (Qt5Agg) +
+# plt.ion(), matplotlib pops a native window for every figure the moment it is
+# created (independent of plt.show()), which duplicated the Qt previews.
 import matplotlib
-try:                                   # keep interactive figures working w/ Qt
-    matplotlib.use("Qt5Agg")
+try:
+    matplotlib.use("Agg")
 except Exception:                      # pragma: no cover - fall back silently
     pass
 import matplotlib.pyplot as plt
+plt.ioff()                             # no auto-show on figure creation
 
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QTabWidget, QVBoxLayout, QHBoxLayout,
@@ -47,7 +52,7 @@ from PyQt5.QtWidgets import (
     QSizePolicy, QDialog, QDialogButtonBox,
 )
 from PyQt5.QtCore import Qt
-from PyQt5.QtGui import QFont, QPixmap, QImage
+from PyQt5.QtGui import QFont
 
 try:                                   # embedded preview plots (optional)
     import pyqtgraph as pg
@@ -393,45 +398,82 @@ class QuitGuard:
         return False
 
 
-# Live Qt figure-preview windows are tracked here so they can be reused/closed
-# (they are top-level QWidgets; we keep refs so they aren't garbage-collected).
+# Tracks the currently-open modal preview dialog (for close_all / cleanup).
 _QT_FIGURE_WINDOWS = []
 
 
-class QtFigureWindow(QMainWindow):
-    """A plain Qt window that displays a rendered matplotlib figure as an image.
+class QtFigureDialog(QDialog):
+    """Modal Qt dialog embedding a LIVE, interactive matplotlib figure.
 
-    The figure is rasterized to PNG by matplotlib (so it looks identical to the
-    saved PNG) and shown in a scrollable, resizable label — no matplotlib
-    backend window involved. Closing it drops its reference.
+    The actual matplotlib ``Figure`` is embedded via ``FigureCanvasQTAgg`` with a
+    ``NavigationToolbar2QT``, so the preview is fully interactive — pan, zoom-to-
+    rectangle, home/back/forward, and the toolbar's own save button — inside the
+    Qt dialog (no separate matplotlib backend window). Shown with ``exec_()`` so
+    it BLOCKS (responsively) until closed: figures preview one at a time and the
+    next only appears after the current is dismissed. "Next figure ▶" (and the
+    close box / Esc) advances; "Skip remaining" cancels previews for this run.
+
+    The dialog does NOT own the figure: the caller keeps it alive during
+    ``exec_()`` and the plotting code's ``plt.close(fig)`` frees it afterward, so
+    detaching the canvas here avoids double-close issues.
     """
 
-    def __init__(self, png_bytes, title="Figure"):
-        super().__init__()
-        self.setWindowTitle(title)
-        img = QImage.fromData(png_bytes, "PNG")
-        self._pix = QPixmap.fromImage(img)
-        self._label = QLabel()
-        self._label.setAlignment(Qt.AlignCenter)
-        self._label.setPixmap(self._pix)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(self._label)
-        self.setCentralWidget(scroll)
-        w = min(self._pix.width() + 40, 1400)
-        h = min(self._pix.height() + 60, 1000)
-        self.resize(max(w, 400), max(h, 300))
+    _skip_rest = False        # set True by "Skip remaining" for this cell run
 
-    def closeEvent(self, event):
+    def __init__(self, fig, title="Figure", parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setModal(True)
+        from matplotlib.backends.backend_qt5agg import (
+            FigureCanvasQTAgg, NavigationToolbar2QT)
+        self._fig = fig
+        v = QVBoxLayout(self)
+        self._canvas = FigureCanvasQTAgg(fig)
+        self._toolbar = NavigationToolbar2QT(self._canvas, self)
+        v.addWidget(self._toolbar)
+        v.addWidget(self._canvas, stretch=1)
+        self._canvas.draw_idle()
+
+        row = QHBoxLayout()
+        row.addStretch(1)
+        skip = QPushButton("Skip remaining")
+        skip.clicked.connect(self._skip)
+        row.addWidget(skip)
+        nxt = QPushButton("Next figure ▶")
+        nxt.setDefault(True)
+        nxt.clicked.connect(self.accept)
+        row.addWidget(nxt)
+        v.addLayout(row)
+
+        # Size to the figure's rendered size (bounded), plus toolbar/buttons.
         try:
-            _QT_FIGURE_WINDOWS.remove(self)
-        except ValueError:
+            w_in, h_in = fig.get_size_inches()
+            dpi = fig.get_dpi()
+            fw, fh = int(w_in * dpi), int(h_in * dpi)
+        except Exception:
+            fw, fh = 900, 650
+        self.resize(max(min(fw + 40, 1500), 480),
+                    max(min(fh + 130, 1050), 380))
+
+    def _detach(self):
+        """Release the figure from the canvas so plt.close(fig) is safe."""
+        try:
+            self._canvas.setParent(None)
+            self._canvas.figure = None
+        except Exception:
             pass
-        super().closeEvent(event)
+
+    def _skip(self):
+        QtFigureDialog._skip_rest = True
+        self.accept()
+
+    def done(self, r):
+        self._detach()
+        super().done(r)
 
 
 def close_all_qt_figures():
-    """Close every open Qt preview window (used on GUI exit / namespace reset)."""
+    """Close any lingering preview dialog (used on GUI exit / namespace reset)."""
     for win in list(_QT_FIGURE_WINDOWS):
         try:
             win.close()
@@ -441,18 +483,19 @@ def close_all_qt_figures():
 
 
 class MatplotlibPreviewPatch:
-    """Preview figures in native Qt windows; keep saving via matplotlib.
+    """Preview figures in interactive Qt dialogs; keep saving via matplotlib.
 
     The plotting helpers end with ``save_figure_multi(...)`` (matplotlib SVG/PNG,
     gated on ``save_figures``) then ``if preview: plt.show(block=True)`` and
     ``plt.close(fig)``. A blocking ``plt.show`` inside the GUI's running Qt loop
-    doesn't display, and the close destroys the figure. For the duration of a
-    cell run, when ``preview_figures`` is truthy this patch replaces ``plt.show``
-    so that instead of matplotlib drawing, it RENDERS the current figure to a PNG
-    and shows it in a :class:`QtFigureWindow` (a Qt-owned window). ``plt.close``
-    is left intact, so the matplotlib figure is freed normally right after — the
-    Qt window keeps the rendered image, so nothing leaks. Saving is untouched
-    (it already ran in ``save_figure_multi`` before ``plt.show``).
+    doesn't display. For the duration of a cell run, when ``preview_figures`` is
+    truthy this patch replaces ``plt.show`` so that instead of matplotlib drawing
+    its own window, it embeds the LIVE figure in an interactive
+    :class:`QtFigureDialog` (pan/zoom toolbar) shown modally — one figure at a
+    time, blocking until closed. The dialog detaches the canvas on close, so the
+    plotting code's ``plt.close(fig)`` right after safely frees the figure (no
+    leak). Saving is untouched (it already ran in ``save_figure_multi`` before
+    ``plt.show``).
 
     When preview is off, ``plt.show`` is a harmless no-op (headless) and
     ``plt.close`` is normal.
@@ -466,34 +509,33 @@ class MatplotlibPreviewPatch:
     def __enter__(self):
         self._orig_show = plt.show
         preview_on = bool(self._ns.get("preview_figures"))
-        app = QApplication.instance()
         log = self._log
+        QtFigureDialog._skip_rest = False    # fresh per cell run
 
         def _show(*_a, **_k):
-            if not preview_on:
-                return                       # headless: don't pop mpl windows
+            if not preview_on or QtFigureDialog._skip_rest:
+                return                       # headless / user skipped the rest
             try:
-                import io as _io
                 fig = plt.gcf()
                 if fig is None or not fig.get_axes():
                     return
-                buf = _io.BytesIO()
-                fig.savefig(buf, format="png", dpi=fig.get_dpi(),
-                            bbox_inches="tight")
                 title = (fig._suptitle.get_text() if fig._suptitle
                          else f"Figure {fig.number}")
-                win = QtFigureWindow(buf.getvalue(), title=title or "Figure")
-                _QT_FIGURE_WINDOWS.append(win)
-                win.show()
-                if app is not None:
-                    app.processEvents()
-                log(f"[preview] figure shown in Qt window: {title!r}")
+                # Embed the LIVE figure so the preview is interactive (pan/zoom).
+                dlg = QtFigureDialog(fig, title=title or "Figure")
+                _QT_FIGURE_WINDOWS.append(dlg)
+                log(f"[preview] figure: {title!r} (interactive; close to continue)")
+                dlg.exec_()                  # BLOCK until closed -> sequential
+                try:
+                    _QT_FIGURE_WINDOWS.remove(dlg)
+                except ValueError:
+                    pass
             except Exception as _e:          # never let preview break a run
                 log(f"[preview] Qt preview failed ({_e})")
 
         plt.show = _show
-        # plt.close is left as-is: the mpl figure is freed after we've captured
-        # its image, so no matplotlib figures accumulate.
+        # plt.close is left as-is: the dialog detaches the canvas on close, so the
+        # plotting code's plt.close(fig) right after safely frees the figure.
         return self
 
     def __exit__(self, *exc):
@@ -1523,12 +1565,10 @@ class MainWindow(QMainWindow):
 def main():
     app = QApplication.instance() or QApplication(sys.argv)
     # Ensure closing the last window ends the app; the main window's closeEvent
-    # reinforces this even when stray matplotlib figure windows linger.
+    # reinforces this even when stray Qt preview windows linger.
     app.setQuitOnLastWindowClosed(True)
-    try:
-        plt.ion()                       # non-blocking figures alongside the GUI
-    except Exception:
-        pass
+    # NOTE: no plt.ion() — the Agg backend is non-interactive on purpose, so
+    # matplotlib never opens its own figure windows; previews are Qt-only.
     win = MainWindow()
     win.show()
     rc = app.exec_()
