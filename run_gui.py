@@ -1,0 +1,745 @@
+# -*- coding: utf-8 -*-
+"""
+run_gui.py  -  Tabbed GUI launcher for the sippylab cell scripts.
+
+Runs the two Spyder-style ``#%%`` cell scripts in this package,
+``run_intermediate_structure.py`` and ``run_analysis.py``, one cell per tab.
+
+Design (see the project plan / CLAUDE.md):
+  * Each ``#%%`` block becomes a tab. Cell source is kept BYTE-FOR-BYTE, so what
+    runs here equals what runs in Spyder.
+  * All cells of a script share ONE persistent namespace dict, so module-level
+    globals set by an earlier cell (e.g. ``final_master_dataset`` ->
+    ``dataset_cells`` -> ``cell_types_final``) are visible to later cells.
+  * The interactive prompts embedded in the verbatim cells (``input(...)`` and
+    ``QFileDialog.*``) are fed from the GUI by INJECTING shims into the shared
+    namespace before exec — no cell text is edited. If a prompt was not
+    pre-answered on the tab's form, the shim falls back to a live dialog (needed
+    for the in-loop, preview-driven prompts in the ingestion script).
+
+Nothing in ``sippylab_analysis`` or the two runner scripts is modified: the
+existing analysis functions "remain" exactly as they are.
+
+Launch:  python run_gui.py
+Requires the ``ephys_behavior_analysis`` env (PyQt5 + the package deps).
+"""
+import io
+import os
+import re
+import sys
+import traceback
+import contextlib
+
+# The scripts (and this GUI) need a Qt app + matplotlib that cooperates with it.
+import matplotlib
+try:                                   # keep interactive figures working w/ Qt
+    matplotlib.use("Qt5Agg")
+except Exception:                      # pragma: no cover - fall back silently
+    pass
+import matplotlib.pyplot as plt
+
+from PyQt5.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QTabWidget, QVBoxLayout, QHBoxLayout,
+    QGridLayout, QLabel, QLineEdit, QCheckBox, QPushButton, QPlainTextEdit,
+    QComboBox, QFileDialog, QInputDialog, QMessageBox, QGroupBox, QScrollArea,
+    QSizePolicy,
+)
+from PyQt5.QtCore import Qt
+from PyQt5.QtGui import QFont
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+# The two scripts this GUI drives, in the order they are meant to be run.
+SCRIPTS = [
+    ("Intermediate structure (ingestion)",
+     os.path.join(HERE, "run_intermediate_structure.py")),
+    ("Analysis",
+     os.path.join(HERE, "run_analysis.py")),
+]
+
+# Past this marker in run_analysis.py lives a known, pre-existing IndentationError
+# in exploratory code. Cells at/after it are still listed but flagged risky.
+STANDALONE_MARKER = "# STANDALONE BEHAVIORAL CHARACTERIZATION"
+
+
+# =====================================================================
+# 1. Cell parser  (verbatim split on #%%)
+# =====================================================================
+class Cell:
+    """One ``#%%`` block of a script. ``source`` is kept byte-for-byte."""
+
+    __slots__ = ("index", "title", "source", "lineno", "risky")
+
+    def __init__(self, index, title, source, lineno, risky=False):
+        self.index = index
+        self.title = title
+        self.source = source
+        self.lineno = lineno
+        self.risky = risky
+
+    # --- what interactive sites does this cell contain? (drives the form) ---
+    def dialog_kinds(self):
+        """Return the set of QFileDialog kinds this cell calls, if any."""
+        kinds = []
+        if "getOpenFileNames" in self.source or "getOpenFileName" in self.source:
+            kinds.append("open")
+        if "getExistingDirectory" in self.source:
+            kinds.append("dir")
+        if "getSaveFileName" in self.source:
+            kinds.append("save")
+        return kinds
+
+    def has_input(self):
+        return bool(re.search(r"(?<![\w.])input\s*\(", self.source))
+
+
+_CELL_RE = re.compile(r"^#%%(.*)$")
+
+
+def _clean_comment(s):
+    """Strip a comment line down to its text, or '' if it's a bare divider."""
+    txt = s.strip().lstrip("#").strip()
+    # A bare divider is only '=' / '-' characters (any length).
+    if txt and set(txt) <= set("=-— "):
+        return ""
+    return txt
+
+
+def _first_comment_text(lines):
+    """First meaningful comment text among ``lines`` (skips dividers), stopping
+    at the first non-comment code line. Prefers a SECTION-style header."""
+    best = ""
+    for ln in lines:
+        s = ln.strip()
+        if not s:
+            continue
+        if s.startswith("#"):
+            txt = _clean_comment(ln)
+            if not txt:
+                continue                        # divider — keep scanning
+            if "SECTION" in txt.upper():        # strongest signal — take it
+                return txt
+            if not best:
+                best = txt                      # remember first real comment
+            continue
+        break                                   # hit code — stop
+    return best
+
+
+def _derive_title(marker_tail, following_lines, prev_trailing):
+    """Best human title for a ``#%%`` cell.
+
+    Priority: (1) inline text after ``#%%``; (2) a header among the cell's own
+    leading comments; (3) a header in the PREVIOUS cell's trailing comment banner
+    (run_analysis.py places its ``# SECTION ...`` banner just ABOVE the ``#%%``).
+    Dividers (``# ====``) are skipped. Returns '' if nothing meaningful found.
+    """
+    tail = _clean_comment("#" + marker_tail)
+    if tail:
+        return tail
+    own = _first_comment_text(following_lines)
+    if own and "SECTION" in own.upper():
+        return own
+    prev = _first_comment_text(list(reversed(prev_trailing)))
+    if prev and "SECTION" in prev.upper():
+        return prev
+    # No SECTION banner anywhere — fall back to the cell's own first comment,
+    # then the previous banner text, then nothing.
+    return own or prev
+
+
+def parse_cells(path):
+    """Split a script into ordered :class:`Cell` objects on ``^#%%`` lines.
+
+    Cell 0 is everything before the first ``#%%`` (imports + settings). The
+    concatenation of every cell's ``source`` reproduces the original file text
+    exactly (verified in the tests), so execution matches Spyder.
+    """
+    with open(path, "r", encoding="utf-8") as fh:
+        text = fh.read()
+    lines = text.splitlines(keepends=True)
+
+    # Find the marker line indices.
+    marker_idx = [i for i, ln in enumerate(lines) if _CELL_RE.match(ln)]
+    # Boundaries: cell 0 = [0, first marker); then [marker_i, next marker).
+    bounds = []
+    if not marker_idx or marker_idx[0] != 0:
+        bounds.append((0, marker_idx[0] if marker_idx else len(lines)))
+    for k, mi in enumerate(marker_idx):
+        end = marker_idx[k + 1] if k + 1 < len(marker_idx) else len(lines)
+        bounds.append((mi, end))
+
+    # Where does the risky standalone tail begin?
+    risky_from = None
+    for i, ln in enumerate(lines):
+        if STANDALONE_MARKER in ln:
+            risky_from = i
+            break
+
+    cells = []
+    for idx, (start, end) in enumerate(bounds):
+        block = lines[start:end]
+        source = "".join(block)
+        first = block[0] if block else ""
+        m = _CELL_RE.match(first)
+        if m:
+            # Trailing comment banner of the previous block sits just above the
+            # #%% line — look back far enough to span the long SECTION banners
+            # (some are ~18 lines of prose before/after the header).
+            prev_trailing = lines[max(0, start - 24):start]
+            title = _derive_title(m.group(1), block[1:], prev_trailing)
+        else:
+            title = "Imports & settings"        # the pre-#%% preamble (cell 0)
+        if not title:
+            title = f"Cell {idx}"
+        risky = risky_from is not None and start >= risky_from
+        cells.append(Cell(idx, title, source, start + 1, risky))
+    return cells
+
+
+# =====================================================================
+# 2. Shared namespace + input-injection shims
+# =====================================================================
+class GuiInput:
+    """Callable that replaces ``input`` inside a running cell.
+
+    ``answers`` maps a normalized prompt-substring -> canned answer (from the
+    tab form). On a miss it opens a live Qt text prompt so in-loop /
+    preview-driven prompts still work. Every prompt+answer is logged.
+    """
+
+    def __init__(self, log_fn):
+        self.answers = {}          # normalized-substring -> str
+        self._log = log_fn
+
+    def set_answers(self, mapping):
+        self.answers = {self._norm(k): v for k, v in (mapping or {}).items()}
+
+    @staticmethod
+    def _norm(s):
+        return re.sub(r"\s+", " ", str(s)).strip().lower()
+
+    def __call__(self, prompt=""):
+        key = self._norm(prompt)
+        # Prefer an exact-substring match against the pre-answers.
+        for pat, val in self.answers.items():
+            if pat and (pat in key or key in pat):
+                self._log(f"[input] {prompt!r} -> {val!r} (form)")
+                return val
+        # Fall back to a live dialog.
+        text, ok = QInputDialog.getText(None, "Input requested", str(prompt))
+        val = text if ok else ""
+        self._log(f"[input] {prompt!r} -> {val!r} (dialog)")
+        return val
+
+
+class FileDialogPatch:
+    """Temporarily patch the REAL ``PyQt5.QtWidgets.QFileDialog`` static methods.
+
+    A cell may do its own ``from PyQt5.QtWidgets import QFileDialog`` at runtime,
+    which rebinds the name and defeats any namespace-level shim. Patching the
+    class methods on the actual module reaches every import path. When a preset
+    path was supplied by the tab it is returned WITHOUT opening a dialog;
+    otherwise the original method runs (native picker), so behavior is unchanged
+    for un-preset cells. Use as a context manager around ``exec``.
+    """
+
+    _METHODS = ("getOpenFileNames", "getOpenFileName",
+                "getExistingDirectory", "getSaveFileName")
+
+    def __init__(self, preset, log_fn):
+        self.preset = preset or {}
+        self._log = log_fn
+        self._orig = {}
+
+    def __enter__(self):
+        for name in self._METHODS:
+            self._orig[name] = getattr(QFileDialog, name)
+        preset, log, orig = self.preset, self._log, self._orig
+
+        def _open_names(*a, **k):
+            p = preset.get("open")
+            if p:
+                files = list(p) if isinstance(p, (list, tuple)) else [p]
+                log(f"[QFileDialog.getOpenFileNames] -> {files} (form)")
+                return files, ""
+            return orig["getOpenFileNames"](*a, **k)
+
+        def _open_name(*a, **k):
+            p = preset.get("open")
+            if p:
+                f = p[0] if isinstance(p, (list, tuple)) else p
+                log(f"[QFileDialog.getOpenFileName] -> {f} (form)")
+                return f, ""
+            return orig["getOpenFileName"](*a, **k)
+
+        def _dir(*a, **k):
+            p = preset.get("dir")
+            if p:
+                d = p[0] if isinstance(p, (list, tuple)) else p
+                log(f"[QFileDialog.getExistingDirectory] -> {d} (form)")
+                return d
+            return orig["getExistingDirectory"](*a, **k)
+
+        def _save(*a, **k):
+            p = preset.get("save")
+            if p:
+                f = p[0] if isinstance(p, (list, tuple)) else p
+                log(f"[QFileDialog.getSaveFileName] -> {f} (form)")
+                return f, ""
+            return orig["getSaveFileName"](*a, **k)
+
+        QFileDialog.getOpenFileNames = staticmethod(_open_names)
+        QFileDialog.getOpenFileName = staticmethod(_open_name)
+        QFileDialog.getExistingDirectory = staticmethod(_dir)
+        QFileDialog.getSaveFileName = staticmethod(_save)
+        return self
+
+    def __exit__(self, *exc):
+        for name, fn in self._orig.items():
+            setattr(QFileDialog, name, staticmethod(fn))
+        return False
+
+
+class ScriptRunner:
+    """Owns one script's persistent namespace and executes cells into it."""
+
+    def __init__(self, path):
+        self.path = path
+        self.cells = parse_cells(path)
+        self.ns = None
+        self._gui_input = None
+        self.reset()
+
+    def reset(self):
+        """Fresh namespace. ``input`` is replaced via __builtins__ so verbatim
+        ``input(...)`` calls resolve to the GUI shim without editing cells."""
+        import builtins
+        self.ns = {"__name__": "__main__", "__file__": self.path}
+        self._gui_input = GuiInput(log_fn=lambda *_: None)
+        # Copy builtins and override input. ``QFileDialog`` is NOT seeded into the
+        # namespace: cells import it themselves, and we intercept by patching the
+        # real class methods during exec (FileDialogPatch), which reaches every
+        # import path.
+        bi = dict(vars(builtins))
+        bi["input"] = self._gui_input
+        self.ns["__builtins__"] = bi
+        self._file_preset = {}
+        self._log_fn = lambda *_a, **_k: None
+
+    def configure_io(self, input_answers, file_preset, log_fn):
+        self._gui_input._log = log_fn
+        self._gui_input.set_answers(input_answers)
+        self._file_preset = file_preset or {}
+        self._log_fn = log_fn
+        # Re-point input's logger and ensure the ns input is our shim.
+        self.ns["__builtins__"]["input"] = self._gui_input
+
+    def run_cell(self, cell, log_fn):
+        """Exec one cell into the shared namespace. Returns (ok, error_str).
+
+        The real ``QFileDialog`` static methods are patched for the duration of
+        the exec so preselected paths from the tab are returned without opening a
+        dialog — even if the cell re-imports ``QFileDialog`` itself.
+        """
+        code = compile(cell.source, self.path, "exec")
+
+        class _Tee(io.TextIOBase):
+            def write(self, s):
+                log_fn(s, raw=True)
+                return len(s)
+
+        tee = _Tee()
+        try:
+            with FileDialogPatch(self._file_preset, log_fn), \
+                    contextlib.redirect_stdout(tee), \
+                    contextlib.redirect_stderr(tee):
+                exec(code, self.ns)
+            return True, ""
+        except Exception:
+            err = traceback.format_exc()
+            log_fn("\n" + err, raw=True)
+            return False, err
+
+    def missing_upstream(self, cell):
+        """Best-effort hint: names the cell references but the namespace lacks.
+
+        Only flags a curated set of known cross-cell globals so we don't nag on
+        every undefined-until-runtime local.
+        """
+        known = ("final_master_dataset", "dataset_cells", "cell_types_final",
+                 "analysis_folder", "base_savedir", "h5filepath", "dataset",
+                 "generalinfo", "m_name", "final_dataset")
+        missing = []
+        for name in known:
+            if re.search(rf"(?<![\w.])({re.escape(name)})(?![\w])", cell.source):
+                # referenced; is it also assigned in THIS cell? then it's fine
+                if re.search(rf"(?m)^\s*{re.escape(name)}\s*=", cell.source):
+                    continue
+                if name not in self.ns:
+                    missing.append(name)
+        return missing
+
+
+# =====================================================================
+# 3. Parameter map  (which params/prompts belong on which tab)
+# =====================================================================
+# Reproduces run_analysis.py's _PARAM_SECTIONS grouping, plus the global USER
+# SETTINGS names, so a tab whose title matches a section shows just its params.
+# Each entry: display-name -> (namespace-name, kind). kind in
+# {'int','float','str','bool','tuple'} drives the widget type.
+_ANALYSIS_GLOBAL_PARAMS = {
+    "ws_fs": ("ws_fs", "int"),
+    "baseline": ("baseline", "float"),
+    "recording": ("recording", "float"),
+    "baseline_sec": ("baseline_sec", "float"),
+    "recording_sec": ("recording_sec", "float"),
+    "lick_threshold": ("lick_threshold", "float"),
+    "min_ili_sec": ("min_ili_sec", "float"),
+    "min_trials_per_cell": ("min_trials_per_cell", "int"),
+    "vm_xlim": ("vm_xlim", "tuple"),
+    "vm_ylim": ("vm_ylim", "tuple"),
+    "lick_ylim": ("lick_ylim", "tuple"),
+    "heatmap_vlim": ("heatmap_vlim", "tuple"),
+}
+
+# Prompt-substring -> (form label, widget kind, default). Used to build the
+# per-tab "answers" form for cells containing input() calls. The substring is
+# matched case-insensitively against the real prompt at runtime.
+_INPUT_FORMS = {
+    "save figures": ("Save figures?", "yesno", "YES"),
+    "svg?": ("Save SVG?", "yesno", "NO"),
+    "png?": ("Save PNG?", "yesno", "NO"),
+    "preview figures": ("Preview figures?", "yesno", "NO"),
+    "cell type(s) to analyze": ("Cell type(s) (e.g. D1,D2 or ALL)", "text", "ALL"),
+    "bandpass filter the lfp": ("Bandpass filter LFP?", "yesno", "NO"),
+    "low-cut frequency": ("LFP low-cut (Hz)", "text", "4"),
+    "high-cut frequency": ("LFP high-cut (Hz)", "text", "12"),
+    "which current step": ("Membrane-R current step (pA)", "text", "-200"),
+    "remove other sweeps": ("Remove other sweeps of this cell?", "yesno", "NO"),
+    "keep lfp data": ("Keep LFP data for this sweep?", "yesno", "YES"),
+    "convert old-format bonsai": ("Convert OLD Bonsai folders?", "yesno", "NO"),
+}
+
+
+def _params_for_title(title):
+    """Return the global-param subset relevant to a tab, by simple heuristics."""
+    t = title.lower()
+    # Cell 0 / settings tab: all global params.
+    if "setting" in t or "import" in t:
+        return dict(_ANALYSIS_GLOBAL_PARAMS)
+    picks = {}
+    if "vm" in t or "section 2" in t or "cell type" in t:
+        for k in ("ws_fs", "baseline", "recording", "min_trials_per_cell",
+                  "vm_xlim", "vm_ylim", "lick_ylim", "heatmap_vlim"):
+            picks[k] = _ANALYSIS_GLOBAL_PARAMS[k]
+    if "lick" in t or "movement" in t or "onset" in t or "section 3" in t:
+        for k in ("ws_fs", "baseline_sec", "recording_sec",
+                  "lick_threshold", "min_ili_sec"):
+            picks[k] = _ANALYSIS_GLOBAL_PARAMS[k]
+    return picks
+
+
+# =====================================================================
+# 4. Per-tab UI
+# =====================================================================
+class CellTab(QWidget):
+    def __init__(self, runner, cell):
+        super().__init__()
+        self.runner = runner
+        self.cell = cell
+        self._param_widgets = {}     # ns_name -> (widget, kind)
+        self._input_widgets = {}     # prompt-substring -> (widget, kind)
+        self._file_widgets = {}      # kind -> QLineEdit
+        self._build()
+
+    # ---- widget construction -------------------------------------------
+    def _build(self):
+        outer = QVBoxLayout(self)
+
+        head = QLabel(f"<b>Cell {self.cell.index}</b> — {self.cell.title}"
+                      + ("  <span style='color:#c00'>[exploratory tail — may "
+                         "error]</span>" if self.cell.risky else ""))
+        head.setTextFormat(Qt.RichText)
+        outer.addWidget(head)
+
+        body = QHBoxLayout()
+        outer.addLayout(body, stretch=1)
+
+        # -- left column: params + files + inputs + run --
+        left = QVBoxLayout()
+        body.addLayout(left, stretch=0)
+
+        params = _params_for_title(self.cell.title)
+        if params:
+            gb = QGroupBox("Parameters")
+            grid = QGridLayout(gb)
+            for r, (label, (ns_name, kind)) in enumerate(params.items()):
+                grid.addWidget(QLabel(label), r, 0)
+                w = self._make_param_widget(kind)
+                grid.addWidget(w, r, 1)
+                self._param_widgets[ns_name] = (w, kind)
+            left.addWidget(gb)
+
+        kinds = self.cell.dialog_kinds()
+        if kinds:
+            gb = QGroupBox("Files / folders")
+            grid = QGridLayout(gb)
+            for r, kind in enumerate(kinds):
+                lbl = {"open": "Input file(s)", "dir": "Folder",
+                       "save": "Save-as file"}[kind]
+                grid.addWidget(QLabel(lbl), r, 0)
+                le = QLineEdit()
+                le.setMinimumWidth(280)
+                grid.addWidget(le, r, 1)
+                btn = QPushButton("Browse…")
+                btn.clicked.connect(lambda _c, k=kind, e=le: self._browse(k, e))
+                grid.addWidget(btn, r, 2)
+                self._file_widgets[kind] = le
+            left.addWidget(gb)
+
+        if self.cell.has_input():
+            forms = self._input_forms_for_cell()
+            if forms:
+                gb = QGroupBox("Prompts (leave blank to be asked live)")
+                grid = QGridLayout(gb)
+                for r, (sub, (label, kind, default)) in enumerate(forms.items()):
+                    grid.addWidget(QLabel(label), r, 0)
+                    if kind == "yesno":
+                        w = QComboBox()
+                        w.addItems(["", "YES", "NO"])
+                        w.setCurrentText(default)
+                    else:
+                        w = QLineEdit(default)
+                    grid.addWidget(w, r, 1)
+                    self._input_widgets[sub] = (w, kind)
+                left.addWidget(gb)
+
+        run_row = QHBoxLayout()
+        self.run_btn = QPushButton("▶ Run cell")
+        self.run_btn.clicked.connect(self.run)
+        run_row.addWidget(self.run_btn)
+        self.status = QLabel("● not run")
+        self.status.setStyleSheet("color:#888")
+        run_row.addWidget(self.status)
+        run_row.addStretch(1)
+        left.addLayout(run_row)
+        left.addStretch(1)
+
+        # -- right column: source preview + log --
+        right = QVBoxLayout()
+        body.addLayout(right, stretch=1)
+
+        right.addWidget(QLabel("Source (verbatim, read-only):"))
+        src = QPlainTextEdit()
+        src.setReadOnly(True)
+        src.setPlainText(self.cell.source)
+        src.setFont(QFont("Consolas", 9))
+        src.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        right.addWidget(src, stretch=1)
+
+        right.addWidget(QLabel("Output log:"))
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setFont(QFont("Consolas", 9))
+        self.log.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        right.addWidget(self.log, stretch=1)
+
+    def _make_param_widget(self, kind):
+        if kind == "bool":
+            return QCheckBox()
+        le = QLineEdit()
+        le.setMaximumWidth(180)
+        return le
+
+    def _input_forms_for_cell(self):
+        """Which known prompt forms actually appear in this cell's source."""
+        src = self.cell.source.lower()
+        out = {}
+        for sub, spec in _INPUT_FORMS.items():
+            if sub in src:
+                out[sub] = spec
+        return out
+
+    def _browse(self, kind, line_edit):
+        if kind == "open":
+            files, _ = QFileDialog.getOpenFileNames(self, "Select file(s)")
+            if files:
+                line_edit.setText(";".join(files))
+        elif kind == "dir":
+            d = QFileDialog.getExistingDirectory(self, "Select folder")
+            if d:
+                line_edit.setText(d)
+        elif kind == "save":
+            f, _ = QFileDialog.getSaveFileName(self, "Save as")
+            if f:
+                line_edit.setText(f)
+
+    # ---- collect form values -> namespace / shims ----------------------
+    def _apply_params_to_ns(self):
+        ns = self.runner.ns
+        for ns_name, (w, kind) in self._param_widgets.items():
+            if kind == "bool":
+                ns[ns_name] = w.isChecked()
+                continue
+            raw = w.text().strip()
+            if raw == "":
+                continue                       # leave existing/default value
+            try:
+                if kind == "int":
+                    ns[ns_name] = int(float(raw))
+                elif kind == "float":
+                    ns[ns_name] = float(raw)
+                elif kind == "tuple":
+                    parts = [p for p in re.split(r"[,\s]+", raw.strip("() ")) if p]
+                    ns[ns_name] = tuple(float(p) for p in parts)
+                else:
+                    ns[ns_name] = raw
+            except ValueError:
+                self._append_log(f"[warn] could not parse {ns_name}={raw!r}\n")
+
+    def _collect_input_answers(self):
+        answers = {}
+        for sub, (w, kind) in self._input_widgets.items():
+            val = w.currentText().strip() if isinstance(w, QComboBox) \
+                else w.text().strip()
+            if val != "":
+                answers[sub] = val
+        return answers
+
+    def _collect_file_preset(self):
+        preset = {}
+        for kind, le in self._file_widgets.items():
+            txt = le.text().strip()
+            if not txt:
+                continue
+            if kind == "open":
+                preset["open"] = [p for p in txt.split(";") if p]
+            else:
+                preset[kind] = txt
+        return preset
+
+    # ---- run -----------------------------------------------------------
+    def _append_log(self, s):
+        self.log.moveCursor(self.log.textCursor().End)
+        self.log.insertPlainText(s)
+        self.log.moveCursor(self.log.textCursor().End)
+        QApplication.processEvents()
+
+    def _log_fn(self, s, raw=False):
+        self._append_log(s if raw else (s + "\n"))
+
+    def run(self):
+        self.log.clear()
+        missing = self.runner.missing_upstream(self.cell)
+        if missing:
+            ok = QMessageBox.question(
+                self, "Missing upstream state",
+                "This cell references "
+                + ", ".join(missing)
+                + ", which are not in the namespace yet.\n"
+                  "Run the earlier cell(s) that create them first?\n\n"
+                  "Run this cell anyway?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if ok != QMessageBox.Yes:
+                return
+
+        self._apply_params_to_ns()
+        self.runner.configure_io(
+            input_answers=self._collect_input_answers(),
+            file_preset=self._collect_file_preset(),
+            log_fn=self._log_fn)
+
+        self.status.setText("● running…")
+        self.status.setStyleSheet("color:#c80")
+        QApplication.processEvents()
+
+        ok, _err = self.runner.run_cell(self.cell, self._log_fn)
+        # keep matplotlib windows interactive without blocking the GUI loop
+        try:
+            plt.show(block=False)
+        except Exception:
+            pass
+
+        if ok:
+            self.status.setText("● ok")
+            self.status.setStyleSheet("color:#2a2")
+        else:
+            self.status.setText("● error")
+            self.status.setStyleSheet("color:#c00")
+
+
+class ScriptPanel(QWidget):
+    """A QTabWidget of CellTabs for one script, plus a control bar."""
+
+    def __init__(self, label, path):
+        super().__init__()
+        self.runner = ScriptRunner(path)
+        v = QVBoxLayout(self)
+
+        bar = QHBoxLayout()
+        bar.addWidget(QLabel(f"<b>{label}</b> — {os.path.basename(path)} "
+                             f"({len(self.runner.cells)} cells)"))
+        bar.addStretch(1)
+        reset = QPushButton("Reset namespace")
+        reset.clicked.connect(self._reset_ns)
+        bar.addWidget(reset)
+        run_above = QPushButton("Run all cells above current")
+        run_above.clicked.connect(self._run_above)
+        bar.addWidget(run_above)
+        v.addLayout(bar)
+
+        self.tabs = QTabWidget()
+        self.tabs.setTabPosition(QTabWidget.West)
+        self.cell_tabs = []
+        for cell in self.runner.cells:
+            tab = CellTab(self.runner, cell)
+            self.cell_tabs.append(tab)
+            name = f"{cell.index}: {cell.title[:28]}" if cell.title else str(cell.index)
+            self.tabs.addTab(tab, name)
+        v.addWidget(self.tabs, stretch=1)
+
+    def _reset_ns(self):
+        self.runner.reset()
+        for t in self.cell_tabs:
+            t.status.setText("● not run")
+            t.status.setStyleSheet("color:#888")
+        QMessageBox.information(self, "Namespace reset",
+                                "Shared namespace cleared. Re-run from the top.")
+
+    def _run_above(self):
+        cur = self.tabs.currentIndex()
+        for i in range(cur):
+            self.tabs.setCurrentIndex(i)
+            self.cell_tabs[i].run()
+        self.tabs.setCurrentIndex(cur)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("sippylab — cell runner")
+        self.resize(1300, 850)
+        top = QTabWidget()
+        for label, path in SCRIPTS:
+            if os.path.exists(path):
+                top.addTab(ScriptPanel(label, path), label)
+            else:
+                ph = QLabel(f"Not found: {path}")
+                top.addTab(ph, label + " (missing)")
+        self.setCentralWidget(top)
+
+
+def main():
+    app = QApplication.instance() or QApplication(sys.argv)
+    try:
+        plt.ion()                       # non-blocking figures alongside the GUI
+    except Exception:
+        pass
+    win = MainWindow()
+    win.show()
+    app.exec_()
+
+
+if __name__ == "__main__":
+    main()
