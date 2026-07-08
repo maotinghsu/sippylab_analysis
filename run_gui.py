@@ -49,9 +49,9 @@ from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QTabWidget, QVBoxLayout, QHBoxLayout,
     QGridLayout, QLabel, QLineEdit, QCheckBox, QPushButton, QPlainTextEdit,
     QComboBox, QFileDialog, QInputDialog, QMessageBox, QGroupBox, QScrollArea,
-    QSizePolicy, QDialog, QDialogButtonBox,
+    QSizePolicy, QDialog, QDialogButtonBox, QDockWidget,
 )
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, QByteArray
 from PyQt5.QtGui import QFont
 
 try:                                   # embedded preview plots (optional)
@@ -60,6 +60,38 @@ except Exception:                      # pragma: no cover
     pg = None
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+# ---- per-step dock layout persistence (JSON next to run_gui.py) -------------
+# Each step tab hosts its boxes as draggable QDockWidgets; the arrangement is
+# saved per step (key = "<script>::<step>") so it's restored next launch.
+_LAYOUT_PATH = os.path.join(HERE, "run_gui_layout.json")
+
+
+def load_layouts():
+    """Load the saved dock layouts ``{step_key: base64_state}`` (tolerant)."""
+    import json
+    try:
+        with open(_LAYOUT_PATH, "r", encoding="utf-8") as fh:
+            d = json.load(fh)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_layouts(mapping):
+    """Persist the dock-layout mapping to the JSON file (best-effort)."""
+    import json
+    try:
+        with open(_LAYOUT_PATH, "w", encoding="utf-8") as fh:
+            json.dump(mapping, fh, indent=2)
+    except Exception:
+        pass
+
+
+# In-memory dock-layout map (loaded from JSON at import, saved on GUI close).
+# key = "<script>::step<N>" -> base64 QMainWindow.saveState() string.
+ScriptPanel_LAYOUTS = load_layouts()
+
 
 # The two scripts this GUI drives, in the order they are meant to be run.
 # Fields: (label, path, autorun_cell0, preload_setup).
@@ -77,9 +109,10 @@ SCRIPTS = [
      os.path.join(HERE, "run_analysis.py"), False, True),
 ]
 
-# Past this marker in run_analysis.py lives a known, pre-existing IndentationError
-# in exploratory code. Cells at/after it are still listed but flagged risky.
-STANDALONE_MARKER = "# STANDALONE BEHAVIORAL CHARACTERIZATION"
+# Marker for a risky exploratory tail (cells at/after it flagged in the UI). The
+# old broken tail was removed from run_analysis.py, so nothing is risky now; set
+# to a sentinel that won't be found so no cell is flagged.
+STANDALONE_MARKER = "\x00__NO_RISKY_TAIL__\x00"
 
 # Cells to merge into a single tab, keyed by script basename. Each group is a
 # list of (cell_index, run_label). The cells appear as stacked sections in one
@@ -93,13 +126,55 @@ MERGE_CELLS = {
         [(2, "▶ Read metafile"), (3, "▶ Run cell")],
         [(5, "▶ Run cell"), (6, "▶ Run cell")],
     ],
-    # Analysis (no hidden cell 0, so cell index N shows as Step N+1). Merge the
-    # "Ask where to save" setup (cell 1 -> Step 2) with "SECTION 1 build pooled
-    # dataset" (cell 2 -> Step 3); each keeps its own "Run cell" button.
+    # Analysis: Steps 1-3 merged into one tab —
+    #   imports/h5 (cell 0) + settings (cell 1) + SECTION 1 build (cell 2), each
+    #   with its own Run button. SECTION 3.1 (cell 6) + SECTION 3.2 (cell 7) stay
+    #   merged (GoNoGo Steps 7+8). The passive group + movement cells are merged
+    #   the same way (WN 12+14, Chords 13+15) so each passive mode has ONE
+    #   "group + movement" tab like GoNoGo's 3.1+3.2, plus a separate
+    #   representative tab (16 / 17) — parallel to GoNoGo's Section 4.5.
     "run_analysis.py": [
-        [(1, "▶ Run cell"), (2, "▶ Run cell")],
+        [(0, "▶ Run cell"), (1, "▶ Run cell"), (2, "▶ Run cell")],
+        [(6, "▶ Run cell"), (7, "▶ Run cell")],
+        [(12, "▶ Run group"), (14, "▶ Run movement")],   # Whitenoise
+        [(13, "▶ Run group"), (15, "▶ Run movement")],   # Chords
     ],
 }
+
+# --- Analysis-type modes (run_analysis.py only) ------------------------------
+# The Analysis tab starts showing ONLY the merged "Steps 1-3" tab (imports/h5 +
+# settings + SECTION 1) until the user chooses an analysis type. Each mode then
+# reveals its own step tabs and sets ANALYSIS_TYPE in the shared namespace so the
+# matching #%% cells run their body (the passive cells are guarded on it).
+#
+# Cell indices in run_analysis.py:
+#   0 imports/h5   1 settings   2 SECTION 1 (build; passive-aware) -> MERGED as
+#     "Steps 1-3", shown in EVERY mode.
+#   3 SEC2  4 SEC2.1  5 SEC2.2  6 SEC3.1  7 SEC3.2   (GoNoGo)
+#   8 SEC3(behav) 9 SEC4(intrinsic) 10 intrinsic-N/E 11 SEC4.5(rep intrinsic)
+#   12 WN group  13 Chords group  14 WN movement  15 Chords movement
+#   16 WN representative  17 Chords representative
+# `cells` = the full ordered cell list a mode shows (cells 0,1,2 are merged by
+# MERGE_CELLS into one tab). MERGE groups apply only when all their cells are in
+# the mode's list.
+_STEPS_123 = [0, 1, 2]
+ANALYSIS_MODES = {
+    "gonogo": {
+        "label": "GoNoGo (behavioral)",
+        "cells": _STEPS_123 + [3, 4, 5, 6, 7, 8, 9, 10, 11],
+    },
+    "whitenoise": {
+        "label": "Whitenoise (passive)",
+        "cells": _STEPS_123 + [12, 14, 16],
+    },
+    "chords": {
+        "label": "Chords (passive)",
+        "cells": _STEPS_123 + [13, 15, 17],
+    },
+}
+ANALYSIS_MODE_ORDER = ["gonogo", "whitenoise", "chords"]
+# Initial view before any mode is picked: just the merged Steps 1-3 tab.
+ANALYSIS_INITIAL_CELLS = list(_STEPS_123)
 
 
 # =====================================================================
@@ -395,6 +470,102 @@ class QuitGuard:
     def __exit__(self, *exc):
         for cls, name, fn in self._orig:
             setattr(cls, name, fn)
+        return False
+
+
+class PyqtgraphExecPatch:
+    """Make the pyqtgraph QC previews show + block under the GUI's event loop.
+
+    The QC previews (``qc_preview_spontaneous_licks`` for Section 2.2 / Step 6,
+    ``qc_preview_dlc_sweep`` for Section 3.1 / Step 7) create a pyqtgraph window
+    with ``show=True`` and then call ``pg.exec()`` — a BLOCKING nested Qt loop.
+    Inside the GUI's already-running loop that nested loop deadlocks / never
+    renders, so the QC window doesn't appear after you click "Yes".
+
+    This patches ``pyqtgraph.exec`` (the real module function the package calls)
+    for the duration of a cell run so that, instead of starting a nested app
+    loop, it runs a LOCAL ``QEventLoop`` that pumps the existing loop and blocks
+    (responsively) until the just-opened pyqtgraph windows are closed — i.e.
+    exactly the "show and wait until closed" behavior the package intends, but
+    without the deadlock. Restored after the cell.
+    """
+
+    def __init__(self, log_fn):
+        self._log = log_fn
+        self._pg = None
+        self._orig = {}
+
+    def __enter__(self):
+        try:
+            import pyqtgraph as _pg
+        except Exception:
+            return self                      # pyqtgraph missing → nothing to do
+        self._pg = _pg
+        from PyQt5.QtWidgets import QApplication as _QA
+        from PyQt5.QtCore import QEventLoop, QTimer
+        log = self._log
+        # pyqtgraph's own GraphicsView class (NOT QtWidgets.QGraphicsView — the
+        # binding differs, so isinstance against the Qt class fails).
+        try:
+            _PGView = _pg.GraphicsView
+        except Exception:
+            _PGView = None
+
+        def _visible_pg_views():
+            app = _QA.instance()
+            if app is None:
+                return []
+            out = []
+            for w in app.allWidgets():       # allWidgets, not just top-level
+                try:
+                    if _PGView is not None and isinstance(w, _PGView) \
+                            and w.isVisible() and w.window().isVisible():
+                        out.append(w)
+                except Exception:
+                    continue
+            return out
+
+        def _exec(*_a, **_k):
+            app = _QA.instance()
+            if app is None:
+                return 0
+            loop = QEventLoop()
+            timer = QTimer()
+            timer.setInterval(120)
+            # Give the just-created window a moment to appear before deciding
+            # there's nothing to wait on (avoids returning instantly on a race,
+            # and avoids hanging forever if no pg window ever shows).
+            state = {"seen": False, "grace": 0}
+
+            def _tick():
+                views = _visible_pg_views()
+                if views:
+                    state["seen"] = True
+                    return
+                # No visible pyqtgraph view right now.
+                if state["seen"]:
+                    timer.stop(); loop.quit()          # it was open, now closed
+                else:
+                    state["grace"] += 1
+                    if state["grace"] >= 8:            # ~1s with no window → bail
+                        timer.stop(); loop.quit()
+
+            timer.timeout.connect(_tick)
+            timer.start()
+            log("[qc] preview open — close the window to continue")
+            loop.exec_()                     # responsive block until closed
+            return 0
+
+        for name in ("exec", "exec_"):
+            if hasattr(_pg, name):
+                self._orig[name] = getattr(_pg, name)
+                setattr(_pg, name, _exec)
+        return self
+
+    def __exit__(self, *exc):
+        if self._pg is not None:
+            for name, fn in self._orig.items():
+                setattr(self._pg, name, fn)
         return False
 
 
@@ -828,6 +999,10 @@ class ScriptRunner:
         self.defaults = script_defaults(path)   # {name: default-display-text}
         self.ns = None
         self._gui_input = None
+        # Analysis-type chosen in the GUI dropdown (None until picked). When set,
+        # the settings cell's own ``ANALYSIS_TYPE = ...`` is overridden so the
+        # chosen mode drives analysis_folder + the guarded passive cells.
+        self.mode_override = None
         self.reset()
 
     def reset(self):
@@ -860,14 +1035,23 @@ class ScriptRunner:
         install_intrinsic_preview(self.ns, self._gui_input)
         install_behavior_preview(self.ns, self._gui_input)
 
-    def run_cell(self, cell, log_fn):
+    def run_cell(self, cell, log_fn, override_names=None):
         """Exec one cell into the shared namespace. Returns (ok, error_str).
 
         The real ``QFileDialog`` static methods are patched for the duration of
         the exec so preselected paths from the tab are returned without opening a
         dialog — even if the cell re-imports ``QFileDialog`` itself.
+
+        ``override_names`` — parameter names the user edited on this step's form.
+        The matching top-level ``NAME = ...`` assignment in the cell source is
+        commented out so the value already placed in the namespace (from the
+        form) SURVIVES the cell run and drives the analysis. Only exact-name
+        column-0 assignments are touched; everything else runs verbatim.
         """
-        code = compile(cell.source, self.path, "exec")
+        source = cell.source
+        if override_names:
+            source = _comment_out_assignments(source, override_names, log_fn)
+        code = compile(source, self.path, "exec")
 
         class _Tee(io.TextIOBase):
             def write(self, s):
@@ -879,6 +1063,7 @@ class ScriptRunner:
             with FileDialogPatch(self._file_preset, log_fn), \
                     QuitGuard(log_fn), \
                     MatplotlibPreviewPatch(self.ns, log_fn), \
+                    PyqtgraphExecPatch(log_fn), \
                     contextlib.redirect_stdout(tee), \
                     contextlib.redirect_stderr(tee):
                 exec(code, self.ns)
@@ -946,25 +1131,92 @@ class ScriptRunner:
 
 
 # =====================================================================
-# 3. Parameter map  (which params/prompts belong on which tab)
+# 3. Parameter map  (which params belong to which step)
 # =====================================================================
-# Reproduces run_analysis.py's _PARAM_SECTIONS grouping, plus the global USER
-# SETTINGS names, so a tab whose title matches a section shows just its params.
-# Each entry: display-name -> (namespace-name, kind). kind in
-# {'int','float','str','bool','tuple'} drives the widget type.
-_ANALYSIS_GLOBAL_PARAMS = {
-    "ws_fs": ("ws_fs", "int"),
-    "baseline": ("baseline", "float"),
-    "recording": ("recording", "float"),
-    "baseline_sec": ("baseline_sec", "float"),
-    "recording_sec": ("recording_sec", "float"),
-    "lick_threshold": ("lick_threshold", "float"),
-    "min_ili_sec": ("min_ili_sec", "float"),
-    "min_trials_per_cell": ("min_trials_per_cell", "int"),
-    "vm_xlim": ("vm_xlim", "tuple"),
-    "vm_ylim": ("vm_ylim", "tuple"),
-    "lick_ylim": ("lick_ylim", "tuple"),
-    "heatmap_vlim": ("heatmap_vlim", "tuple"),
+# A parameter is only editable on the STEP (cell) that ASSIGNS it in
+# run_analysis.py — that cell both defines and uses the value, so an edit there
+# (with the assignment overridden, see _override_assignments) actually changes
+# the analysis. On any other step the value is baked in upstream (read-only), so
+# we HIDE it there. `_ANALYSIS_PARAM_KIND` = param -> widget kind;
+# `_ANALYSIS_PARAM_OWNER` = param -> the cell index that assigns it.
+#
+# Owner cells (verified against run_analysis.py assignment lines):
+#   cell 1 (Step 2, settings block, L89-102): all global params
+#   cell 4 (Step 5, SECTION 2.1, L798-804): firstlick_* + FIRSTLICK_* + vm_onset_ylim
+#   cell 5 (Step 6, SECTION 2.2, L944-951): spont_lick_xlim + SPONTLICK_*
+#   cell 6 (Step 7, SECTION 3.1, L1114): MOVEMENT_ONSET_Z
+#   cell 7 (Step 8, SECTION 3.2, L1514-1523): pupil_xlim/vm_onset_xlim/movement_z_*
+_ANALYSIS_PARAM_KIND = {
+    # global / sampling (settings block)
+    "ws_fs": "int", "baseline": "float", "recording": "float",
+    "baseline_sec": "float", "recording_sec": "float",
+    "lick_threshold": "float", "min_ili_sec": "float",
+    "min_trials_per_cell": "int",
+    "vm_xlim": "tuple", "vm_ylim": "tuple", "lick_ylim": "tuple",
+    "heatmap_vlim": "tuple",
+    # passive Whitenoise / Chords (settings block)
+    "passive_baseline_sec": "float", "passive_record_sec": "float",
+    "passive_stim_dur_sec": "float", "passive_xlim": "tuple",
+    "passive_ylim": "tuple", "passive_heatmap_vlim": "tuple",
+    # DLC root (settings block)
+    "DLC_GOODTRACK_ROOT": "text",
+    # passive representative cell selectors — editable ON their own rep steps
+    "wn_rep_mouse": "text", "wn_rep_cell": "int", "wn_rep_ctype": "text",
+    "ch_rep_mouse": "text", "ch_rep_cell": "int", "ch_rep_ctype": "text",
+    # passive movement params — editable ON the movement steps (like §3.2)
+    "wn_movement_onset_z": "float", "ch_movement_onset_z": "float",
+    "wn_movement_z_ylim": "tuple", "wn_vm_onset_ylim": "tuple",
+    "ch_movement_z_ylim": "tuple", "ch_vm_onset_ylim": "tuple",
+    "wn_movement_z_xlim": "tuple", "wn_vm_onset_xlim": "tuple",
+    "ch_movement_z_xlim": "tuple", "ch_vm_onset_xlim": "tuple",
+    # Section 4.5 representative intrinsic cell (GoNoGo)
+    "rep_mouse": "text", "rep_cell": "int", "rep_ctype": "text",
+    # Section 2.1 (first-lick)
+    "firstlick_xlim": "tuple", "FIRSTLICK_WINDOW": "tuple",
+    "FIRSTLICK_EXCLUDE_PRE_SEC": "float", "FIRSTLICK_LICK_DEBOUNCE_SEC": "float",
+    "vm_onset_ylim": "tuple",
+    # Section 2.2 (spontaneous lick)
+    "spont_lick_xlim": "tuple", "SPONTLICK_BASELINE_WIN": "tuple",
+    "SPONTLICK_TONE_PRE_SEC": "float", "SPONTLICK_TONE_POST_SEC": "float",
+    # Section 3.1 (movement datasets)
+    "MOVEMENT_ONSET_Z": "float",
+    # Section 3.2 (movement viz)
+    "pupil_xlim": "tuple", "vm_onset_xlim": "tuple", "movement_z_ylim": "tuple",
+    "movement_z_heatmap_vlim": "tuple", "vm_onset_heatmap_vlim": "tuple",
+}
+
+_ANALYSIS_PARAM_OWNER = {
+    # cell 1 = settings step (global params)
+    "ws_fs": 1, "baseline": 1, "recording": 1, "baseline_sec": 1,
+    "recording_sec": 1, "lick_threshold": 1, "min_ili_sec": 1,
+    "min_trials_per_cell": 1, "vm_xlim": 1, "vm_ylim": 1, "lick_ylim": 1,
+    "heatmap_vlim": 1,
+    # cell 1 = settings step (passive params too)
+    "passive_baseline_sec": 1, "passive_record_sec": 1,
+    "passive_stim_dur_sec": 1, "passive_xlim": 1, "passive_ylim": 1,
+    "passive_heatmap_vlim": 1,
+    "DLC_GOODTRACK_ROOT": 1,
+    # cell 14 = WN movement step; cell 15 = Chords movement step
+    "wn_movement_onset_z": 14, "wn_movement_z_ylim": 14, "wn_vm_onset_ylim": 14,
+    "wn_movement_z_xlim": 14, "wn_vm_onset_xlim": 14,
+    "ch_movement_onset_z": 15, "ch_movement_z_ylim": 15, "ch_vm_onset_ylim": 15,
+    "ch_movement_z_xlim": 15, "ch_vm_onset_xlim": 15,
+    # cell 16 = WN representative step; cell 17 = Chords representative step
+    "wn_rep_mouse": 16, "wn_rep_cell": 16, "wn_rep_ctype": 16,
+    "ch_rep_mouse": 17, "ch_rep_cell": 17, "ch_rep_ctype": 17,
+    # cell 4 = SECTION 2.1
+    "firstlick_xlim": 4, "FIRSTLICK_WINDOW": 4, "FIRSTLICK_EXCLUDE_PRE_SEC": 4,
+    "FIRSTLICK_LICK_DEBOUNCE_SEC": 4, "vm_onset_ylim": 4,
+    # cell 5 = SECTION 2.2
+    "spont_lick_xlim": 5, "SPONTLICK_BASELINE_WIN": 5,
+    "SPONTLICK_TONE_PRE_SEC": 5, "SPONTLICK_TONE_POST_SEC": 5,
+    # cell 6 = SECTION 3.1
+    "MOVEMENT_ONSET_Z": 6,
+    # cell 7 = SECTION 3.2
+    "pupil_xlim": 7, "vm_onset_xlim": 7, "movement_z_ylim": 7,
+    "movement_z_heatmap_vlim": 7, "vm_onset_heatmap_vlim": 7,
+    # cell 11 = SECTION 4.5 representative intrinsic cell (GoNoGo)
+    "rep_mouse": 11, "rep_cell": 11, "rep_ctype": 11,
 }
 
 # Prompt-substring -> (form label, widget kind, default). Used to build the
@@ -986,27 +1238,64 @@ _INPUT_FORMS = {
 }
 
 
-def _params_for_title(title):
-    """Return the global-param subset relevant to a tab, by simple heuristics."""
-    t = title.lower()
-    # Cell 0 / settings tab: all global params.
-    if "setting" in t or "import" in t:
-        return dict(_ANALYSIS_GLOBAL_PARAMS)
-    picks = {}
-    if "vm" in t or "section 2" in t or "cell type" in t:
-        for k in ("ws_fs", "baseline", "recording", "min_trials_per_cell",
-                  "vm_xlim", "vm_ylim", "lick_ylim", "heatmap_vlim"):
-            picks[k] = _ANALYSIS_GLOBAL_PARAMS[k]
-    if "lick" in t or "movement" in t or "onset" in t or "section 3" in t:
-        for k in ("ws_fs", "baseline_sec", "recording_sec",
-                  "lick_threshold", "min_ili_sec"):
-            picks[k] = _ANALYSIS_GLOBAL_PARAMS[k]
-    return picks
+def _params_for_cell(script_basename, cell_index):
+    """Params EDITABLE on this step = those whose owning cell IS this cell.
+
+    Returns ``{param: (ns_name, kind)}`` for the parameters that this cell
+    assigns (and therefore can actually change). Only applies to
+    ``run_analysis.py``; other scripts get no auto param form. Params owned by a
+    different cell are hidden here because editing them would have no effect
+    (they're baked in when their owning step ran).
+    """
+    if script_basename != "run_analysis.py":
+        return {}
+    out = {}
+    for name, owner in _ANALYSIS_PARAM_OWNER.items():
+        if owner == cell_index:
+            out[name] = (name, _ANALYSIS_PARAM_KIND[name])
+    return out
 
 
 # Match a top-level ``name = <literal>`` assignment (not indented, no augmented
 # assign). Captures the RHS up to a trailing comment / newline.
 _ASSIGN_RE = re.compile(r"^([A-Za-z_]\w*)\s*=\s*([^#\n]+?)\s*(?:#.*)?$")
+
+
+def _comment_out_assignments(source, names, log_fn=None):
+    """Comment out the first top-level ``NAME = ...`` for each name in ``names``.
+
+    Lets a user's form value (already placed in the namespace) survive the cell's
+    own verbatim reassignment. Only a column-0 ``NAME =`` (plain assignment, not
+    ``==``/``+=``/attribute/index) is commented, and only its first occurrence.
+    Multi-line RHS (unclosed brackets) continuation lines are commented too so
+    the result stays valid. Returns the (possibly modified) source string.
+    """
+    log = log_fn or (lambda *_a, **_k: None)
+    want = set(names or ())
+    if not want:
+        return source
+    lines = source.splitlines(keepends=True)
+    done = set()
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        m = re.match(r"^([A-Za-z_]\w*)\s*=(?!=)", ln)
+        if m and m.group(1) in want and m.group(1) not in done:
+            name = m.group(1)
+            done.add(name)
+            # comment this line + any bracket-continuation lines
+            opens = ln.count("(") + ln.count("[") + ln.count("{")
+            closes = ln.count(")") + ln.count("]") + ln.count("}")
+            lines[i] = "# [GUI-override] " + ln
+            while opens > closes and i + 1 < len(lines):
+                i += 1
+                opens += lines[i].count("(") + lines[i].count("[") + lines[i].count("{")
+                closes += lines[i].count(")") + lines[i].count("]") + lines[i].count("}")
+                lines[i] = "# [GUI-override] " + lines[i]
+            log(f"[param] override {name} — using the form value, not the "
+                f"cell's default")
+        i += 1
+    return "".join(lines)
 
 
 def script_defaults(path):
@@ -1034,10 +1323,24 @@ def script_defaults(path):
         name, rhs = m.group(1), m.group(2).strip()
         if name in out:                         # keep the first (settings) value
             continue
+        # Skip a MULTI-LINE assignment: if the first line's RHS has more opening
+        # than closing brackets (e.g. ``NAME = (`` starting an implicit string
+        # concat / multi-line tuple), we'd capture only a partial value like "(".
+        # Don't record a default for it — let the field stay empty/placeholder.
+        _opens = rhs.count("(") + rhs.count("[") + rhs.count("{")
+        _closes = rhs.count(")") + rhs.count("]") + rhs.count("}")
+        if _opens > _closes:
+            continue
         # Present tuples without the enclosing parens for a tidier field.
         disp = rhs
         if disp.startswith("(") and disp.endswith(")"):
             disp = disp[1:-1].strip()
+        else:
+            # Present a STRING literal as its actual value (so a text field shows
+            # the path, not r"...". Handles r/R/f/F/b/B prefixes + ' or " quotes).
+            _mstr = re.match(r'^[rRfFbB]{0,2}(["\'])(.*)\1$', disp)
+            if _mstr:
+                disp = _mstr.group(2)
         out[name] = disp
     return out
 
@@ -1119,26 +1422,64 @@ class CellTab(QWidget):
         self._file_widgets = {}      # kind -> QLineEdit
         self._build()
 
+    # ---- persistence key -----------------------------------------------
+    @property
+    def layout_key(self):
+        """Stable per-step key for saving/restoring this tab's dock layout."""
+        return f"{os.path.basename(self.runner.path)}::step{self.step_no}"
+
+    def _add_dock(self, title, widget, area, obj):
+        """Wrap ``widget`` in a movable/floatable QDockWidget and add it."""
+        dock = QDockWidget(title, self._host)
+        dock.setObjectName(obj)
+        dock.setFeatures(QDockWidget.DockWidgetMovable
+                         | QDockWidget.DockWidgetFloatable
+                         | QDockWidget.DockWidgetClosable)
+        dock.setWidget(widget)
+        self._host.addDockWidget(area, dock)
+        self._docks.append(dock)
+        return dock
+
     # ---- widget construction -------------------------------------------
     def _build(self):
         outer = QVBoxLayout(self)
+        outer.setContentsMargins(4, 4, 4, 4)
+        self._docks = []
 
+        # -- fixed top strip: head + Run button + status (always visible) --
         head = QLabel(f"<b>{self.head_prefix} {self.step_no}</b> — {self.cell.title}"
                       + ("  <span style='color:#c00'>[exploratory tail — may "
                          "error]</span>" if self.cell.risky else ""))
         head.setTextFormat(Qt.RichText)
         outer.addWidget(head)
 
-        body = QHBoxLayout()
-        outer.addLayout(body, stretch=1)
+        run_row = QHBoxLayout()
+        self.run_btn = QPushButton(self.run_label)
+        self.run_btn.clicked.connect(self.run)
+        run_row.addWidget(self.run_btn)
+        self.status = QLabel("● not run")
+        self.status.setStyleSheet("color:#888")
+        run_row.addWidget(self.status)
+        run_row.addStretch(1)
+        outer.addLayout(run_row)
 
-        # -- left column: params + files + inputs + run --
-        left = QVBoxLayout()
-        body.addLayout(left, stretch=0)
+        # -- dock host: every box below is a draggable/floatable QDockWidget --
+        self._host = QMainWindow()
+        self._host.setDockNestingEnabled(True)
+        self._host.setDockOptions(QMainWindow.AnimatedDocks
+                                  | QMainWindow.AllowNestedDocks
+                                  | QMainWindow.AllowTabbedDocks)
+        # A minimal invisible central widget so docks fill the host.
+        _center = QWidget()
+        _center.setMaximumSize(0, 0)
+        self._host.setCentralWidget(_center)
+        outer.addWidget(self._host, stretch=1)
 
-        params = _params_for_title(self.cell.title)
+        # Parameters dock (left) — only the params THIS cell owns/can change.
+        params = _params_for_cell(os.path.basename(self.runner.path),
+                                  self.cell.index)
         if params:
-            gb = QGroupBox("Parameters (pre-filled with the code's defaults)")
+            gb = QWidget()
             grid = QGridLayout(gb)
             for r, (label, (ns_name, kind)) in enumerate(params.items()):
                 grid.addWidget(QLabel(label), r, 0)
@@ -1146,11 +1487,13 @@ class CellTab(QWidget):
                 w = self._make_param_widget(kind, default)
                 grid.addWidget(w, r, 1)
                 self._param_widgets[ns_name] = (w, kind)
-            left.addWidget(gb)
+            self._add_dock("Parameters (editable on this step)", gb,
+                           Qt.LeftDockWidgetArea, "dock_params")
 
+        # Files / folders dock (left).
         kinds = self.cell.dialog_kinds()
         if kinds:
-            gb = QGroupBox("Files / folders")
+            gb = QWidget()
             grid = QGridLayout(gb)
             for r, kind in enumerate(kinds):
                 lbl = {"open": "Input file(s)", "dir": "Folder",
@@ -1163,12 +1506,14 @@ class CellTab(QWidget):
                 btn.clicked.connect(lambda _c, k=kind, e=le: self._browse(k, e))
                 grid.addWidget(btn, r, 2)
                 self._file_widgets[kind] = le
-            left.addWidget(gb)
+            self._add_dock("Files / folders", gb, Qt.LeftDockWidgetArea,
+                           "dock_files")
 
+        # Prompts dock (left).
         if self.cell.has_input():
             forms = self._input_forms_for_cell()
             if forms:
-                gb = QGroupBox("Prompts (leave blank to be asked live)")
+                gb = QWidget()
                 grid = QGridLayout(gb)
                 for r, (sub, (label, kind, default)) in enumerate(forms.items()):
                     grid.addWidget(QLabel(label), r, 0)
@@ -1180,48 +1525,98 @@ class CellTab(QWidget):
                         w = QLineEdit(default)
                     grid.addWidget(w, r, 1)
                     self._input_widgets[sub] = (w, kind)
-                left.addWidget(gb)
+                self._add_dock("Prompts (leave blank to be asked live)", gb,
+                               Qt.LeftDockWidgetArea, "dock_prompts")
 
-        run_row = QHBoxLayout()
-        self.run_btn = QPushButton(self.run_label)
-        self.run_btn.clicked.connect(self.run)
-        run_row.addWidget(self.run_btn)
-        self.status = QLabel("● not run")
-        self.status.setStyleSheet("color:#888")
-        run_row.addWidget(self.status)
-        run_row.addStretch(1)
-        left.addLayout(run_row)
-        left.addStretch(1)
+        # Excluded mice/cells dock (Analysis Steps 4-8 only).
+        self._excl_mice = self._excl_cells = None
+        if self._wants_exclusion_dock():
+            self._add_dock("Excluded mice / cells", self._build_exclusion_widget(),
+                           Qt.LeftDockWidgetArea, "dock_exclude")
 
-        # -- right column: (toggleable) source preview + log --
-        right = QVBoxLayout()
-        body.addLayout(right, stretch=1)
-
-        # Source is hidden by default behind a toggle button; click to read it.
-        self.src_btn = QPushButton("▸ Show source")
-        self.src_btn.setCheckable(True)
-        self.src_btn.toggled.connect(self._toggle_source)
-        right.addWidget(self.src_btn)
-
+        # Source dock (bottom).
         self.src = QPlainTextEdit()
         self.src.setReadOnly(True)
         self.src.setPlainText(self.cell.source)
         self.src.setFont(QFont("Consolas", 9))
-        self.src.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.src.setVisible(False)          # collapsed until the button is on
-        right.addWidget(self.src, stretch=1)
+        src_dock = self._add_dock("Source (verbatim)", self.src,
+                                  Qt.BottomDockWidgetArea, "dock_source")
 
-        right.addWidget(QLabel("Output log:"))
+        # Output-log dock (bottom, tabbed with source).
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setFont(QFont("Consolas", 9))
-        self.log.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        right.addWidget(self.log, stretch=1)
+        log_dock = self._add_dock("Output log", self.log,
+                                  Qt.BottomDockWidgetArea, "dock_log")
+        self._host.tabifyDockWidget(src_dock, log_dock)
+        log_dock.raise_()                    # show the log by default
 
-    def _toggle_source(self, on):
-        """Show/hide the verbatim source view behind its button."""
-        self.src.setVisible(on)
-        self.src_btn.setText("▾ Hide source" if on else "▸ Show source")
+        # Restore this step's saved arrangement, if any.
+        self._restore_layout()
+
+    def _restore_layout(self):
+        st = ScriptPanel_LAYOUTS.get(self.layout_key)
+        if not st:
+            return
+        try:
+            self._host.restoreState(QByteArray.fromBase64(st.encode("ascii")))
+        except Exception:
+            pass
+
+    def save_layout(self):
+        """Store this tab's current dock arrangement into the shared map."""
+        try:
+            st = bytes(self._host.saveState().toBase64()).decode("ascii")
+            ScriptPanel_LAYOUTS[self.layout_key] = st
+        except Exception:
+            pass
+
+    def reset_layout(self):
+        """Forget the saved arrangement and rebuild the default docking."""
+        ScriptPanel_LAYOUTS.pop(self.layout_key, None)
+
+    # ---- exclusion lists (Analysis Steps 4-8 + passive steps) ----------
+    def _wants_exclusion_dock(self):
+        """Show the excluded-mice/cells dock on the analysis steps that build a
+        dataset: GoNoGo Sections 2-3.2 (cells 3-7) and the passive Whitenoise/
+        Chords group + movement + representative cells (12-17). All of them call
+        apply_exclusions(), so EXCLUDE_MICE/EXCLUDE_CELLS entered here take effect."""
+        return (os.path.basename(self.runner.path) == "run_analysis.py"
+                and self.cell.index in (3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 17))
+
+    def _is_section3_cell(self):
+        """Section 3.1/3.2 cells (drive SECTION3_/SECTION32_EXCLUDE_MICE too)."""
+        return self.cell.index in (6, 7)
+
+    def _build_exclusion_widget(self):
+        """Two fields: excluded mice (comma/space) + excluded cells (M:C,…)."""
+        w = QWidget()
+        grid = QGridLayout(w)
+        grid.addWidget(QLabel("Mice (e.g. MTH066, MTH067)"), 0, 0)
+        self._excl_mice = QLineEdit(self._prefill_mice())
+        self._excl_mice.setPlaceholderText("MTH066, MTH067")
+        grid.addWidget(self._excl_mice, 0, 1)
+        grid.addWidget(QLabel("Cells (e.g. MTH084:2, MTH101:5)"), 1, 0)
+        self._excl_cells = QLineEdit(self._prefill_cells())
+        self._excl_cells.setPlaceholderText("MTH084:2, MTH101:5")
+        grid.addWidget(self._excl_cells, 1, 1)
+        return w
+
+    def _prefill_mice(self):
+        """Pre-fill the mice field from the code default (Section-3 tabs use the
+        3.1/3.2 exclusion list; others use the global EXCLUDE_MICE)."""
+        src = ("SECTION3_EXCLUDE_MICE" if self._is_section3_cell()
+               else "EXCLUDE_MICE")
+        raw = self.runner.defaults.get(src, "")
+        # defaults stores the RHS text (e.g. "['MTH066', 'MTH067']" trimmed of
+        # outer parens only) — pull the quoted ids out.
+        return ", ".join(re.findall(r"['\"]([A-Za-z0-9_]+)['\"]", str(raw)))
+
+    def _prefill_cells(self):
+        raw = self.runner.defaults.get("EXCLUDE_CELLS", "")
+        pairs = re.findall(r"\(\s*['\"]([A-Za-z0-9_]+)['\"]\s*,\s*(\d+)\s*\)",
+                           str(raw))
+        return ", ".join(f"{m}:{c}" for m, c in pairs)
 
     def _make_param_widget(self, kind, default=None):
         """Build a widget for a parameter, pre-filled with the code's default."""
@@ -1262,10 +1657,15 @@ class CellTab(QWidget):
 
     # ---- collect form values -> namespace / shims ----------------------
     def _apply_params_to_ns(self):
+        """Write the form param values into the namespace; return the set of
+        param names that were actually applied (non-blank) so the caller can
+        override the cell's own assignment for exactly those names."""
         ns = self.runner.ns
+        applied = set()
         for ns_name, (w, kind) in self._param_widgets.items():
             if kind == "bool":
                 ns[ns_name] = w.isChecked()
+                applied.add(ns_name)
                 continue
             raw = w.text().strip()
             if raw == "":
@@ -1280,8 +1680,42 @@ class CellTab(QWidget):
                     ns[ns_name] = tuple(float(p) for p in parts)
                 else:
                     ns[ns_name] = raw
+                applied.add(ns_name)
             except ValueError:
                 self._append_log(f"[warn] could not parse {ns_name}={raw!r}\n")
+        self._apply_exclusions_to_ns()
+        self._applied_params = applied
+        return applied
+
+    def _apply_exclusions_to_ns(self):
+        """Write the excluded-mice/cells fields into the namespace.
+
+        ``EXCLUDE_MICE`` (list[str]) and ``EXCLUDE_CELLS`` (list[(str,int)]) drive
+        the global filter; for the Section-3.1/3.2 tabs the same mouse list is
+        also mirrored into ``SECTION3_EXCLUDE_MICE`` / ``SECTION32_EXCLUDE_MICE``
+        so those sections exclude the same mice.
+        """
+        ns = self.runner.ns
+        if self._excl_mice is not None:
+            mice = [m for m in re.split(r"[,\s]+", self._excl_mice.text().strip())
+                    if m]
+            ns["EXCLUDE_MICE"] = mice
+            if self._is_section3_cell():
+                ns["SECTION3_EXCLUDE_MICE"] = list(mice)
+                ns["SECTION32_EXCLUDE_MICE"] = list(mice)
+        if self._excl_cells is not None:
+            cells = []
+            for tok in self._excl_cells.text().split(","):
+                tok = tok.strip()
+                if not tok:
+                    continue
+                m = re.match(r"^([A-Za-z0-9_]+)\s*[:\s]\s*(\d+)$", tok)
+                if m:
+                    cells.append((m.group(1), int(m.group(2))))
+                else:
+                    self._append_log(f"[warn] bad excluded-cell entry {tok!r} "
+                                     f"(use MOUSE:CELL)\n")
+            ns["EXCLUDE_CELLS"] = cells
 
     def _collect_input_answers(self):
         answers = {}
@@ -1329,7 +1763,14 @@ class CellTab(QWidget):
             if ok != QMessageBox.Yes:
                 return
 
-        self._apply_params_to_ns()
+        applied = self._apply_params_to_ns()
+        # If a GUI analysis-type was chosen, make it win over this cell's own
+        # ``ANALYSIS_TYPE = ...`` assignment (settings cell), so analysis_folder
+        # and the guarded passive cells follow the dropdown, not the file default.
+        if (self.runner.mode_override
+                and re.search(r"(?m)^ANALYSIS_TYPE\s*=", self.cell.source)):
+            self.runner.ns["ANALYSIS_TYPE"] = self.runner.mode_override
+            applied = set(applied) | {"ANALYSIS_TYPE"}
         self.runner.configure_io(
             input_answers=self._collect_input_answers(),
             file_preset=self._collect_file_preset(),
@@ -1339,14 +1780,14 @@ class CellTab(QWidget):
         self.status.setStyleSheet("color:#c80")
         QApplication.processEvents()
 
-        ok, _err = self.runner.run_cell(self.cell, self._log_fn)
-        # Re-apply the form params AFTER the cell runs too: the settings cell
-        # re-assigns these names in its own source (ws_fs = 20000, ...), so
-        # applying only before exec would let the code overwrite the user's
-        # edits. Re-applying after makes the form value win. Plain scalar/tuple
-        # assignments are idempotent, so this is safe for any cell.
+        # Override the cell's own ``NAME = ...`` for exactly the params the user
+        # edited, so the form value drives the analysis on its owning step.
+        ok, _err = self.runner.run_cell(self.cell, self._log_fn,
+                                        override_names=applied)
+        # Re-apply the form params AFTER the cell runs too (for downstream steps).
         if ok:
             self._apply_params_to_ns()
+            self._save_step_params()
         # keep matplotlib windows interactive without blocking the GUI loop
         try:
             plt.show(block=False)
@@ -1359,6 +1800,38 @@ class CellTab(QWidget):
         else:
             self.status.setText("● error")
             self.status.setStyleSheet("color:#c00")
+
+    def _save_step_params(self):
+        """Write this step's applied parameters + exclusions to the output dir.
+
+        Saves to ``<analysis_folder>/step_params/Step_<N>_params.json`` so each
+        run records exactly the values used. No-op if the output folder isn't in
+        the namespace yet (e.g. the settings step hasn't picked a directory)."""
+        ns = self.runner.ns
+        outdir = ns.get("analysis_folder") or ns.get("base_savedir")
+        if not outdir:
+            return
+        try:
+            import json
+            pdir = os.path.join(outdir, "step_params")
+            os.makedirs(pdir, exist_ok=True)
+            rec = {"step": self.step_no, "title": self.cell.title,
+                   "cell_index": self.cell.index, "parameters": {}}
+            for ns_name, (w, kind) in self._param_widgets.items():
+                v = ns.get(ns_name)
+                rec["parameters"][ns_name] = (list(v) if isinstance(v, tuple)
+                                              else v)
+            if self._excl_mice is not None:
+                rec["EXCLUDE_MICE"] = ns.get("EXCLUDE_MICE")
+                rec["EXCLUDE_CELLS"] = [list(c) for c in ns.get("EXCLUDE_CELLS", [])]
+                if self._is_section3_cell():
+                    rec["SECTION3_EXCLUDE_MICE"] = ns.get("SECTION3_EXCLUDE_MICE")
+            path = os.path.join(pdir, f"Step_{self.step_no}_params.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(rec, fh, indent=2, default=str)
+            self._append_log(f"[params] saved this step's parameters -> {path}\n")
+        except Exception as _e:                  # never let saving break a run
+            self._append_log(f"[params] could not save step params ({_e})\n")
 
 
 class CombinedTab(QWidget):
@@ -1421,59 +1894,51 @@ class ScriptPanel(QWidget):
         self._step_offset = 0 if autorun_cell0 else 1
         v = QVBoxLayout(self)
 
+        self.is_analysis = os.path.basename(path) == "run_analysis.py"
+        # Cache of already-built tab widgets, keyed so a cell/merge-group is built
+        # once and re-shown when the mode changes (keeps namespace + form state).
+        self._tab_cache = {}         # key -> (widget, tab_name)
+
         bar = QHBoxLayout()
         self._head = QLabel()
         bar.addWidget(self._head)
+        # Analysis-type dropdown (run_analysis.py only): choosing a type reveals
+        # that mode's step tabs and sets ANALYSIS_TYPE in the namespace.
+        self.mode_combo = None
+        if self.is_analysis:
+            bar.addWidget(QLabel("  Analysis type:"))
+            self.mode_combo = QComboBox()
+            self.mode_combo.addItem("— choose —", "")
+            for _mk in ANALYSIS_MODE_ORDER:
+                self.mode_combo.addItem(ANALYSIS_MODES[_mk]["label"], _mk)
+            self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
+            bar.addWidget(self.mode_combo)
         bar.addStretch(1)
         reset = QPushButton("Reset namespace")
         reset.clicked.connect(self._reset_ns)
         bar.addWidget(reset)
+        reset_layout = QPushButton("Reset layout")
+        reset_layout.clicked.connect(self._reset_layout)
+        bar.addWidget(reset_layout)
         run_above = QPushButton("Run all steps above current")
         run_above.clicked.connect(self._run_above)
         bar.addWidget(run_above)
         v.addLayout(bar)
 
         self.tabs = QTabWidget()
-        self.tabs.setTabPosition(QTabWidget.West)
+        self.tabs.setTabPosition(QTabWidget.North)
         self.cell_tabs = []          # index-aligned with the SHOWN tabs
-
-        # Which cell indices are merged into a combined tab, and their labels.
-        merge_groups = MERGE_CELLS.get(os.path.basename(path), [])
-        merged_index = {}            # cell_index -> (group, run_label)
-        for grp in merge_groups:
-            for idx, run_label in grp:
-                merged_index[idx] = (grp, run_label)
-
-        cells_by_index = {c.index: c for c in self.runner.cells}
-        emitted_groups = set()       # id(grp) already turned into a tab
-        shown = [c for c in self.runner.cells
-                 if not (autorun_cell0 and c.index == 0)]
-        for cell in shown:
-            step = cell.index + self._step_offset
-            if cell.index in merged_index:
-                grp, _lbl = merged_index[cell.index]
-                if id(grp) in emitted_groups:
-                    continue                 # already emitted this combined tab
-                emitted_groups.add(id(grp))
-                sections = [
-                    (self.runner, cells_by_index[idx],
-                     idx + self._step_offset, run_label)
-                    for idx, run_label in grp
-                ]
-                tab = CombinedTab(sections)
-                self.cell_tabs.append(tab)
-                steps = [idx + self._step_offset for idx, _ in grp]
-                titles = [cells_by_index[idx].title[:18] for idx, _ in grp]
-                name = ("Steps " + "+".join(str(s) for s in steps)
-                        + ": " + " / ".join(titles))
-                self.tabs.addTab(tab, name)
-            else:
-                tab = CellTab(self.runner, cell, step_no=step)
-                self.cell_tabs.append(tab)
-                title = cell.title[:28] if cell.title else ""
-                name = f"Step {step}: {title}" if title else f"Step {step}"
-                self.tabs.addTab(tab, name)
         v.addWidget(self.tabs, stretch=1)
+
+        # Initial tab set. Non-analysis panels show every cell (minus an autorun
+        # cell 0). The Analysis panel starts with ONLY the merged "Steps 1-3" tab
+        # until an analysis type is chosen from the dropdown.
+        if self.is_analysis:
+            self._populate_tabs(ANALYSIS_INITIAL_CELLS)
+        else:
+            all_idx = [c.index for c in self.runner.cells
+                       if not (autorun_cell0 and c.index == 0)]
+            self._populate_tabs(all_idx)
 
         # Auto-run cell 0 (imports/helpers) at load, without a tab.
         if autorun_cell0:
@@ -1483,6 +1948,81 @@ class ScriptPanel(QWidget):
             self.runner.preload_setup()
         self._refresh_head()
 
+    # ---- tab construction / mode switching -----------------------------
+    def _populate_tabs(self, cell_indices):
+        """(Re)build the QTabWidget to show exactly ``cell_indices`` (ordered).
+
+        Cells are wrapped in CellTab / CombinedTab (merge groups from MERGE_CELLS
+        are applied only when ALL their cells are in ``cell_indices``). Widgets
+        are cached by key so switching modes re-shows the SAME tab objects
+        (preserving their forms and the shared namespace).
+        """
+        want = list(cell_indices)
+        want_set = set(want)
+        merge_groups = MERGE_CELLS.get(os.path.basename(self.runner.path), [])
+        merged_index = {}            # cell_index -> (group, run_label)
+        for grp in merge_groups:
+            # Only merge if every cell of the group is visible in this mode.
+            if all(idx in want_set for idx, _ in grp):
+                for idx, run_label in grp:
+                    merged_index[idx] = (grp, run_label)
+
+        cells_by_index = {c.index: c for c in self.runner.cells}
+        # Detach current tabs (do NOT delete — cached widgets are reused).
+        while self.tabs.count():
+            self.tabs.removeTab(0)
+        self.cell_tabs = []
+        emitted_groups = set()
+        for cidx in want:
+            if cidx not in cells_by_index:
+                continue
+            cell = cells_by_index[cidx]
+            step = cidx + self._step_offset
+            if cidx in merged_index:
+                grp, _lbl = merged_index[cidx]
+                key = ("grp", id(grp))
+                if id(grp) in emitted_groups:
+                    continue
+                emitted_groups.add(id(grp))
+                if key not in self._tab_cache:
+                    sections = [
+                        (self.runner, cells_by_index[idx],
+                         idx + self._step_offset, run_label)
+                        for idx, run_label in grp
+                    ]
+                    tab = CombinedTab(sections)
+                    steps = [idx + self._step_offset for idx, _ in grp]
+                    titles = [cells_by_index[idx].title[:18] for idx, _ in grp]
+                    name = ("Steps " + "+".join(str(s) for s in steps)
+                            + ": " + " / ".join(titles))
+                    self._tab_cache[key] = (tab, name)
+                tab, name = self._tab_cache[key]
+            else:
+                key = ("cell", cidx)
+                if key not in self._tab_cache:
+                    tab = CellTab(self.runner, cell, step_no=step)
+                    title = cell.title[:28] if cell.title else ""
+                    name = f"Step {step}: {title}" if title else f"Step {step}"
+                    self._tab_cache[key] = (tab, name)
+                tab, name = self._tab_cache[key]
+            self.cell_tabs.append(tab)
+            self.tabs.addTab(tab, name)
+
+    def _on_mode_changed(self, _idx):
+        """Analysis-type dropdown handler: set ANALYSIS_TYPE + reveal its steps."""
+        mode = self.mode_combo.currentData()
+        if not mode:                              # "— choose —": merged Steps 1-3
+            self.runner.mode_override = None
+            self._populate_tabs(ANALYSIS_INITIAL_CELLS)
+            self._refresh_head()
+            return
+        # Set the mode in the namespace so the guarded #%% cells run their body,
+        # and mark it as a user override so the settings cell won't reset it.
+        self.runner.ns["ANALYSIS_TYPE"] = mode
+        self.runner.mode_override = mode
+        self._populate_tabs(list(ANALYSIS_MODES[mode]["cells"]))
+        self._refresh_head()
+
     def _refresh_head(self):
         if self.autorun_cell0:
             note = " — Step 0 (imports) auto-run at load"
@@ -1490,6 +2030,12 @@ class ScriptPanel(QWidget):
             note = " — packages + parameters preloaded at load"
         else:
             note = ""
+        if self.is_analysis and self.mode_combo is not None:
+            mode = self.mode_combo.currentData()
+            if not mode:
+                note += " — pick an analysis type to reveal the steps"
+            else:
+                note += f" — mode: {ANALYSIS_MODES[mode]['label']}"
         self._head.setText(
             f"<b>{os.path.basename(self.runner.path)}</b> "
             f"({len(self.cell_tabs)} steps){note}")
@@ -1509,6 +2055,11 @@ class ScriptPanel(QWidget):
             self._autorun_setup_cell()
         elif self.preload_setup:
             self.runner.preload_setup()
+        # Re-apply the chosen analysis mode (preload_setup reset it to default).
+        if self.is_analysis and self.mode_combo is not None:
+            mode = self.mode_combo.currentData()
+            if mode:
+                self.runner.ns["ANALYSIS_TYPE"] = mode
         for t in self.cell_tabs:
             # reset the tab's own status chip and, for a CombinedTab, each section
             for chip in [t] + list(getattr(t, "sub_tabs", [])):
@@ -1524,6 +2075,46 @@ class ScriptPanel(QWidget):
             self.cell_tabs[i].run()
         self.tabs.setCurrentIndex(cur)
 
+    def _all_celltabs(self):
+        """Flatten cell_tabs into the actual CellTab objects (CombinedTab holds
+        its sections in .sub_tabs)."""
+        out = []
+        for t in self.cell_tabs:
+            subs = getattr(t, "sub_tabs", None)
+            if subs:
+                out.extend(subs)
+            elif isinstance(t, CellTab):
+                out.append(t)
+        return out
+
+    def _all_cached_celltabs(self):
+        """Every CellTab ever built (shown or hidden), flattening CombinedTabs."""
+        out = []
+        for tab, _name in self._tab_cache.values():
+            subs = getattr(tab, "sub_tabs", None)
+            if subs:
+                out.extend(subs)
+            elif isinstance(tab, CellTab):
+                out.append(tab)
+        return out
+
+    def save_all_layouts(self):
+        """Persist every CellTab's current dock arrangement (into the map)."""
+        for t in self._all_cached_celltabs():
+            t.save_layout()
+
+    def _reset_layout(self):
+        """Forget the current tab's saved dock layout and restore defaults."""
+        cur = self.cell_tabs[self.tabs.currentIndex()]
+        targets = getattr(cur, "sub_tabs", None) or [cur]
+        for t in targets:
+            if isinstance(t, CellTab):
+                t.reset_layout()
+        QMessageBox.information(
+            self, "Layout reset",
+            "This step's saved panel layout was cleared. Reopen the GUI (or this "
+            "step) to see the default arrangement.")
+
 
 class MainWindow(QMainWindow):
     def __init__(self):
@@ -1531,10 +2122,12 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("sippylab — cell runner")
         self.resize(1300, 850)
         top = QTabWidget()
+        self._panels = []
         for label, path, autorun_cell0, preload_setup in SCRIPTS:
             if os.path.exists(path):
-                top.addTab(ScriptPanel(label, path, autorun_cell0,
-                                       preload_setup), label)
+                panel = ScriptPanel(label, path, autorun_cell0, preload_setup)
+                self._panels.append(panel)
+                top.addTab(panel, label)
             else:
                 ph = QLabel(f"Not found: {path}")
                 top.addTab(ph, label + " (missing)")
@@ -1550,6 +2143,13 @@ class MainWindow(QMainWindow):
         QuitGuard in some edge case, so call it on the concrete instance and fall
         back to a hard exit.
         """
+        # Persist each step's dock arrangement for next launch.
+        try:
+            for panel in self._panels:
+                panel.save_all_layouts()
+            save_layouts(ScriptPanel_LAYOUTS)
+        except Exception:
+            pass
         try:
             plt.close("all")
         except Exception:
@@ -1564,6 +2164,10 @@ class MainWindow(QMainWindow):
 
 def main():
     app = QApplication.instance() or QApplication(sys.argv)
+    # Bump the global app font ~+2pt for readability (tabs, labels, buttons).
+    _f = app.font()
+    _f.setPointSize(_f.pointSize() + 2)
+    app.setFont(_f)
     # Ensure closing the last window ends the app; the main window's closeEvent
     # reinforces this even when stray Qt preview windows linger.
     app.setQuitOnLastWindowClosed(True)

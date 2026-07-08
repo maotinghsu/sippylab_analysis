@@ -138,30 +138,98 @@ def save_figure_multi(fig, save_dir, save_name_base,
         fig.savefig(os.path.join(save_dir, f"{save_name_base}.svg"),
                     format='svg', transparent=True, dpi=png_dpi)   # <-- add dpi
     if save_png:
+        # White background (not transparent) so the saved PNG isn't see-through.
         fig.savefig(os.path.join(save_dir, f"{save_name_base}.png"),
-                    format='png', dpi=png_dpi, transparent=True)
+                    format='png', dpi=png_dpi, transparent=False,
+                    facecolor='white', edgecolor='none')
 
 
 # =========================================================
 # LICK DETECTION
 # =========================================================
-def detect_lick_events(lick_trace, fs, threshold=0.1, min_ili_sec=0.05):
-    lick_trace = np.asarray(lick_trace)
-    if lick_trace.size == 0:
+def detect_lick_events(lick_trace, fs, threshold=0.1, min_ili_sec=0.1,
+                       pre_min_v=None, pre_win_sec=(0.002, 0.015),
+                       slope_win_sec=None, slope_smooth_sec=0.003):
+    """Detect lick-onset samples: threshold up-crossings with a refractory.
+
+    Every rising crossing of ``threshold`` is a candidate; a crossing is kept only
+    if it is at least ``min_ili_sec`` after the last KEPT onset (the refractory /
+    minimum inter-lick interval, default 0.1 s).
+
+    **Pre-rise baseline guard (OFF by default; ``pre_min_v``).** A REAL lick rises
+    from a quiet baseline (~0 V), whereas a piezo RING re-crossing is preceded by
+    the NEGATIVE trough of the previous lobe. When ``pre_min_v`` is set (e.g.
+    ``-0.1``), a crossing is rejected if the MINIMUM voltage in the pre-window
+    ``[t-pre_win_sec[1], t-pre_win_sec[0]]`` (default 15..2 ms before) is below it.
+
+    **Positive-slope guard (OFF by default; ``slope_win_sec``).** A REAL lick is
+    RISING at its onset (positive slope), whereas grooming / movement artifact
+    crossings often occur on a FALLING part of a big messy oscillation. When
+    ``slope_win_sec`` is set (e.g. ``0.005``), the trace is lightly smoothed
+    (``slope_smooth_sec`` moving average, kills high-freq wobble) and a crossing is
+    rejected if the smoothed slope across ``±slope_win_sec`` around it is negative
+    (``< 0``) — i.e. the signal is trending DOWN there, so it isn't a clean lick
+    rise.
+
+    Both guards are used ONLY for spontaneous-lick detection
+    (:func:`spontaneous_lick_onsets`); tone-aligned lick detection leaves them off
+    (unchanged behavior). Onset indices are WaveSurfer samples.
+    """
+    lick_trace = np.asarray(lick_trace, dtype=float)
+    n = lick_trace.size
+    if n == 0:
         return np.array([], dtype=int)
     above = lick_trace >= threshold
     rising = np.where(np.diff(above.astype(int)) == 1)[0] + 1
     if len(rising) == 0:
         return np.array([], dtype=int)
+
+    # Pre-rise baseline guard (spontaneous only): reject crossings whose signal
+    # dipped below pre_min_v anywhere in the short pre-window (previous ring lobe's
+    # negative trough). A real lick sits near baseline throughout that window.
+    if pre_min_v is not None:
+        lo = int(round(pre_win_sec[0] * fs))       # nearest sample before (e.g. 2 ms)
+        hi = int(round(pre_win_sec[1] * fs))       # farthest (e.g. 15 ms)
+        kept_rising = []
+        for idx in rising:
+            a, b = idx - hi, idx - lo
+            if a < 0:
+                kept_rising.append(idx)            # no history -> can't be a ring
+            elif lick_trace[a:b].min() >= pre_min_v:
+                kept_rising.append(idx)            # baseline quiet -> real rise
+            # else: dipped below pre_min_v in the pre-window -> reject as ring
+        rising = np.asarray(kept_rising, dtype=int)
+        if len(rising) == 0:
+            return np.array([], dtype=int)
+
+    # Positive-slope guard (spontaneous only): reject crossings where the smoothed
+    # signal is trending DOWN (grooming / artifact downswing, not a lick rise).
+    if slope_win_sec is not None:
+        k = max(1, int(round(slope_smooth_sec * fs)))
+        if k > 1:                                   # light moving-average smooth
+            sm = np.convolve(lick_trace, np.ones(k) / k, mode="same")
+        else:
+            sm = lick_trace
+        w = max(1, int(round(slope_win_sec * fs)))
+        kept_rising = []
+        for idx in rising:
+            a, b = max(0, idx - w), min(n - 1, idx + w)
+            if sm[b] - sm[a] >= 0:                  # rising (or flat) -> keep
+                kept_rising.append(idx)
+            # else: falling across the onset -> reject as non-lick
+        rising = np.asarray(kept_rising, dtype=int)
+        if len(rising) == 0:
+            return np.array([], dtype=int)
+
     min_samples = int(min_ili_sec * fs)
-    keep = [rising[0]]
+    keep = [int(rising[0])]
     for idx in rising[1:]:
         if idx - keep[-1] >= min_samples:
-            keep.append(idx)
+            keep.append(int(idx))
     return np.array(keep, dtype=int)
 
 
-def get_first_lick_index(lick_trace, fs, threshold=0.1, min_ili_sec=0.05,
+def get_first_lick_index(lick_trace, fs, threshold=0.1, min_ili_sec=0.1,
                          tone_baseline_sec=1.0, response_window_sec=1.0):
     lick_trace = np.asarray(lick_trace)
     if lick_trace.size == 0:
@@ -175,7 +243,7 @@ def get_first_lick_index(lick_trace, fs, threshold=0.1, min_ili_sec=0.05,
 
 
 def first_lick_probability_psth(lick_trials, fs, threshold=0.1,
-                                min_ili_sec=0.05, tone_baseline_sec=1.0,
+                                min_ili_sec=0.1, tone_baseline_sec=1.0,
                                 response_window_sec=1.0,
                                 total_window_sec=(-1.0, 2.0), bin_ms=50):
     lick_trials = safe_array_list(lick_trials)
@@ -202,9 +270,10 @@ def first_lick_probability_psth(lick_trials, fs, threshold=0.1,
 
 
 def spontaneous_lick_onsets(lick_trace, sound_ws_indices, fs=20000,
-                            threshold=0.1, min_ili_sec=0.05,
+                            threshold=0.1, min_ili_sec=0.1,
                             tone_pre_sec=0.0, tone_post_sec=1.0,
-                            bout_gap_sec=0.5):
+                            bout_gap_sec=0.5, pre_min_v=-0.1,
+                            slope_win_sec=0.01):
     """First-lick of each SPONTANEOUS lick bout across a whole recording.
 
     Operates on the whole-sweep lick analog trace (``Sweep_ws_licks``, WaveSurfer
@@ -234,28 +303,39 @@ def spontaneous_lick_onsets(lick_trace, sound_ws_indices, fs=20000,
     -------
     list of int — WaveSurfer sample indices of spontaneous bout-onset licks.
     """
+    # Detect EVERY lick on the whole trace FIRST (threshold + refractory +
+    # spontaneous-only guards: reject ring re-crossings preceded by a negative
+    # trough (pre_min_v) and reject falling-slope crossings from grooming /
+    # artifact (slope_win_sec). Tone-aligned detection does NOT use these guards.
     events = detect_lick_events(np.asarray(lick_trace), fs=fs,
-                                threshold=threshold, min_ili_sec=min_ili_sec)
+                                threshold=threshold, min_ili_sec=min_ili_sec,
+                                pre_min_v=pre_min_v, slope_win_sec=slope_win_sec)
     if len(events) == 0:
         return []
-    # First lick of each bout (new bout after a quiet gap of bout_gap_sec).
-    gap = int(bout_gap_sec * fs)
-    bout_onsets = [int(events[0])]
-    for idx in events[1:]:
-        if idx - bout_onsets[-1] >= gap:
-            bout_onsets.append(int(idx))
-    # Drop bout-onsets inside any tone exclusion window.
+    # Exclude the individual licks inside a tone window BEFORE bout-grouping.
+    # Doing the exclusion first means a tone-evoked lick can't share a bout with
+    # a nearby spontaneous lick (or vice-versa) and drag it across the window
+    # boundary — the boundary artifact seen when grouping ran before exclusion.
     pre = tone_pre_sec * fs
     post = tone_post_sec * fs
     sounds = list(sound_ws_indices or [])
-    out = [idx for idx in bout_onsets
-           if all(not (s - pre <= idx <= s + post) for s in sounds)]
-    return out
+    spont = [int(idx) for idx in events
+             if all(not (s - pre <= idx <= s + post) for s in sounds)]
+    if not spont:
+        return []
+    # First lick of each bout among the SURVIVING (spontaneous) licks
+    # (new bout after a quiet gap of bout_gap_sec).
+    gap = int(bout_gap_sec * fs)
+    bout_onsets = [spont[0]]
+    for idx in spont[1:]:
+        if idx - bout_onsets[-1] >= gap:
+            bout_onsets.append(idx)
+    return bout_onsets
 
 
 def firstlick_aligned_vm(vm_trials, lick_trials, fs=20000,
                          tone_baseline_sec=1.0,
-                         lick_threshold=0.1, min_ili_sec=0.05,
+                         lick_threshold=0.1, min_ili_sec=0.1,
                          exclude_pre_sec=0.2,
                          window=(-0.5, 0.5), return_events=False,
                          lick_debounce_sec=0.1):
@@ -548,7 +628,7 @@ def dprime(hit_rate, fa_rate, n_go=None, n_nogo=None):
     return float(norm.ppf(h) - norm.ppf(f))
 
 
-def mean_response_time(lick_trials, fs, threshold=0.1, min_ili_sec=0.05,
+def mean_response_time(lick_trials, fs, threshold=0.1, min_ili_sec=0.1,
                        tone_baseline_sec=1.0, response_window_sec=1.0,
                        summary='mean'):
     """Mean (or median) first-lick latency from tone onset, in seconds,

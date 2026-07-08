@@ -16,11 +16,12 @@ from .ephys_processing import (remove_aps_and_interpolate, remove_aps_and_interp
                                F_I_Curved, AP_analyzer)
 from .behavior_alignment import (Datanormalizer, normalize_epoch_data, process_behavior_and_ephys,
                                  extract_trial_epochs, extract_whitenoise_epochs,
+                                 extract_passive_epochs, extract_chord_epochs,
                                  align_to_first_response_lick, align_gostate_behavior)
 from .dlc_kinematics import (compute_whisker_kinematics, compute_bodypart_kinematics,
                              compute_pupil_diameter,
                              detect_movement_onsets, filter_spontaneous_movements,
-                             filter_events_near_licks,
+                             filter_events_near_licks, filter_onsets_clean_baseline,
                              PUPIL_PARTS, PUPIL_CLOSE_P, PUPIL_MIN_OPEN_POINTS,
                              PUPIL_CLOSE_MIN_FRAMES)
 from .pupil_face_analysis import (pupil_tone_aligned_epochs,

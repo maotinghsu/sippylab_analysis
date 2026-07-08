@@ -243,3 +243,34 @@ def filter_events_near_licks(event_ws_indices, lick_ws_indices, ws_fs=WS_FS,
         if (near and mode == 'keep') or (not near and mode == 'exclude'):
             out.append(int(e))
     return out
+
+
+def filter_onsets_clean_baseline(onset_ws_indices, baseline_window=(-1.0, -0.5),
+                                 ws_fs=WS_FS):
+    """Drop onsets whose pre-onset BASELINE window contains another onset.
+
+    For a Vm@onset analysis that baselines each epoch to a pre-onset window
+    (e.g. ``-1.0..-0.5`` s, matching the spontaneous-lick baseline), that window
+    must be a QUIET reference. If a SECOND onset (of the same signal) falls inside
+    it, the baseline is contaminated by that other event's response. This keeps
+    only onsets whose baseline window ``[t + baseline_window[0],
+    t + baseline_window[1]]`` contains NO other onset from the same list.
+
+    All indices are WaveSurfer samples (same clock). ``baseline_window`` is in
+    seconds relative to the onset (negative = before). Returns the kept subset.
+    """
+    _on = [] if onset_ws_indices is None else [float(o) for o in onset_ws_indices]
+    if len(_on) <= 1:
+        return [int(o) for o in _on]
+    b0 = baseline_window[0] * ws_fs
+    b1 = baseline_window[1] * ws_fs
+    lo, hi = min(b0, b1), max(b0, b1)
+    kept = []
+    for o in _on:
+        # window in absolute samples for THIS onset
+        w_start, w_end = o + lo, o + hi
+        contaminated = any(other is not o and w_start <= other <= w_end
+                           for other in _on)
+        if not contaminated:
+            kept.append(int(o))
+    return kept

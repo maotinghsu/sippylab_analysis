@@ -24,6 +24,8 @@ from PyQt5.QtWidgets import QApplication, QFileDialog
 
 from sippylab_analysis.config import *
 from sippylab_analysis.io_utils import merge_h5_files, normalize_bonsai_dataframe
+from sippylab_analysis.behavior_alignment import (
+    extract_whitenoise_epochs, extract_chord_epochs)
 from sippylab_analysis.ephys_processing import find_ap_peaks
 from sippylab_analysis.behavior_alignment import extract_trial_epochs, Datanormalizer
 from sippylab_analysis.plotting import classify_expertise
@@ -52,6 +54,8 @@ from sippylab_analysis.analysis_plotting import (
     plot_two_panel_heatmap,          # Section 3.2 independent two-panel heatmaps
     plot_trace_compare_panel,        # Section 3.2 movement/Vm@onset panels
     plot_analysis_pipeline,          # pipeline-documentation flowchart
+    plot_passive_level_panels,       # Whitenoise/Chords ΔVm-by-level panels
+    plot_passive_level_heatmaps,     # Whitenoise/Chords per-cell heatmaps
 )
 
 
@@ -83,7 +87,18 @@ if not base_savedir:
 else:
     print(f"Saving analysis output to: {base_savedir}")
 
-analysis_folder = os.path.join(base_savedir, "GoNoGo_ExpertNaive_Analysis")
+# Which analysis to run: 'gonogo' (behavioral Go/NoGo — the full pipeline,
+# Sections 1-4), 'whitenoise', or 'chords' (PASSIVE sweeps — ΔVm-by-level panels
+# + per-cell heatmaps only; no behavior/lick/DLC). The GUI's Step-1 dropdown sets
+# this in the namespace; running the raw script uses the default here.
+ANALYSIS_TYPE = 'gonogo'
+
+_ANALYSIS_FOLDER_NAME = {
+    'gonogo':     'GoNoGo_ExpertNaive_Analysis',
+    'whitenoise': 'Whitenoise_Passive_Analysis',
+    'chords':     'Chords_Passive_Analysis',
+}.get(ANALYSIS_TYPE, 'GoNoGo_ExpertNaive_Analysis')
+analysis_folder = os.path.join(base_savedir, _ANALYSIS_FOLDER_NAME)
 os.makedirs(analysis_folder, exist_ok=True)
 
 ws_fs             = 20000
@@ -92,7 +107,8 @@ recording         = 2.0
 baseline_sec      = 1.0
 recording_sec     = 2.0
 lick_threshold    = 0.2
-min_ili_sec       = 0.05
+min_ili_sec       = 0.1    # lick refractory / dead-time (s): 100 ms swallows the
+                          # piezo ring-down so one lick counts once at its rise
 min_trials_per_cell = 5
 
 vm_xlim   = (-0.2, 1.0)
@@ -100,6 +116,457 @@ vm_ylim   = (-5,  10)
 lick_ylim = (0,   0.2)
 ap_ylim   = None
 heatmap_vlim = (-15, 15)   # color scale for the per-cell Vm heatmaps (ΔVm, mV)
+
+# --- Passive Whitenoise / Chords settings (used only when ANALYSIS_TYPE is
+# 'whitenoise' or 'chords'). Windows are SHORTER than the GoNoGo task: a brief
+# pre-stimulus baseline + a post-stimulus response window, stimulus at t=0.
+passive_baseline_sec = 0.2     # pre-stimulus window (s) sliced before each sound
+passive_record_sec   = 0.3     # post-stimulus window (s) sliced after each sound
+passive_stim_dur_sec = 0.1     # shaded stimulus duration on the panels (s)
+passive_xlim  = (-0.2, 0.3)    # x-window for the passive ΔVm panels/heatmaps (s)
+passive_ylim  = (-10, 45)      # ΔVm y-range (mV) for the passive trace panels
+passive_heatmap_vlim = (-15, 15)   # color scale for the passive per-cell heatmaps
+# Passive MOVEMENT (DLC) settings — used by the Whitenoise/Chords movement cells.
+# MOVEMENT_ONSET_Z / MOVEMENT_BASELINE_WIN are also (re)defined in Section 3.1;
+# the settings-cell copies ensure they exist in passive mode, where the Section-3
+# cells don't run.
+MOVEMENT_ONSET_Z = 3.0
+# Per-epoch pre-onset baseline window (s) for the Vm@movement-onset ΔVm — same
+# -1.0..-0.5 s convention as the spontaneous-lick analysis.
+MOVEMENT_BASELINE_WIN = (-1.0, -0.5)
+# Root holding <mouse>_GoodTracking/ DLC good-tracking .h5 files. Same default as
+# Section 3.1's DLC_GOODTRACK_ROOT; editable in the GUI settings step. Kept on ONE
+# line so the GUI's default-scanner captures the full path (a multi-line implicit
+# string concat is only partially read and would break the GUI-editable field).
+DLC_GOODTRACK_ROOT = r"\\research-cifs.nyumc.org\Research\sippylab\sippyt01labspace\Individual Folders\Mao-Ting\Go_NoGo\Metadata\NoTreatment"
+# NOTE: the representative-cell selectors are NOT here — each passive
+# representative step owns its own (wn_rep_* on the Whitenoise representative
+# step, ch_rep_* on the Chords representative step) so you pick the cell to
+# inspect ON that step, not in settings. See the representative cells below.
+
+
+# Shared builder for the passive (Whitenoise / Chords) analyses. Defined here in
+# the settings cell so BOTH passive cells can use it (each passive #%% cell runs
+# on its own in the GUI; a helper defined in another analysis cell would be
+# missing in passive mode). Passive sweeps carry NO behavioral outcome / lick /
+# DLC — just a Vm response per stimulus LEVEL. For each cell we slice Vm epochs
+# around every stimulus into its level bucket, then (a) POOL all trials across
+# cells per level (ΔVm trace panels) and (b) keep one per-cell MEAN trace per
+# level (heatmaps). Cell type is read from the sweep row (same as Section 1).
+def _build_passive_dataset(sweep_type, extract_fn, level_labels,
+                           cell_type=None):
+    """Build passive per-level Vm epochs from all sweeps of ``sweep_type``.
+
+    Pass ``cell_type`` to restrict to one Cell_type (for the per-cell-type group
+    figures); None includes every cell type.
+
+    Returns ``(level_trials, level_cell_means, cell_types, n_cells)``:
+      level_trials     — {label: [trial arrays pooled across cells]}
+      level_cell_means — {label: [one MEAN trace per cell that had trials]}
+                          -> this is the GROUP unit: mean±SEM ACROSS these is the
+                          corrected (across-cell) SEM.
+      cell_types       — sorted unique Cell_type strings seen
+      n_cells          — number of cells contributing >=1 epoch to any level
+    """
+    from sippylab_analysis.ephys_processing import remove_aps_and_interpolate
+    _pdata = final_master_dataset.loc[
+        final_master_dataset['Sweep_type'] == sweep_type].reset_index(drop=True)
+    _pdata = apply_exclusions(_pdata, label=f'Passive {sweep_type}')
+    if cell_type is not None:
+        _pdata = _pdata[_pdata['Cell_type'].astype(str).str.strip()
+                        == str(cell_type).strip()].reset_index(drop=True)
+    level_trials = {lbl: [] for lbl in level_labels}
+    level_cell_means = {lbl: [] for lbl in level_labels}
+    cell_types = set()
+    contributing = set()
+
+    for _mouse in _pdata['Mouse_ID'].dropna().unique():
+        _m_data = _pdata.loc[_pdata['Mouse_ID'] == _mouse].reset_index(drop=True)
+        for _cc in _m_data['Cell_counter'].dropna().unique():
+            _c_data = _m_data.loc[_m_data['Cell_counter'] == _cc].reset_index(drop=True)
+            if _c_data.empty:
+                continue
+            _ctype = _c_data.iloc[0].get('Cell_type')
+            # Accumulate this cell's epochs per level (across its sweeps).
+            _cell_by_level = {lbl: [] for lbl in level_labels}
+            for _sw in _c_data['Sweep_counter'].dropna().unique():
+                _s_data = _c_data.loc[_c_data['Sweep_counter'] == _sw].reset_index(drop=True)
+                if _s_data.empty:
+                    continue
+                _row = _s_data.iloc[0]
+                _tt = _row.get('Trimmed_time')
+                _vm = _row.get('Sweep_ws_Vm')
+                _lfp = _row.get('Sweep_ws_LFP')
+                if _tt is None or _vm is None:
+                    continue
+                # AP-clean the whole Vm trace ONCE (spikes removed + interpolated),
+                # exactly like Section 2.2, so per-cell means + the SEM band are
+                # spike-free (raw APs otherwise inflate both).
+                _vm_clean = remove_aps_and_interpolate(
+                    np.asarray(_vm, dtype=float), sampling_rate=ws_fs,
+                    cell_type=str(_ctype or ''))[0]
+                _ws_data = {'Vm': _vm_clean}
+                if isinstance(_lfp, (list, np.ndarray)):
+                    _ws_data['LFP'] = _lfp
+                _bon = _row.get('Bonsai_StateTransitions')
+                if _bon is None:
+                    continue
+                _bon_pd = normalize_bonsai_dataframe(_bon[0])
+                if 'Sound' not in _bon_pd.columns:
+                    continue
+                _eps = extract_fn(
+                    ws_data=_ws_data, timeframe=[_tt[0], _tt[1]],
+                    result_dict=_bon_pd, sampling_rate=ws_fs,
+                    baseline=passive_baseline_sec, record=passive_record_sec)
+                for _lbl in level_labels:
+                    _vm_eps = _eps.get(_lbl, {}).get('vm', []) if _lbl in _eps else []
+                    for _e in _vm_eps:
+                        _cell_by_level[_lbl].append(np.asarray(_e, dtype=float))
+            # Fold this cell's epochs into the pooled + per-cell-mean stores.
+            # min_trials_per_cell: a cell contributes to a LEVEL's group mean only
+            # if it has >= that many trials AT THAT LEVEL (same rule as GoNoGo).
+            _has_any = False
+            for _lbl in level_labels:
+                _trials = _cell_by_level[_lbl]
+                if len(_trials) < min_trials_per_cell:
+                    continue
+                _has_any = True
+                level_trials[_lbl].extend(_trials)
+                level_cell_means[_lbl].append(np.nanmean(np.vstack(_trials), axis=0))
+            if _has_any:
+                contributing.add((str(_mouse), int(_cc)))
+                if _ctype:
+                    cell_types.add(str(_ctype).strip())
+
+    return (level_trials, level_cell_means,
+            sorted(cell_types), len(contributing))
+
+
+def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
+                               onset_z=None, mov_ylim=None, vm_ylim=None,
+                               mov_xlim=(-0.2, 0.5), vm_xlim=(-0.2, 0.5)):
+    """Passive movement analysis (DLC) for Whitenoise / Chords sweeps.
+
+    ``onset_z`` — spontaneous movement-onset z threshold (Family B). Defaults to
+    ``MOVEMENT_ONSET_Z``; the movement steps pass their own editable value.
+    ``mov_ylim`` / ``mov_xlim`` — y/x-limits for the Family A movement-by-level
+    panels. ``vm_ylim`` / ``vm_xlim`` — y/x-limits for the Family B ΔVm@onset
+    panels. All editable on the movement step (like GoNoGo Section 3.2).
+
+    Mirrors Sections 3.1 (build) + 3.2 (viz) but for PASSIVE sweeps and grouped by
+    STIMULUS LEVEL instead of GoNoGo outcome. Self-contained (imports its own DLC
+    deps) so it works in passive mode where the Section-3 cells don't run.
+
+    Two families, matching 3.2:
+      Family A — tone/stimulus-aligned movement (Pupil ΔZ / Whisker / Face),
+                 mean±SEM across CELLS, one trace per stimulus level.
+      Family B — ΔVm around spontaneous movement onsets (z = MOVEMENT_ONSET_Z,
+                 tone-excluded), D1 vs D2 across cells + per-cell heatmap.
+
+    ``level_id_map``: {Sound ID -> level label} for this sweep type
+    (config.DB_MAP or config.CHORD_MAP). ``savedir``: output folder.
+    """
+    import glob as _g
+    from sippylab_analysis import (DLCQCRunner, signal_epochs_by_outcome,
+                                   vm_around_onsets, spontaneous_movement_events,
+                                   directional_pupil_onsets, analyze_dlc_sweep,
+                                   pick_cam0_video, filter_onsets_clean_baseline)
+    from sippylab_analysis.ephys_processing import remove_aps_and_interpolate
+    _video_cols = [c for c in final_master_dataset.columns if 'video' in c.lower()]
+
+    _onset_z = float(onset_z) if onset_z is not None else float(MOVEMENT_ONSET_Z)
+    _pdata = final_master_dataset.loc[
+        final_master_dataset['Sweep_type'] == sweep_type].reset_index(drop=True)
+    _pdata = apply_exclusions(_pdata, label=f'Passive movement {sweep_type}')
+    if _pdata.empty:
+        print(f"  [{sweep_type} movement] no {sweep_type} sweeps in dataset — skip")
+        return
+    print(f"  [{sweep_type} movement] DLC root: {DLC_GOODTRACK_ROOT}")
+
+    _OTHER = [s for s in ('GoNoGo', 'Whitenoise', 'Chords') if s != sweep_type]
+
+    def _find_h5(mouse, cell):
+        """Locate <mouse>_GoodTracking/<mouse>_cell<N>_<sweep_type>_*.h5.
+
+        Same rule as Section 3.1's _find_dlc_h5: prefer the exact sweep-type
+        token; else a legacy (no sweep-type) file; NEVER a different sweep's file.
+        """
+        folder = os.path.join(DLC_GOODTRACK_ROOT, f"{mouse}_GoodTracking")
+        if not os.path.isdir(folder):
+            return None, f"no folder {os.path.basename(folder)}"
+        cand = _g.glob(os.path.join(
+            folder, f"{mouse}_cell{int(cell)}_{sweep_type}_*.h5"))
+        if cand:
+            return cand[0], "ok"
+        allc = _g.glob(os.path.join(folder, f"{mouse}_cell{int(cell)}_*.h5"))
+        if not allc:
+            return None, f"no {mouse}_cell{int(cell)}_*.h5 in folder"
+        legacy = [c for c in allc
+                  if not any(f"_{s}_" in os.path.basename(c) for s in _OTHER)]
+        if legacy:
+            return legacy[0], "legacy (no sweep token)"
+        return None, (f"only other-sweep files found "
+                      f"({[os.path.basename(x) for x in allc]})")
+
+    _n_found = _n_ok = 0
+
+    # Ask-once QC gate (same as Section 3.1): asks "Preview cell N?" once per cell;
+    # YES shows the 3-panel pupil/face/whisker QC (with stimulus overlays), NO
+    # silences further asks for the session. Analysis runs regardless. None if
+    # pyqtgraph is unavailable (headless).
+    _qc = DLCQCRunner() if DLCQCRunner is not None else None
+
+    # Per-signal, per-level tone-aligned movement pooled to one MEAN trace/cell.
+    _sig_cols = {'Pupil': 'Z-score_DiameterChange_signed',
+                 'Whisker': 'Z-score_Distance', 'Face': 'Z-score_Distance'}
+    _sig_df = {'Pupil': 'pupil_df', 'Whisker': 'whisker_df', 'Face': 'face_df'}
+    famA = {sig: {lbl: [] for lbl in level_labels} for sig in _sig_cols}
+    # Family B: Vm@onset ΔVm per cell, keyed (signal -> [ (ctype, mean_trace) ]).
+    _FAMB_SIGS = ('PupilDilation', 'PupilConstriction', 'Whisker', 'Face')
+    famB = {s: [] for s in _FAMB_SIGS}
+
+    # The slice window around each event must COVER whatever xlim the user asked
+    # for, otherwise the trace looks "cut" (data doesn't reach the panel edges).
+    # Derive it from the widest requested view across both families (with a small
+    # margin), so setting a wider xlim automatically extracts more trace.
+    _xlims = [x for x in (mov_xlim, vm_xlim) if x]
+    _lo = min((float(x[0]) for x in _xlims), default=-0.2)
+    _hi = max((float(x[1]) for x in _xlims), default=0.5)
+    _mov_baseline = max(0.2, -_lo)   # seconds sliced BEFORE each event
+    _mov_record = max(0.5, _hi)      # seconds sliced AFTER each event
+    # Family B ΔVm baselines to a -1.0..-0.5 s PRE-ONSET window (same as the
+    # spontaneous-lick analysis), so its clip must reach >= 1.0 s before the
+    # onset regardless of the view xlim. Its own pre window is used for BOTH the
+    # slice and the plot time-axis so the two stay consistent.
+    _famB_baseline = max(_mov_baseline, 1.0)
+    for _m in _pdata['Mouse_ID'].dropna().unique():
+        for _c in _pdata.loc[_pdata['Mouse_ID'] == _m,
+                             'Cell_counter'].dropna().unique():
+            _h5, _why = _find_h5(str(_m), int(_c))
+            if not _h5:
+                print(f"  [{sweep_type} movement] {_m} cell {int(_c)}: "
+                      f"no tracking ({_why})")
+                continue
+            _n_found += 1
+            print(f"  [{sweep_type} movement] {_m} cell {int(_c)}: "
+                  f"{os.path.basename(_h5)}")
+            _sw = _pdata[(_pdata['Mouse_ID'] == _m)
+                         & (_pdata['Cell_counter'] == _c)].iloc[0]
+            _bon_raw = _sw.get('Bonsai_StateTransitions')
+            if _bon_raw is None:
+                print(f"      skip: no Bonsai_StateTransitions")
+                continue
+            _bon = normalize_bonsai_dataframe(_bon_raw[0])
+            if 'Sound' not in _bon.columns:
+                print(f"      skip: no 'Sound' column in Bonsai")
+                continue
+            _ctype = str(_sw.get('Cell_type', '')).strip()
+            # Passive stimulus events (Wavesurfer samples) + their level labels.
+            _ev = _bon.dropna(subset=['Wavesurfer', 'Sound'])
+            _ev_ws = _ev['Wavesurfer'].astype(float).tolist()
+            _ev_lbl = [level_id_map.get(int(s)) for s in _ev['Sound']]
+            _sound_ws = [w for w, l in zip(_ev_ws, _ev_lbl) if l is not None]
+            # True per-event CAMERA frames (video-aligned) so QC overlays sit on
+            # the same clock as the movement traces + video (WS clock is offset).
+            _sound_cam = None
+            if 'cam0_index' in _ev.columns:
+                _valid = _ev['Sound'].map(
+                    lambda s: level_id_map.get(int(s)) is not None)
+                _sound_cam = (_ev.loc[_valid, 'cam0_index']
+                              .dropna().astype(float).values.tolist())
+            # Behavior overlay for the QC (include cam0_index so events align to
+            # the camera clock, mirroring Section 3.1). Drop non-trial rows.
+            _drop_states = {'Lick', 'ManualReward', 'ITIProlonged',
+                            'Joystick', 'Annotation'}
+            _qc_cols = (['Wavesurfer', 'cam0_index', 'state_id']
+                        if 'cam0_index' in _bon.columns
+                        else ['Wavesurfer', 'state_id'])
+            _beh_df = None
+            if 'state_id' in _bon.columns:
+                _beh_df = _bon[_qc_cols].dropna(subset=['Wavesurfer'])
+                _beh_df = _beh_df[~_beh_df['state_id'].isin(_drop_states)]
+            # Resolve this sweep's cam0 video, matched to the DLC h5 stem so the
+            # video panel shows the EXACT sweep's recording (same as Section 3.1).
+            _dlc_stem = os.path.splitext(os.path.basename(_h5))[0]
+            _vname = _sw.get('Video_name')
+            if _vname is None:
+                for _vc in _video_cols:
+                    if _vc in _sw and _sw.get(_vc) is not None:
+                        _vname = _sw.get(_vc); break
+            try:
+                _cam0_video = pick_cam0_video(_vname, prefer_stem=_dlc_stem)
+            except Exception:
+                _cam0_video = None
+            if _cam0_video and not os.path.exists(_cam0_video):
+                print(f"      cam0 video not on disk: {_cam0_video}")
+                _cam0_video = None
+            elif _cam0_video:
+                print(f"      QC video -> {os.path.basename(_cam0_video)}")
+            else:
+                print(f"      no cam0 video resolved; QC uses 3-panel layout")
+            try:
+                _df_dlc = pd.read_hdf(_h5)
+                if _qc is not None:
+                    # Ask-once QC (Preview cell N?) then analyze; NO silences asks.
+                    # Same call shape as Section 3.1 -> video + tracking + overlays.
+                    _res = _qc.analyze(_df_dlc, _sound_ws,
+                                       behavior_df=_beh_df,
+                                       cell_id=f"{_m} cell {int(_c)} ({sweep_type})",
+                                       video_path=_cam0_video,
+                                       tone_cam_frames=_sound_cam)
+                else:
+                    _res = analyze_dlc_sweep(_df_dlc, _sound_ws)
+            except Exception as _e:
+                print(f"  [{sweep_type} movement] {_m} c{_c}: DLC failed ({_e})")
+                continue
+
+            # ---- Family A: movement sliced around each stimulus, by level ----
+            for _sig, _col in _sig_cols.items():
+                _mdf = _res.get(_sig_df[_sig])
+                if _mdf is None or _col not in _mdf.columns:
+                    continue
+                _trace = _mdf[_col].to_numpy(dtype=float)
+                # camera-clock trace; place each stimulus via its cam0 frame if
+                # present, else naive ws->cam. Slice ±window in CAMERA frames.
+                _by_level = {lbl: [] for lbl in level_labels}
+                _cam = (_ev['cam0_index'].astype(float).tolist()
+                        if 'cam0_index' in _ev.columns else None)
+                for _i, (_w, _lbl) in enumerate(zip(_ev_ws, _ev_lbl)):
+                    if _lbl is None:
+                        continue
+                    _f = (_cam[_i] if _cam is not None
+                          else _w / (ws_fs / CAM0_FS))
+                    _f0 = int(_f - _mov_baseline * CAM0_FS)
+                    _f1 = int(_f + _mov_record * CAM0_FS) + 1
+                    if _f0 < 0 or _f1 > len(_trace):
+                        continue
+                    _seg = _trace[_f0:_f1]
+                    _base = np.nanmean(_seg[:int(_mov_baseline * CAM0_FS)])
+                    _by_level[_lbl].append(_seg - _base)
+                for _lbl in level_labels:
+                    # min_trials: a cell contributes to a level only with enough
+                    # stimulus repeats at that level (same rule as GoNoGo).
+                    if len(_by_level[_lbl]) >= min_trials_per_cell:
+                        famA[_sig][_lbl].append(
+                            (_ctype, np.nanmean(np.vstack(_by_level[_lbl]), axis=0)))
+
+            # ---- Family B: ΔVm around spontaneous movement onsets ----
+            _vm_raw = _sw.get('Sweep_ws_Vm')
+            if _vm_raw is None:
+                continue
+            _vm_clean = remove_aps_and_interpolate(
+                np.asarray(_vm_raw, dtype=float), sampling_rate=ws_fs,
+                cell_type=_ctype)[0]
+            _vm_base = float(np.nanmean(_vm_clean))
+            try:
+                _pdir = directional_pupil_onsets(
+                    _res['pupil_df'], _sound_ws, threshold=_onset_z,
+                    cam_fs=CAM0_FS, ws_fs=ws_fs, offset=0.0)
+                _, _, _wh = spontaneous_movement_events(
+                    _df_dlc, 'Whisker_1', _sound_ws, threshold=_onset_z,
+                    cam_fs=CAM0_FS, ws_fs=ws_fs, offset=0.0)
+                _, _, _fa = spontaneous_movement_events(
+                    _df_dlc, 'face_2', _sound_ws, threshold=_onset_z,
+                    cam_fs=CAM0_FS, ws_fs=ws_fs, offset=0.0)
+            except Exception as _e:
+                print(f"  [{sweep_type} movement] {_m} c{_c}: onset detect "
+                      f"failed ({_e})")
+                continue
+            _onsets = {'PupilDilation': _pdir['dilation_ws_indices'],
+                       'PupilConstriction': _pdir['constriction_ws_indices'],
+                       'Whisker': _wh, 'Face': _fa}
+            # Drop onsets whose -1..-0.5 s baseline window contains ANOTHER onset
+            # of the SAME signal (contaminates the per-epoch pre-onset baseline).
+            for _sk in list(_onsets):
+                _onsets[_sk] = filter_onsets_clean_baseline(
+                    _onsets[_sk], baseline_window=MOVEMENT_BASELINE_WIN,
+                    ws_fs=ws_fs)
+            for _s, _on in _onsets.items():
+                # ΔVm baselined PER EPOCH to the -1.0..-0.5 s pre-onset window
+                # (MOVEMENT_BASELINE_WIN), same as GoNoGo Section 3.1 + the lick
+                # analysis. _famB_baseline (>=1.0 s) makes the clip reach back far
+                # enough for that window.
+                _eps = vm_around_onsets(_vm_clean, _on,
+                                        baseline_sec=_famB_baseline,
+                                        record_sec=_mov_record, ws_fs=ws_fs,
+                                        delta=True,
+                                        baseline_window=MOVEMENT_BASELINE_WIN)
+                # min_trials: need enough onset events for this signal to count.
+                if len(_eps) >= min_trials_per_cell:
+                    famB[_s].append(
+                        (_ctype, np.nanmean(np.vstack(
+                            [np.asarray(e, float) for e in _eps]), axis=0)))
+            _n_ok += 1
+
+    # Summary so "nothing appeared" is never a mystery.
+    _famA_cells = sum(len(famA[s][l]) for s in _sig_cols for l in level_labels)
+    _famB_cells = sum(len(v) for v in famB.values())
+    print(f"  [{sweep_type} movement] tracking found for {_n_found} cell(s), "
+          f"analyzed {_n_ok}; Family A traces={_famA_cells}, "
+          f"Family B traces={_famB_cells}")
+    if _n_found == 0:
+        print(f"  [{sweep_type} movement] NO tracking files matched "
+              f"'<mouse>_cell<N>_{sweep_type}_*.h5' under {DLC_GOODTRACK_ROOT}. "
+              f"Check DLC_GOODTRACK_ROOT (settings step) and the sweep-type token "
+              f"in the filenames.")
+
+    # Cell types seen across BOTH families, in a stable order (D1/D2/CIN first).
+    _seen_ct = set()
+    for _sig in _sig_cols:
+        for _lbl in level_labels:
+            _seen_ct.update(ct for ct, _t in famA[_sig][_lbl])
+    for _s in _FAMB_SIGS:
+        _seen_ct.update(ct for ct, _t in famB[_s])
+    _order = ['D1', 'D2', 'CIN']
+    _ctypes = [c for c in _order if c in _seen_ct] + \
+              sorted(c for c in _seen_ct if c and c not in _order)
+
+    # ---- Family A figures: SEPARATED BY CELL TYPE (like GoNoGo Section 2/3.2) ----
+    # For each cell type -> one figure per signal (Pupil/Whisker/Face), mean±SEM
+    # ACROSS that type's cells, by stimulus level. Output under savedir/<ctype>/.
+    for _ct in _ctypes:
+        _ct_dir = os.path.join(savedir, str(_ct))
+        for _sig in _sig_cols:
+            _level_means = {lbl: [t for ct, t in famA[_sig][lbl] if ct == _ct]
+                            for lbl in level_labels}
+            if not any(_level_means[l] for l in level_labels):
+                continue
+            os.makedirs(_ct_dir, exist_ok=True)
+            plot_passive_level_panels(
+                _level_means, level_labels, fs=CAM0_FS,
+                baseline_sec=_mov_baseline, record_sec=_mov_record,
+                stim_dur_sec=passive_stim_dur_sec, xlim=mov_xlim,
+                ylim=mov_ylim,
+                ylabel=f'{_sig} (z)', unit='cell',
+                title=f'{sweep_type} ({_ct}) — {_sig} movement by level '
+                      f'(mean±SEM across cells)',
+                save_dir=_ct_dir,
+                save_name_base=f'{sweep_type}_{_ct}_{_sig}_movement_by_level',
+                preview=preview_figures, **SAVE_KW)
+
+    # ---- Family B figures: SEPARATED BY CELL TYPE ----
+    # For each cell type -> one figure per movement signal, ΔVm @ onset mean±SEM
+    # ACROSS that type's cells. Output under savedir/<ctype>/.
+    for _ct in _ctypes:
+        _ct_dir = os.path.join(savedir, str(_ct))
+        for _s in _FAMB_SIGS:
+            _traces = [t for ct, t in famB[_s] if ct == _ct]
+            if not _traces:
+                continue
+            os.makedirs(_ct_dir, exist_ok=True)
+            plot_passive_level_panels(
+                {_ct: _traces}, [_ct], fs=ws_fs,
+                baseline_sec=_famB_baseline, record_sec=_mov_record,
+                stim_dur_sec=0.0, xlim=vm_xlim,
+                ylim=vm_ylim,
+                ylabel='ΔVm (mV)', unit='cell',
+                title=f'{sweep_type} ({_ct}) — ΔVm @ {_s} onset '
+                      f'(mean±SEM across cells)',
+                save_dir=_ct_dir,
+                save_name_base=f'{sweep_type}_{_ct}_Vm_at_{_s}_onset',
+                preview=preview_figures, **SAVE_KW)
+    print(f"✅ {sweep_type} movement analysis (per cell type) saved to: {savedir}")
+
 
 save_answer  = input("Save figures? (YES/NO): ").strip().upper()
 save_figures = (save_answer == 'YES')
@@ -349,11 +816,23 @@ COMPARISONS = [
 
 # =========================================================
 # SECTION 1 — BUILD POOLED CELL-LEVEL DATASET  (GoNoGo)
+# In PASSIVE modes (ANALYSIS_TYPE = 'whitenoise' / 'chords') this cell does NOT
+# pool GoNoGo trials — those sweeps aren't present / aren't the analysis. Instead
+# it derives the available cell types from the passive sweeps so the same
+# cell-type prompt + `cell_types_final` drive the passive group analysis. The
+# GoNoGo pooling below is gated on ANALYSIS_TYPE == 'gonogo': in passive mode
+# `go_data` is empty so the heavy loop is a no-op and `dataset_cells` is empty.
 # =========================================================
 #%%
+_gonogo_mode = (ANALYSIS_TYPE == 'gonogo')
+_passive_sweep_type = {'whitenoise': 'Whitenoise',
+                       'chords': 'Chords'}.get(ANALYSIS_TYPE)
+
 go_data = final_master_dataset.loc[
     final_master_dataset['Sweep_type'] == 'GoNoGo'
 ].reset_index(drop=True)
+if not _gonogo_mode:
+    go_data = go_data.iloc[0:0]          # passive: skip GoNoGo pooling entirely
 go_data = apply_exclusions(go_data, label='Section 1: GoNoGo pooled')
 
 cell_rows = []
@@ -494,8 +973,21 @@ dataset_cells = pd.DataFrame(cell_rows)
 dataset_cells = apply_exclusions(dataset_cells, label='Section 1: dataset_cells')
 print(f"Built pooled cell-level dataset: {len(dataset_cells)} cells")
 
-available_cell_types = sorted(
-    dataset_cells['Cell_type'].dropna().unique().tolist())
+if _gonogo_mode:
+    available_cell_types = sorted(
+        dataset_cells['Cell_type'].dropna().unique().tolist())
+else:
+    # PASSIVE: derive cell types from the passive sweeps (dataset_cells is empty
+    # in this mode). Honors the manual exclusion filter so the offered types
+    # match what the passive group analysis will actually plot.
+    _passive_all = final_master_dataset.loc[
+        final_master_dataset['Sweep_type'] == _passive_sweep_type
+    ].reset_index(drop=True)
+    _passive_all = apply_exclusions(_passive_all, label='Section 1: passive types')
+    available_cell_types = sorted(
+        _passive_all['Cell_type'].dropna().astype(str).str.strip().unique().tolist())
+    print(f"PASSIVE mode ({ANALYSIS_TYPE}): cell types from "
+          f"{_passive_sweep_type} sweeps")
 print("Available cell types:", available_cell_types)
 
 user_celltype = input(
@@ -1105,6 +1597,7 @@ from sippylab_analysis import (DLCQCRunner, pick_cam0_video,
                                signal_epochs_by_outcome, vm_around_onsets,
                                spontaneous_pupil_events, spontaneous_movement_events,
                                directional_pupil_onsets, filter_events_near_licks,
+                               filter_onsets_clean_baseline,
                                first_lick_times_by_outcome)
 from sippylab_analysis.ephys_processing import remove_aps_and_interpolate
 from sippylab_analysis.io_utils import decode_data
@@ -1112,6 +1605,12 @@ from sippylab_analysis.io_utils import decode_data
 # Movement-onset z-score threshold for the Section 3.1 Vm@onset dataset
 # (tone-excluded). Matches the config default MOVEMENT_THRESHOLD_Z.
 MOVEMENT_ONSET_Z = 3.0
+
+# Per-epoch pre-onset baseline window (s, relative to the movement onset) for the
+# Vm@movement-onset ΔVm. Same convention as the spontaneous-lick analysis
+# (SPONTLICK_BASELINE_WIN): each epoch is zeroed to its own Vm mean over
+# -1.0..-0.5 s BEFORE the onset, so the deflection is purely event-locked.
+MOVEMENT_BASELINE_WIN = (-1.0, -0.5)
 
 # Section 3.1 Family B: drop spontaneous movement onsets within this many seconds
 # (before OR after) of a lick onset, so the Vm@movement-onset trace isn't
@@ -1414,6 +1913,17 @@ for _, _cell_row in dataset_cells_sec3.iterrows():
             'Whisker':           _whisk_spont2,
             'Face':              _face_spont2,
         }
+        # Drop onsets whose -1..-0.5 s baseline window contains ANOTHER onset of
+        # the SAME signal (would contaminate the per-epoch pre-onset baseline).
+        for _sig_k in list(_onset_map):
+            _n0 = len(_onset_map[_sig_k])
+            _onset_map[_sig_k] = filter_onsets_clean_baseline(
+                _onset_map[_sig_k], baseline_window=MOVEMENT_BASELINE_WIN,
+                ws_fs=ws_fs)
+            _n1 = len(_onset_map[_sig_k])
+            if _n1 < _n0:
+                print(f"    [baseline-clean] {_label}: {_sig_k} {_n0}->{_n1} "
+                      f"(dropped {_n0 - _n1} with a movement in the baseline)")
 
         # Lick onsets (WaveSurfer samples) for this sweep — same clock as the
         # movement onsets, so no conversion. Used to split whisker/face onsets by
@@ -1447,11 +1957,17 @@ for _, _cell_row in dataset_cells_sec3.iterrows():
 
         def _slice_and_store(sig_name, onsets, collect_licks=False):
             """Slice ΔVm around `onsets` -> Vm_at_{sig_name}_onset_all. When
-            collect_licks, also store the lick-PSTH times for this variant."""
+            collect_licks, also store the lick-PSTH times for this variant.
+
+            ΔVm is baselined PER EPOCH to the mean Vm over the -1.0..-0.5 s pre-
+            onset window (MOVEMENT_BASELINE_WIN), matching the spontaneous-lick
+            analysis (Section 2.2). baseline_sec (=1.0) makes the clip reach back
+            far enough for that window."""
             _vm_eps = vm_around_onsets(_vm_array, onsets,
                                        baseline_sec=baseline_sec,
                                        record_sec=recording_sec, ws_fs=ws_fs,
-                                       delta=True, baseline_value=_vm_base)
+                                       delta=True,
+                                       baseline_window=MOVEMENT_BASELINE_WIN)
             _onset_row[f'Vm_at_{sig_name}_onset_all'] = _vm_eps
             _onset_row[f'{sig_name}_onset_n'] = len(_vm_eps)
             if collect_licks:
@@ -2013,7 +2529,7 @@ print(f"✅ All figures saved to: {analysis_folder}")
 # (manual target config + dynamic SVG filename + same aesthetics).
 # Reads df_intr / char_data already built in Section 4 above.
 # =========================================================
-#%%
+#%% SECTION 4.5 — Representative intrinsic cell
 # ---------------------------------------------------------
 # Configuration for Representative Intrinsic Cell
 # ---------------------------------------------------------
@@ -2135,1836 +2651,304 @@ else:
                 plt.show()
 
 
-#%% Go/nogo aligned to tone
-
-# --- NEW: Added 'Vm_Hit_all', 'Vm_Miss_all', 'Vm_Timeout_all', 'Vm_CorrectRejection_all' ---
-aligned_list = ['Mouse_ID', 'Mouse_sex','Group','Brain_Region','Cell_counter','Cell_type','Treatment','Administration','Dose',
-                'Sweep_counter','Vm_Hit','LFP_Hit', 'Vm_Miss','LFP_Miss','Vm_Timeout','LFP_Timeout','Vm_CorrectRejection','LFP_CorrectRejection',
-                'Vm_CatchHit','LFP_CatchHit','Vm_CatchMiss','LFP_CatchMiss','Go_ID','NoGo_ID','Hit_rate','False_alarm_rate','Catch_hit_rate',
-                'Hit_trial','Miss_trial','Timeout_trial','CorrectRejection_trial','CatchHit_trial','CatchMiss_trial',
-                'Vm_Hit_all', 'Vm_Miss_all', 'Vm_Timeout_all', 'Vm_CorrectRejection_all']
-
-dataset = {}
-for keys in aligned_list:
-    if keys not in dataset:
-        dataset[keys] = []
-
-path = os.path.dirname(h5filepath[0])
-go_data = final_master_dataset.loc[(final_master_dataset['Sweep_type'] == 'GoNoGo')].reset_index(drop=True)
-go_data = apply_exclusions(go_data, label='Tone-aligned dataset')
-cam0_fs = 200
-cam1_fs = 60
-ws_fs = 2*10e3  
-baseline = 1
-recording = 2
-sweep_analysis = False
-
-
-
-for mouse in go_data['Mouse_ID'].unique():
-    m_data = go_data.loc[go_data['Mouse_ID'] == mouse].reset_index(drop=True)
-    for c_counter in m_data['Cell_counter'].unique():
-        c_data = m_data.loc[m_data['Cell_counter'] == c_counter].reset_index(drop=True)
-        for sweep in c_data['Sweep_counter']:
-            s_data = c_data.loc[c_data['Sweep_counter']==sweep].reset_index(drop=True)
-            row = s_data.iloc[0]
-            
-            # .get() safely returns None if the column was excluded during the .h5 save
-            trimmedtime = row.get('Trimmed_time')
-            vm = row.get('Sweep_ws_Vm')
-            lfp = row.get('Sweep_ws_LFP')
-            lick = row.get('Sweep_ws_licks')
-            
-            # Checks if LFP is actually a list or array, ignoring NaN floats!
-            if isinstance(lfp, (list, np.ndarray)):
-                ws_data = {'Vm': vm, 'LFP': lfp, 'Licks': lick}
-            else:
-                ws_data = {'Vm': vm, 'Licks': lick}
-                
-            bonsai = s_data.iloc[0]['Bonsai_StateTransitions'][0]
-            # Automatically unpackages, decodes, and standardizes both old and new H5 saves
-            bon_pd = normalize_bonsai_dataframe(bonsai)
-            bon_noiti = bon_pd.loc[(bon_pd['state_id'] == 'Go') | (bon_pd['state_id'] == 'NoGo') | (bon_pd['state_id'] == 'CatchGo') ].reset_index(drop=True)
-            tone_dict = {29:'5.6 kHz', 30:'11 kHz', 31:'No tone'}
-            
-            # Aligned to Tone
-            epochs = extract_trial_epochs(ws_data=ws_data,
-                timeframe = [trimmedtime[0],trimmedtime[1]],
-                result_dict=bon_pd, 
-                sampling_rate=ws_fs, 
-                baseline=baseline, 
-                record=recording
-                )
-            
-            group = s_data.iloc[0]['Group']
-            bon_go_id = int(bon_pd[bon_pd['state_id']=='Go']['Sound'].iloc[0])
-            if group == 'GoNoGo_expert' or group == 'Go_expert':
-                bon_nogo_id = int(bon_pd[bon_pd['state_id']=='NoGo']['Sound'].iloc[0])
-            else:
-                bon_nogo_id = np.nan
-                
-            normalized_data = Datanormalizer(data_dict=epochs,timerange=[-baseline,recording],ws_fs=ws_fs,cell_type=s_data.iloc[0]['Cell_type'])
-                
-            meta_files = {
-                'Mouse_ID': mouse,
-                'Mouse_sex': s_data.iloc[0]['Mouse_sex'],
-                'Group': group,
-                'Brain_Region': s_data.iloc[0]['Brain_Region'],
-                'Cell_counter': int(c_counter),
-                'Cell_type':s_data.iloc[0]['Cell_type'],
-                'Treatment': s_data.iloc[0]['Treatment'],
-                'Administration': s_data.iloc[0]['Administration'],
-                'Dose': s_data.iloc[0]['Dose'],
-                'Sweep_counter':sweep,
-                
-                # Original Mean Traces
-                'Vm_Hit':np.mean(normalized_data['Hit']['vm'], axis=0) if len(normalized_data['Hit']['vm']) > 0 else [],
-                'LFP_Hit':normalized_data['Hit']['lfp'],
-                'Vm_Miss':np.mean(normalized_data['Miss']['vm'], axis=0) if len(normalized_data['Miss']['vm']) > 0 else [],
-                'LFP_Miss':normalized_data['Miss']['lfp'],
-                'Vm_Timeout':np.mean(normalized_data['Timeout']['vm'], axis=0) if len(normalized_data['Timeout']['vm']) > 0 else [],
-                'LFP_Timeout':normalized_data['Timeout']['lfp'], 
-                'Vm_CorrectRejection':np.mean(normalized_data['CorrectRejection']['vm'], axis=0) if len(normalized_data['CorrectRejection']['vm']) > 0 else [],
-                'LFP_CorrectRejection':normalized_data['CorrectRejection']['lfp'],
-                'Vm_CatchHit':np.mean(normalized_data['CatchHit']['vm'], axis=0) if len(normalized_data['CatchHit']['vm']) > 0 else [],
-                'LFP_CatchHit':normalized_data['CatchHit']['lfp'],
-                'Vm_CatchMiss':np.mean(normalized_data['CatchMiss']['vm'], axis=0) if len(normalized_data['CatchMiss']['vm']) > 0 else [],
-                'LFP_CatchMiss':normalized_data['CatchMiss']['lfp'],
-                
-                'Go_ID':bon_go_id,
-                'NoGo_ID':bon_nogo_id,
-                'Hit_trial':len(epochs['Hit']['vm']),
-                'Miss_trial':len(epochs['Miss']['vm']),
-                'Timeout_trial':len(epochs['Timeout']['vm']),
-                'CorrectRejection_trial':len(epochs['CorrectRejection']['vm']),
-                'CatchHit_trial':len(epochs['CatchHit']['vm']),
-                'CatchMiss_trial':len(epochs['CatchMiss']['vm']),
-                
-                # --- NEW: Storing the Full Arrays ---
-                'Vm_Hit_all': normalized_data['Hit']['vm'],
-                'Vm_Miss_all': normalized_data['Miss']['vm'],
-                'Vm_Timeout_all': normalized_data['Timeout']['vm'],
-                'Vm_CorrectRejection_all': normalized_data['CorrectRejection']['vm']
-            }
-
-            # Append to the main dataset
-            for key in dataset.keys():
-                if key in meta_files:
-                    dataset[key].append(meta_files[key])
-                else:
-                    dataset[key].append(None)
-            
-            # Sweep control logic
-            if sweep_analysis == False:
-                break 
-                
-dataset = pd.DataFrame(dataset)
-#%% Merged LFP data
-# 1. Define the LFP columns we want to average
-lfp_columns = [
-    'LFP_Hit', 'LFP_Miss', 'LFP_Timeout', 
-    'LFP_CorrectRejection', 'LFP_CatchHit', 'LFP_CatchMiss'
-]
-
-# 2. Initialize a dictionary to store the animal averages
-animal_lfp_averages = {}
-
-# 3. Group your master dataset by Mouse_ID
-for mouse_id, mouse_data in dataset.groupby('Mouse_ID'):
-    animal_lfp_averages[mouse_id] = {}
-    
-    # 4. Loop through each behavioral outcome
-    for col in lfp_columns:
-        all_mouse_trials = []
-        
-        # 5. Extract all trials from every cell/sweep for this mouse
-        for cell_trials in mouse_data[col]:
-            # Check if the cell actually has data (not None, not empty)
-            if cell_trials is not None and len(cell_trials) > 0:
-                
-                # cell_trials is a list of arrays (trials). Add them to our master list.
-                for trial in cell_trials:
-                    if len(trial) > 0: # Safety check for empty trial arrays
-                        all_mouse_trials.append(trial)
-        
-        # 6. Stack and average all collected trials for this animal
-        if len(all_mouse_trials) > 0:
-            stacked_trials = np.vstack(all_mouse_trials)
-            animal_mean = np.mean(stacked_trials, axis=0)
-            
-            # Save the mean trace and the total number of trials used
-            animal_lfp_averages[mouse_id][col] = animal_mean
-            animal_lfp_averages[mouse_id][f"{col}_trial_count"] = len(all_mouse_trials)
-        else:
-            # If the mouse never performed this behavior, save as None
-            animal_lfp_averages[mouse_id][col] = None
-            animal_lfp_averages[mouse_id][f"{col}_trial_count"] = 0
-
-print("✅ Animal-level LFP averaging complete!")
-
-#%%
-# ---------------------------------------------------------
-# Configuration & Filters
-# ---------------------------------------------------------
-
-behavioral_outcome = 'Hit'  # Change to 'Miss', 'Timeout', etc.
-baseline_sec = 1
-recording_sec = 2
-
-apply_trial_filter = True   
-min_trials = 5             # Min trials required for a Cell (Vm) or an Animal (LFP)
-
-baseline_period = 0.2
-plot_z = False
-
-zoom = True
-zoom_range = [-0.5,1]
-
-trial_plotting = False
-
-# Color palettes
-colors_vm = {'Expert': '#08519c', 'Naive': '#6baed6', 'Other': '#969696'}
-colors_lfp = {'Expert': '#a50f15', 'Naive': '#fb6a4a', 'Other': '#969696'}
-categories_to_plot = ['Expert', 'Naive']
-vm_range = [-5,10]
-
-z_range = [-2,6]
-z_lfp_range = [-5,3]
-# Set general plot aesthetics
-plt.rcParams['svg.fonttype'] = 'none'
-sns.set_theme(style="ticks", context="talk")
-# Apply the function to create the missing column
-dataset['Behavior_Category'] = dataset['Group'].apply(classify_expertise)
-
 # =========================================================
-# PART 1: Plotting Vm (Categorized by Cell Type, N = Cells)
+# WHITENOISE (passive) — GROUP ΔVm by dB, per cell type
+# Runs only when ANALYSIS_TYPE == 'whitenoise'. For EACH cell type: one panel per
+# dB level with grey = per-cell mean traces and bold = mean ± SEM ACROSS CELLS
+# (corrected SEM, N = cells), plus a per-cell ΔVm heatmap (one panel per dB).
 # =========================================================
-unique_cell_types = dataset['Cell_type'].dropna().unique()
-
-for c_type in unique_cell_types:
-    if plot_z == True:
-        fig, ax = plt.subplots(1,2,figsize=(8, 6))
-    else:
-        fig, ax = plt.subplots(figsize=(8, 6))
-    has_vm_data = False
-    
-    for cat in categories_to_plot:
-        # Base mask
-        mask = (dataset['Cell_type'] == c_type) & (dataset['Behavior_Category'] == cat)
-        
-        # Apply trial filter based on the specific behavior column
-        if apply_trial_filter:
-            trial_col = f"{behavioral_outcome}_trial"
-            if trial_col in dataset.columns:
-                mask = mask & (dataset[trial_col] >= min_trials)
-                
-        # FIXED 1: Use .copy() to avoid Pandas SettingWithCopyWarning crashes
-        subset = dataset[mask].copy()
-        
-        if plot_z == True:
-            # Extract raw array to avoid Pandas overhead
-            vm_traces = subset[f'Vm_{behavioral_outcome}'].values
-            
-            idx_start = int((baseline_sec-baseline_period)*ws_fs)
-            idx_end = int(baseline_sec*ws_fs+1)
-            
-            # FIXED 2: Pad with None instead of skipping empty arrays 
-            # so the list length matches the DataFrame exactly!
-            z = []
-            for trace in vm_traces:
-                if isinstance(trace, (list, np.ndarray)) and len(trace) > 0:
-                    trace_z = (trace - np.mean(trace[idx_start:idx_end])) / np.std(trace)
-                    z.append(trace_z)
-                else:
-                    z.append(None)
-                    
-            subset[f'Vm_{behavioral_outcome}_zscore'] = z
-            z_mean, z_sem, z_n = get_mean_sem_n(subset[f'Vm_{behavioral_outcome}_zscore'])
-            
-        vm_mean, vm_sem, vm_n = get_mean_sem_n(subset[f'Vm_{behavioral_outcome}'])
-        
-        if vm_n > 0:
-            has_vm_data = True
-            brain = subset['Brain_Region'].to_numpy()[0][2:5]
-            time_x = np.linspace(-baseline_sec, recording_sec, len(vm_mean))
-            
-            if trial_plotting == True:
-                if plot_z == True:
-                    all_cells_trials = subset[f'Vm_{behavioral_outcome}_all'].values
-                    
-                    for cell_trials in all_cells_trials:
-                        # FIXED 3: Safety check to prevent 'float is not iterable' crash on NaNs
-                        if isinstance(cell_trials, (list, np.ndarray)):
-                            for trace in cell_trials:
-                                if isinstance(trace, (list, np.ndarray)) and len(trace) > 0:
-                                    # FIXED 4: Increased alpha from 0.05 to 0.15 so the line is visible
-                                    ax[0].plot(time_x, trace, color=colors_vm[cat], linewidth=1, alpha=0.15)
-                                    
-                                    trace_z = (trace - np.mean(trace[idx_start:idx_end])) / np.std(trace)
-                                    ax[1].plot(time_x, trace_z, color=colors_vm[cat], linewidth=1, alpha=0.15)
-                                    
-                    ax[0].plot(time_x, vm_mean, color=colors_vm[cat], linewidth=2.5, label=f'{cat} (N={vm_n} cells)')
-                    ax[0].set_title(f"{c_type} Vm During '{behavioral_outcome}' in {brain}", fontweight='bold')
-                    
-                    ax[1].plot(time_x, z_mean, color=colors_vm[cat], linewidth=2.5, label=f'{cat} (N={z_n} cells)')
-                    ax[1].set_title(f"{c_type} Z-score During '{behavioral_outcome}' in {brain}", fontweight='bold')
-                    
-                else:
-                    # --- Non-Z-score Version ---
-                    all_cells_trials = subset[f'Vm_{behavioral_outcome}_all'].values
-                    
-                    for cell_trials in all_cells_trials:
-                        if isinstance(cell_trials, (list, np.ndarray)):
-                            for trace in cell_trials:
-                                if isinstance(trace, (list, np.ndarray)) and len(trace) > 0:
-                                    ax.plot(time_x, trace, color=colors_vm[cat], linewidth=1, alpha=0.15)
-                                    
-                    ax.plot(time_x, vm_mean, color=colors_vm[cat], linewidth=2.5, label=f'{cat} (N={vm_n} cells)')
-                    ax.set_title(f"{c_type} Vm During '{behavioral_outcome}' in {brain}", fontweight='bold')
-            else:
-                if plot_z == True:
-                    ax[0].plot(time_x, vm_mean, color=colors_vm[cat], linewidth=2.5, label=f'{cat} (N={vm_n} cells)')
-                    ax[0].fill_between(time_x, vm_mean - vm_sem, vm_mean + vm_sem, color=colors_vm[cat], alpha=0.2, edgecolor='none')
-                    ax[0].set_title(f"{c_type} Vm During '{behavioral_outcome}' in {brain}", fontweight='bold')
-                    ax[1].set_title(f"{c_type} Z-score During '{behavioral_outcome}' in {brain}", fontweight='bold')
-                    ax[1].plot(time_x, z_mean, color=colors_vm[cat], linewidth=2.5, label=f'{cat} (N={z_n} cells)')
-                    ax[1].fill_between(time_x, z_mean - z_sem, z_mean + z_sem, color=colors_vm[cat], alpha=0.2, edgecolor='none')
-                else:
-                    ax.plot(time_x, vm_mean, color=colors_vm[cat], linewidth=2.5, label=f'{cat} (N={vm_n} cells)')
-                    ax.fill_between(time_x, vm_mean - vm_sem, vm_mean + vm_sem, color=colors_vm[cat], alpha=0.2, edgecolor='none')
-                    ax.set_title(f"{c_type} Vm During '{behavioral_outcome}' in {brain}", fontweight='bold')
-                
-    if not has_vm_data:
-        plt.close(fig)
-        continue    
-    if plot_z == True:
-        ax[0].set_xlabel('Time from Tone (s)', fontweight='bold')
-        ax[0].set_ylabel('\u0394Vm (mV)', fontweight='bold')
-        ax[0].axvline(0, color='black', linestyle='--', alpha=0.7)
-        ax[0].set_ylim(vm_range[0],vm_range[1])
-        if ax[0].get_legend_handles_labels()[0]: ax[0].legend(frameon=False, loc='upper right')
-        ax[1].set_xlabel('Time from Tone (s)', fontweight='bold')
-        ax[1].set_ylabel('Z-score', fontweight='bold')
-        ax[1].axvline(0, color='black', linestyle='--', alpha=0.7)
-        ax[1].set_ylim(z_range[0],z_range[1])
-        if ax[1].get_legend_handles_labels()[0]: ax[1].legend(frameon=False, loc='upper right')
-        if zoom == True:
-            ax[0].set_xlim(zoom_range[0],zoom_range[1])
-            ax[1].set_xlim(zoom_range[0],zoom_range[1])
-    else:
-        ax.set_xlabel('Time from Tone (s)', fontweight='bold')
-        ax.set_ylabel('\u0394Vm (mV)', fontweight='bold')
-        ax.axvline(0, color='black', linestyle='--', alpha=0.7)
-        ax.set_ylim(vm_range[0],vm_range[1])
-        if ax.get_legend_handles_labels()[0]: ax.legend(frameon=False, loc='upper right')
-        if zoom == True:
-            ax.set_xlim(zoom_range[0],zoom_range[1])
-    sns.despine()
-    plt.tight_layout()
-    plt.show()
-#%%
-# =========================================================
-# Configuration for Single Cell Plotting
-# =========================================================
-target_cell_counter = 4  # <-- Change this to the Cell_counter you want to view
-plot_target = 'NoGo'       # Options: 'Go' or 'NoGo'
-mname = 'MTH084'
-ctype = 'D2'
-
-baseline_sec = 1
-recording_sec = 2
-
-# 1. Grab the specific row for this cell
-cell_data = dataset[dataset['Cell_counter'] == target_cell_counter]
-
-if is_excluded(mname, target_cell_counter):
-    print(f"Cell {mname}_{target_cell_counter} is on the exclusion list — skipping.")
-elif cell_data.empty:
-    print(f"Cell {target_cell_counter} not found.")
-else:
-    cell_row = cell_data.iloc[0]
-    
-    # 2. Combine the appropriate trial lists based on the target
-    all_trials_to_plot = []
-    
-    if plot_target == 'Go':
-        # Hit + Miss = Go
-        if isinstance(cell_row['Vm_Hit_all'], list):
-            all_trials_to_plot.extend(cell_row['Vm_Hit_all'])
-        if isinstance(cell_row['Vm_Miss_all'], list):
-            all_trials_to_plot.extend(cell_row['Vm_Miss_all'])
-            
-    elif plot_target == 'NoGo':
-        # Timeout + CorrectRejection = NoGo
-        if isinstance(cell_row['Vm_Timeout_all'], list):
-            all_trials_to_plot.extend(cell_row['Vm_Timeout_all'])
-        if isinstance(cell_row['Vm_CorrectRejection_all'], list):
-            all_trials_to_plot.extend(cell_row['Vm_CorrectRejection_all'])
-
-    # 3. Plotting
-    if len(all_trials_to_plot) == 0:
-        print(f"No {plot_target} trials found for Cell {target_cell_counter}.")
-    else:
-        fig, ax = plt.subplots(figsize=(8, 6))
-        
-        # Create X-axis time array based on the length of the first trial
-        time_x = np.linspace(-baseline_sec, recording_sec, len(all_trials_to_plot[0]))
-        
-        # Plot every individual trial as a thin, semi-transparent line
-        for trial in all_trials_to_plot:
-            ax.plot(time_x, trial, color='k', alpha=0.1, linewidth=1)
-            
-        # Calculate and plot the grand mean over all these trials
-        grand_mean = np.mean(all_trials_to_plot, axis=0)
-        ax.plot(time_x, grand_mean, color='black', linewidth=2.5, label=f'Mean (n={len(all_trials_to_plot)} trials)')
-        
-        # Formatting
-        ax.axvline(0, color='k', linestyle='--', alpha=0.7)
-        ax.set_xlabel('Time from Tone (s)', fontweight='bold')
-        ax.set_ylabel('\u0394Vm (mV)', fontweight='bold')
-        ax.set_title(f"{mname}_{target_cell_counter}_{ctype} - {plot_target} Trials", fontweight='bold')
-        #ax.legend(frameon=False, loc='upper right')
-        ax.set_xlim(-0.2,0.3)
-        ax.set_ylim(-5,10)
-
-        # Optional: Zoom in window
-        # ax.set_xlim(-0.2, 0.3)
-        
-        sns.despine()
-        plt.tight_layout()
-        # Create a dynamic filename using your variables
-        svg_filename = f"{mname}_Cell{target_cell}_{ctype}_{plot_target}_n_{len(all_trials_to_plot)}.svg"
-        svg_path = os.path.join(savedir,svg_filename)
-        # Save the figure. transparent=True removes the white background box
-        plt.savefig(svg_path, format='svg', transparent=True)
-        print(f"Saved figure as: {svg_filename}")
-        plt.show()
-#%%
-
-# Example: Extracting 1-4 Hz power for a single trace
-delta_power, freqs, psd = compute_paper_bandpower(
-    trace=animal_lfp_averages, 
-    fs=ws_fs,               # Your acquisition sample rate
-    target_band=(1, 4),     # The frequency band you want to integrate
-    window_multiplier=10,   # 10x fs window size
-    time_window_min=(10, 11) # Minutes 10 to 11
-)
-
-print(f"Delta Band Power: {delta_power}")
-
-
-# Assuming 'trace' is your LFP array and 'ws_fs' is your sampling rate
-freqs, power = calculate_welch_psd(trace, fs=ws_fs, window_sec=2)
-
-
-# Plotting the Power Spectral Density
-plt.figure(figsize=(8, 5))
-plt.plot(freqs, power, color='black', linewidth=2)
-
-# Focus the X-axis on biologically relevant frequencies (e.g., 0 to 100 Hz)
-plt.xlim(0, 100) 
-plt.xlabel('Frequency (Hz)')
-plt.ylabel('Power Density (uV^2/Hz)')
-plt.title('LFP Power Spectral Density')
-sns.despine()
-plt.tight_layout()
-plt.show()
-#%%
-
-# =========================================================
-# PART 2: Plotting LFP (Overall Population, N = Animals)
-# =========================================================
-lfp_range = [-400,300]
-
-trial_plotting = False
-if plot_z==True:
-    fig, ax = plt.subplots(1,2,figsize=(8, 6))
-else:
-    fig, ax = plt.subplots(figsize=(8, 6))
-has_lfp_data = False
-
-# --- NEW: Manual Filter Configuration ---
-apply_filter = input("Do you want to bandpass filter the LFP? (YES/NO): ").strip().upper()
-
-if apply_filter == 'YES':
-    try:
-        low_hz = float(input("Enter low-cut frequency (e.g., 4 for Theta): ").strip())
-        high_hz = float(input("Enter high-cut frequency (e.g., 12 for Theta): ").strip())
-        print(f"Applying {low_hz}-{high_hz} Hz bandpass filter...")
-    except ValueError:
-        print("Invalid input. Proceeding without filtering.")
-        apply_filter = 'NO'
-
-
-for cat in categories_to_plot:
-    # 1. Find all unique mice that belong to this category
-    mice_in_cat = dataset[dataset['Behavior_Category'] == cat]['Mouse_ID'].unique()
-    valid_animal_traces = []
-    z_traces = []
-    # 2. Extract their true animal averages from the dictionary we made earlier
-    for m in mice_in_cat:
-        # Get the trace and the trial count from the dictionary
-        trace = animal_lfp_averages[m].get(f'LFP_{behavioral_outcome}')
-        trial_count = animal_lfp_averages[m].get(f'LFP_{behavioral_outcome}_trial_count', 0)
-        
-        # Apply trial filter so we don't include a mouse that only had 1 Hit!
-        if apply_trial_filter and trial_count < min_trials:
+#%% WHITENOISE — group ΔVm by dB
+if ANALYSIS_TYPE == 'whitenoise':
+    print(f"\n{'='*30}\nWHITENOISE group analysis\n{'='*30}")
+    _WN_STIM_COLORS = {'80dB': '#e8524f', '70dB': '#f4a24e',
+                       '60dB': '#f2e84f', '50dB': '#7fbf7b'}
+    _wn_types = cell_types_final if cell_types_final else ['ALL']
+    for _wn_ct in _wn_types:
+        _ct_filter = None if _wn_ct == 'ALL' else _wn_ct
+        _wn_dir = os.path.join(analysis_folder, 'Whitenoise_dB', str(_wn_ct))
+        os.makedirs(_wn_dir, exist_ok=True)
+        _wn_tr, _wn_cm, _wn_seen, _wn_n = _build_passive_dataset(
+            'Whitenoise', extract_whitenoise_epochs, WHITENOISE_LABELS,
+            cell_type=_ct_filter)
+        print(f"Whitenoise {_wn_ct}: {_wn_n} cell(s)")
+        if _wn_n == 0:
             continue
-        
-        # ==========================================
-        # NEW: APPLY THE FILTER HERE
-        # ==========================================
-        if trace is not None and len(trace) > 0:
-            if apply_filter == 'YES':
-                # ws_fs is your sampling rate variable from earlier
-                trace = bandpass_filter_lfp(trace, low_hz, high_hz, fs=ws_fs)
-        
-        lfp_mean_row = np.mean(trace[int((baseline_sec-baseline_period)*ws_fs):int(baseline_sec*ws_fs+1)])
-        lfp_sdv = np.std(trace)
-        lfp_z = (trace -lfp_mean_row) / lfp_sdv
-  
-        if trace is not None and len(trace) > 0:
-            valid_animal_traces.append(trace)
-            z_traces.append(lfp_z)
-            
-    # 3. Calculate Mean, SEM, and N (Animals)
-    lfp_mean, lfp_sem, lfp_n = get_mean_sem_n(valid_animal_traces)
-    lfp_z_mean, lfp_z_sem, lfp_z_n = get_mean_sem_n(z_traces)
-    
-    if lfp_n > 0:
-        has_lfp_data = True
-        brain = dataset[(dataset['Behavior_Category'] == cat) & (dataset['Mouse_ID'] == m)]['Brain_Region'].to_numpy()[0][-5:-2]
-        time_x = np.linspace(-baseline_sec, recording_sec, len(lfp_mean))
-        if trial_plotting == True:
-            if plot_z == True:
-                for trials, data in enumerate(valid_animal_traces):
-                    ax[0].plot(time_x, data, color=colors_lfp[cat], linewidth=2.5, alpha=0.2)
-                    ax[1].plot(time_x, z_traces[trials], color=colors_lfp[cat], linewidth=2.5, alpha=0.2)
-                ax[0].set_title(f"Overall LFP During '{behavioral_outcome} in {brain}", fontweight='bold')
-                ax[0].plot(time_x, lfp_mean, color=colors_lfp[cat], linewidth=2.5, label=f'{cat} (N={lfp_n} mice)')
-                #ax[0].fill_between(time_x, lfp_mean - lfp_sem, lfp_mean + lfp_sem, color=colors_lfp[cat], alpha=0.2, edgecolor='none')
-                ax[1].set_title(f"Z-score of LFP During '{behavioral_outcome} in {brain}", fontweight='bold')
-                ax[1].plot(time_x, lfp_z_mean, color=colors_lfp[cat], linewidth=2.5, label=f'{cat} (N={lfp_z_n} mice)')
-                #ax[1].fill_between(time_x, lfp_z_mean - lfp_z_sem, lfp_z_mean + lfp_z_sem, color=colors_lfp[cat], alpha=0.2, edgecolor='none')
-            else:
-                for trials, data in enumerate(valid_animal_traces):
-                    ax.plot(time_x, data, color=colors_lfp[cat], linewidth=2.5, alpha=0.2)
-                ax.set_title(f"Overall LFP During '{behavioral_outcome} in {brain}", fontweight='bold')
-                ax.plot(time_x, lfp_mean, color=colors_lfp[cat], linewidth=2.5, label=f'{cat} (N={lfp_n} mice)')
-                ax.fill_between(time_x, lfp_mean - lfp_sem, lfp_mean + lfp_sem, color=colors_lfp[cat], alpha=0.2, edgecolor='none')
-        else:
-            if plot_z == True:
-                ax[0].set_title(f"Overall LFP During '{behavioral_outcome} in {brain}", fontweight='bold')
-                ax[0].plot(time_x, lfp_mean, color=colors_lfp[cat], linewidth=2.5, label=f'{cat} (N={lfp_n} mice)')
-                ax[0].fill_between(time_x, lfp_mean - lfp_sem, lfp_mean + lfp_sem, color=colors_lfp[cat], alpha=0.2, edgecolor='none')
-                ax[1].set_title(f"Z-score of LFP During '{behavioral_outcome} in {brain}", fontweight='bold')
-                ax[1].plot(time_x, lfp_z_mean, color=colors_lfp[cat], linewidth=2.5, label=f'{cat} (N={lfp_z_n} mice)')
-                ax[1].fill_between(time_x, lfp_z_mean - lfp_z_sem, lfp_z_mean + lfp_z_sem, color=colors_lfp[cat], alpha=0.2, edgecolor='none')
-            else:
-                ax.set_title(f"Overall LFP During '{behavioral_outcome} in {brain}", fontweight='bold')
-                ax.plot(time_x, lfp_mean, color=colors_lfp[cat], linewidth=2.5, label=f'{cat} (N={lfp_n} mice)')
-                ax.fill_between(time_x, lfp_mean - lfp_sem, lfp_mean + lfp_sem, color=colors_lfp[cat], alpha=0.2, edgecolor='none')
-
-if has_lfp_data:
-    if plot_z == True:
-        ax[0].set_xlabel('Time from Tone (s)', fontweight='bold')
-        ax[0].set_ylabel('\u0394LFP (µV)', fontweight='bold')
-        ax[0].set_ylim(lfp_range[0],lfp_range[1])
-        ax[0].axvline(0, color='black', linestyle='--', alpha=0.7)
-        if ax[0].get_legend_handles_labels()[0]: ax[0].legend(frameon=False, loc='upper right')
-        ax[1].set_xlabel('Time from Tone (s)', fontweight='bold')
-        ax[1].set_ylabel('Z-score', fontweight='bold')
-        ax[1].set_ylim(z_lfp_range[0],z_lfp_range[1])
-        ax[1].axvline(0, color='black', linestyle='--', alpha=0.7)
-        if ax[1].get_legend_handles_labels()[0]: ax[1].legend(frameon=False, loc='upper right')
-    else:
-        ax.set_xlabel('Time from Tone (s)', fontweight='bold')
-        ax.set_ylabel('\u0394LFP (µV)', fontweight='bold')
-        ax.set_ylim(lfp_range[0],lfp_range[1])
-        ax.axvline(0, color='black', linestyle='--', alpha=0.7)
-        if ax.get_legend_handles_labels()[0]: ax.legend(frameon=False, loc='upper right')
-        if zoom == True:
-            ax.set_xlim(zoom_range[0],zoom_range[1])
-    sns.despine()
-    plt.tight_layout()
-    plt.show()
+        # GROUP panels: unit = cell (grey = per-cell means, band = across-cell SEM)
+        plot_passive_level_panels(
+            _wn_cm, WHITENOISE_LABELS, fs=ws_fs,
+            baseline_sec=passive_baseline_sec, record_sec=passive_record_sec,
+            stim_dur_sec=passive_stim_dur_sec, xlim=passive_xlim,
+            ylim=passive_ylim, unit='cell', stim_colors=_WN_STIM_COLORS,
+            title=f'White noise ({_wn_ct}) — ΔVm by level (mean±SEM across cells)',
+            save_dir=_wn_dir,
+            save_name_base=f'Whitenoise_{_wn_ct}_dVm_by_dB_group_n{_wn_n}',
+            preview=preview_figures, **SAVE_KW)
+        plot_passive_level_heatmaps(
+            _wn_cm, WHITENOISE_LABELS, fs=ws_fs,
+            baseline_sec=passive_baseline_sec, record_sec=passive_record_sec,
+            xlim=passive_xlim, vmin=passive_heatmap_vlim[0],
+            vmax=passive_heatmap_vlim[1], sort_window=(0.0, passive_stim_dur_sec),
+            title=f'White noise ({_wn_ct}) — per-cell ΔVm heatmap by level',
+            save_dir=_wn_dir,
+            save_name_base=f'Whitenoise_{_wn_ct}_heatmap_by_dB_n{_wn_n}',
+            preview=preview_figures, **SAVE_KW)
+    print(f"✅ Whitenoise group figures under: "
+          f"{os.path.join(analysis_folder, 'Whitenoise_dB')}")
 else:
-    plt.close(fig)
-    print(f"No LFP data found for {behavioral_outcome} passing the {min_trials} trial minimum.")
+    print("Whitenoise group section skipped (ANALYSIS_TYPE != 'whitenoise').")
 
-#%% Whitenoise
 
-# 1. Setup the dataset dictionary
-wn_columns = ['Mouse_ID', 'Cell_counter', 'Sweep_counter', 
-              'Vm_90dB_all', 'Vm_75dB_all', 'Vm_60dB_all', 'Vm_45dB_all',
-              'n_90dB', 'n_75dB', 'n_60dB', 'n_45dB']
-
-dataset_wn = {key: [] for key in wn_columns}
-
-# 2. Filter for Whitenoise sweeps
-wn_data = final_master_dataset.loc[(final_master_dataset['Sweep_type'] == 'Whitenoise')].reset_index(drop=True)
-wn_data = apply_exclusions(wn_data, label='Whitenoise')
-
-baseline = 1
-recording = 2
-ws_fs = 20000
-
-for mouse in wn_data['Mouse_ID'].unique():
-    m_data = wn_data.loc[wn_data['Mouse_ID'] == mouse].reset_index(drop=True)
-    for c_counter in m_data['Cell_counter'].unique():
-        c_data = m_data.loc[m_data['Cell_counter'] == c_counter].reset_index(drop=True)
-        for sweep in c_data['Sweep_counter']:
-            s_data = c_data.loc[c_data['Sweep_counter']==sweep].reset_index(drop=True)
-            row = s_data.iloc[0]
-            
-            # .get() safely returns None if the column was excluded during the .h5 save
-            trimmedtime = row.get('Trimmed_time')
-            vm = row.get('Sweep_ws_Vm')
-            lfp = row.get('Sweep_ws_LFP')
-
-            
-            if isinstance(lfp, (list, np.ndarray)):
-                ws_data = {'Vm': vm, 'LFP': lfp}
-            else:
-                ws_data = {'Vm': vm}
-                
-            bonsai = s_data.iloc[0]['Bonsai_StateTransitions'][0]
-            bon_pd = pd.DataFrame(bonsai)
-            
-            # Use our new Whitenoise extractor
-            epochs = extract_whitenoise_epochs(
-                ws_data=ws_data,
-                timeframe=[trimmedtime[0], trimmedtime[1]],
-                result_dict=bon_pd, 
-                sampling_rate=ws_fs, 
-                baseline=baseline, 
-                record=recording
-            )
-            
-            # Package into meta_files
-            meta_files = {
-                'Mouse_ID': mouse,
-                'Cell_counter': int(c_counter),
-                'Sweep_counter': sweep,
-                'Vm_90dB_all': epochs['90dB']['vm'],
-                'Vm_75dB_all': epochs['75dB']['vm'],
-                'Vm_60dB_all': epochs['60dB']['vm'],
-                'Vm_45dB_all': epochs['45dB']['vm'],
-                'n_90dB': len(epochs['90dB']['vm']),
-                'n_75dB': len(epochs['75dB']['vm']),
-                'n_60dB': len(epochs['60dB']['vm']),
-                'n_45dB': len(epochs['45dB']['vm'])
-            }
-            
-            for key in dataset_wn.keys():
-                dataset_wn[key].append(meta_files.get(key, None))
-
-# Convert to DataFrame
-df_wn = pd.DataFrame(dataset_wn)
-print("Whitenoise Extraction Complete!")
-
-#%%
 # =========================================================
-# Configuration for Whitenoise Delta Vm Plotting
+# CHORDS (passive) — GROUP ΔVm by band, per cell type
+# Runs only when ANALYSIS_TYPE == 'chords'. Same as Whitenoise but per chord band
+# (7 bands + 'No Chord'): per-cell-type group panels + per-cell heatmap.
 # =========================================================
-target_cell_counter = 1  # <-- Change this to the Cell_counter you want to view
-plot_target = '75dB'     # We are targeting the 75 dB Whitenoise trials
-mname = 'MTH084'
-ctype = 'D1'
-
-baseline_sec = 1
-recording_sec = 2
-ws_fs = 20000            # <-- CRITICAL: Needed to calculate the baseline indices!
-
-# 1. Grab the specific row for this cell from your WHITENOISE dataframe
-cell_data = df_wn[df_wn['Cell_counter'] == target_cell_counter]
-
-
-if is_excluded(mname, target_cell_counter):
-    print(f"Cell {mname}_{target_cell_counter} is on the exclusion list — skipping.")
-elif cell_data.empty:
-    print(f"Cell {target_cell_counter} not found.")
+#%% CHORDS — group ΔVm by band
+if ANALYSIS_TYPE == 'chords':
+    print(f"\n{'='*30}\nCHORDS group analysis\n{'='*30}")
+    _CH_STIM_COLORS = dict(zip(CHORD_LABELS, [
+        '#e8524f', '#f4a24e', '#f2e84f', '#7fbf7b',
+        '#5b8ff0', '#7a5bd6', '#f07be0', '#f050c8']))
+    _ch_types = cell_types_final if cell_types_final else ['ALL']
+    for _ch_ct in _ch_types:
+        _ct_filter = None if _ch_ct == 'ALL' else _ch_ct
+        _ch_dir = os.path.join(analysis_folder, 'Chords_bands', str(_ch_ct))
+        os.makedirs(_ch_dir, exist_ok=True)
+        _ch_tr, _ch_cm, _ch_seen, _ch_n = _build_passive_dataset(
+            'Chords', extract_chord_epochs, CHORD_LABELS, cell_type=_ct_filter)
+        print(f"Chords {_ch_ct}: {_ch_n} cell(s)")
+        if _ch_n == 0:
+            continue
+        plot_passive_level_panels(
+            _ch_cm, CHORD_LABELS, fs=ws_fs,
+            baseline_sec=passive_baseline_sec, record_sec=passive_record_sec,
+            stim_dur_sec=passive_stim_dur_sec, xlim=passive_xlim,
+            ylim=passive_ylim, unit='cell', stim_colors=_CH_STIM_COLORS, ncols=4,
+            title=f'Chords ({_ch_ct}) — ΔVm by band (mean±SEM across cells)',
+            save_dir=_ch_dir,
+            save_name_base=f'Chords_{_ch_ct}_dVm_by_band_group_n{_ch_n}',
+            preview=preview_figures, **SAVE_KW)
+        plot_passive_level_heatmaps(
+            _ch_cm, CHORD_LABELS, fs=ws_fs,
+            baseline_sec=passive_baseline_sec, record_sec=passive_record_sec,
+            xlim=passive_xlim, vmin=passive_heatmap_vlim[0],
+            vmax=passive_heatmap_vlim[1], sort_window=(0.0, passive_stim_dur_sec),
+            ncols=4,
+            title=f'Chords ({_ch_ct}) — per-cell ΔVm heatmap by band',
+            save_dir=_ch_dir,
+            save_name_base=f'Chords_{_ch_ct}_heatmap_by_band_n{_ch_n}',
+            preview=preview_figures, **SAVE_KW)
+    print(f"✅ Chords group figures under: "
+          f"{os.path.join(analysis_folder, 'Chords_bands')}")
 else:
-    cell_row = cell_data.iloc[0]
-    
-    # 2. Grab the 75dB trial list
-    all_trials_to_plot = []
-    
-    if isinstance(cell_row[f'Vm_{plot_target}_all'], list):
-        all_trials_to_plot.extend(cell_row[f'Vm_{plot_target}_all'])
-
-    # 3. Plotting
-    if len(all_trials_to_plot) == 0:
-        print(f"No {plot_target} trials found for Cell {target_cell_counter}.")
-    else:
-        fig, ax = plt.subplots(figsize=(8, 6))
-        
-        # Create X-axis time array based on the length of the first trial
-        time_x = np.linspace(-baseline_sec, recording_sec, len(all_trials_to_plot[0]))
-        
-        # =========================================================
-        # THE DELTA Vm CALCULATION (-0.2s to 0s)
-        # =========================================================
-        idx_start = int((baseline_sec - 0.2) * ws_fs)
-        idx_end = int(baseline_sec * ws_fs)
-        
-        delta_trials = []
-        
-        # Process every individual trial
-        for raw_trial in all_trials_to_plot:
-            # Calculate the local baseline for this specific sweep
-            baseline_mean = np.mean(raw_trial[idx_start:idx_end])
-            
-            # Subtract it to get pure Delta Vm
-            delta_trace = raw_trial - baseline_mean
-            delta_trials.append(delta_trace)
-            
-            # Plot the corrected trace as a thin, semi-transparent line
-            ax.plot(time_x, delta_trace, color='k', alpha=0.1, linewidth=1)
-        # =========================================================
-            
-        # Calculate and plot the grand mean over the CORRECTED trials
-        grand_mean = np.mean(delta_trials, axis=0)
-        ax.plot(time_x, grand_mean, color='black', linewidth=2.5, label=f'Mean (n={len(delta_trials)} trials)')
-        
-        # Formatting
-        ax.axvline(0, color='k', linestyle='--', alpha=0.7)
-        #ax.axhline(0, color='gray', linestyle=':', alpha=0.5) # Zero-line reference
-        
-        ax.set_xlabel('Time from Tone (s)', fontweight='bold')
-        ax.set_ylabel('$\Delta$Vm (mV)', fontweight='bold')
-        ax.set_title(f"{mname}_{target_cell_counter}_{ctype} - {plot_target} Trials", fontweight='bold')
-        #ax.legend(frameon=False, loc='upper right')
-        
-        # Keep your specific limits
-        ax.set_xlim(-0.2, 0.3)
-        ax.set_ylim(-5, 15)
-        sns.despine()
-        plt.tight_layout()
-        # Create a dynamic filename using your variables
-        svg_filename = f"{mname}_Cell{target_cell_counter}_{ctype}_whitenoise_{plot_target}_n_{len(all_trials_to_plot)}.svg"
-        svg_path = os.path.join(savedir,svg_filename)
-        # Save the figure. transparent=True removes the white background box
-        plt.savefig(svg_path, format='svg', transparent=True)
-        print(f"Saved figure as: {svg_filename}")
-        plt.show()
+    print("Chords group section skipped (ANALYSIS_TYPE != 'chords').")
 
 
-#%% =========================================================
-# Spontaneous Movement (DLC Tracking & Vm Alignment)
 # =========================================================
-import numpy as np
-import pandas as pd
-import matplotlib.pyplot as plt
-import seaborn as sns
-import os
-import h5py
-from PyQt5.QtWidgets import QApplication, QFileDialog
-
-# 1. Target Configuration
-# Change these to match the cell and sweep you have DLC data for
-target_cell = 2   
-target_sweep = 'Whitenoise' # ['GoNoGo', 'Whitenoise', 'Chords']
-mname = 'MTH084'
-ctype = 'D1'
-
-ws_fs = 20000
-cam0_fs = 200
-baseline_sec = 1.0
-record_sec = 2.0
-# Reuse the user-selected output directory from USER SETTINGS; fall back to the
-# Desktop only if this cell is run standalone before base_savedir is defined.
-savedir = base_savedir if 'base_savedir' in dir() \
-    else r'C:\Users\maoting\OneDrive - NYU Langone Health\Desktop'
-# ---------------------------------------------------------
-# Step 1: Load and Process DLC Data
-# ---------------------------------------------------------
-app = QApplication.instance()
-if app is None: app = QApplication([])
-
-dlc_path, _ = QFileDialog.getOpenFileNames(None, "Select DLC Tracking File", "", "H5 Files (*.h5);;All Files (*.*)")
-
-if not dlc_path:
-    print("No DLC file selected. Exiting block.")
+# WHITENOISE (passive) — MOVEMENT onset analysis (Family A + B)
+# Tone/stimulus-aligned movement by dB (Family A) + ΔVm @ spontaneous movement
+# onset, D1 vs D2 (Family B). Mirrors Sections 3.1/3.2. Needs DLC good-tracking.
+# =========================================================
+#%% WHITENOISE — movement (Family A + B)
+# --- parameters for THIS step (editable on the movement tab, like §3.2) ---
+wn_movement_onset_z = 3.0        # spontaneous movement-onset z threshold
+wn_movement_z_ylim = (-0.75, 2)  # Family A (movement-by-level) y-limits
+wn_movement_z_xlim = (-0.2, 0.5) # Family A x-limits (s)
+wn_vm_onset_ylim = (-4, 10)      # Family B (ΔVm@onset) y-limits
+wn_vm_onset_xlim = (-0.2, 0.5)   # Family B x-limits (s)
+print(f"[WN movement] ANALYSIS_TYPE = {ANALYSIS_TYPE!r}")
+if ANALYSIS_TYPE == 'whitenoise':
+    if '_passive_movement_analysis' not in dir():
+        print("[WN movement] ERROR: run Steps 1-3 first "
+              "(the movement helper is defined in the settings step).")
+    else:
+        _wn_mov_dir = os.path.join(analysis_folder, 'Whitenoise_movement')
+        os.makedirs(_wn_mov_dir, exist_ok=True)
+        _passive_movement_analysis('Whitenoise', WHITENOISE_LABELS, DB_MAP,
+                                   _wn_mov_dir, onset_z=wn_movement_onset_z,
+                                   mov_ylim=wn_movement_z_ylim,
+                                   vm_ylim=wn_vm_onset_ylim,
+                                   mov_xlim=wn_movement_z_xlim,
+                                   vm_xlim=wn_vm_onset_xlim)
 else:
-    filename = dlc_path[0]
-    print(f"Loading tracking data from: {filename}")
+    print("Whitenoise movement section skipped (ANALYSIS_TYPE != 'whitenoise').")
 
-    with h5py.File(filename, 'r') as f:
-        key = list(f.keys())
-        
-    df_dlc = pd.read_hdf(filename, key=key[0])
 
-    # Kinematics processing (Whisker 1)
-    shuffle_name = df_dlc.columns[0][0]
-    w1 = df_dlc[shuffle_name]['Whisker_1'].copy()
-    
-    time_diff = 1 / cam0_fs
-    w1['dt'] = time_diff
-    w1['dx'] = w1['x'].diff()
-    w1['dy'] = w1['y'].diff()
-    w1['distance (pixels)'] = np.sqrt(w1['dx']**2 + w1['dy']**2).fillna(0)
-    w1['Z-score_Distance'] = ((w1['distance (pixels)'] - w1['distance (pixels)'].mean()) / w1['distance (pixels)'].std(ddof=0)).fillna(0)
-
-    # ---------------------------------------------------------
-    # Step 2: Find Movement Onsets (Camera Frames)
-    # ---------------------------------------------------------
-    # (Using your updated filter function)
-    def Movement_onset_filter(data=[], threshold=2, datatype='Z-score_Distance', fs=200, min_ITI=0.3, baseline=0.2, base_thres=0.2):
-        index = []
-        i = 0
-        while i < len(data):
-            i = i + 1 
-            if i-1 < len(data) and data[datatype].iloc[i-1] > threshold:
-                if i-1-(baseline*fs) >= 0:
-                    i = int(i)
-                    base = data[datatype].iloc[int(i-1-baseline*fs):i].mean()
-                    if base < base_thres:
-                        index.append(int(i-1))
-                        i = i + int(min_ITI * fs) 
-        return index
-
-    move_frames_cam = Movement_onset_filter(
-        data=w1, threshold=3, datatype='Z-score_Distance', 
-        fs=cam0_fs, min_ITI=1, baseline=0.2, base_thres=0.2
-    )
-
-   # ---------------------------------------------------------
-    # Step 3: Extract Ephys & Auto-Detect Sweep Type
-    # ---------------------------------------------------------
-    sweep_data = final_master_dataset[
-        (final_master_dataset['Cell_counter'] == target_cell) &
-        (final_master_dataset['Sweep_type'] == target_sweep)
-    ]
-
-    if is_excluded(mname, target_cell):
-        print(f"Cell {mname}_{target_cell} is on the exclusion list — skipping.")
-    elif sweep_data.empty:
-        print(f"Error: Could not find Cell {target_cell}, Sweep {target_sweep} in master dataset.")
+# =========================================================
+# CHORDS (passive) — MOVEMENT onset analysis (Family A + B)
+# =========================================================
+#%% CHORDS — movement (Family A + B)
+# --- parameters for THIS step (editable on the movement tab, like §3.2) ---
+ch_movement_onset_z = 3.0        # spontaneous movement-onset z threshold
+ch_movement_z_ylim = (-0.75, 2)  # Family A (movement-by-level) y-limits
+ch_movement_z_xlim = (-0.2, 0.5) # Family A x-limits (s)
+ch_vm_onset_ylim = (-4, 10)      # Family B (ΔVm@onset) y-limits
+ch_vm_onset_xlim = (-0.2, 0.5)   # Family B x-limits (s)
+print(f"[Chords movement] ANALYSIS_TYPE = {ANALYSIS_TYPE!r}")
+if ANALYSIS_TYPE == 'chords':
+    if '_passive_movement_analysis' not in dir():
+        print("[Chords movement] ERROR: run Steps 1-3 first "
+              "(the movement helper is defined in the settings step).")
     else:
-        sweep_row = sweep_data.iloc[0]
-        raw_vm_array = sweep_row['Sweep_ws_Vm']
-        sweep_type = sweep_row['Sweep_type']  
-        
-        print(f"Detected Sweep Type: {sweep_type}")
-        
-        sound_ws_indices = [] # Default to an empty list
-        
-        # Only attempt to decode Bonsai if the sweep type supports it AND data exists
-        if sweep_type in ['GoNoGo', 'Whitenoise', 'Chords'] and sweep_row['Bonsai_StateTransitions'] is not None:
-            # Decode Bonsai Data
-            bonsai = sweep_row['Bonsai_StateTransitions'][0]
-            bonsai['Id'] = decode_data(bonsai['Id'])
-            bon_pd = pd.DataFrame(bonsai)
-            
-            # Extract the exact Wavesurfer indices where sounds played based on Sweep Type
-            if sweep_type in ['GoNoGo', 'Chords']:
-                sound_events = bon_pd[bon_pd['Id'].isin(['Go', 'NoGo', 'CatchTrial', 'Tone'])]
-                sound_ws_indices = sound_events['Wavesurfer'].dropna().astype(float).values
-            elif sweep_type == 'Whitenoise':
-                valid_sounds = bon_pd.dropna(subset=['Sound'])
-                sound_events = valid_sounds[valid_sounds['Sound'].isin([15, 16, 17, 18])]
-                sound_ws_indices = sound_events['Wavesurfer'].dropna().astype(float).values
-        else:
-            print(f"Note: No Bonsai states for '{sweep_type}'. All movements will be treated as spontaneous.")
-
-        # ---------------------------------------------------------
-        # Step 4: Cross-Modal Alignment & Exclusion Filter
-        # ---------------------------------------------------------
-        ratio = ws_fs / cam0_fs  # 20000 / 200 = 100
-        
-        move_thres_ws = 0.3 * ws_fs       # 300 ms before sound
-        res_max_thres_ws = 1 * ws_fs   # 150 ms after sound
-        
-        spontaneous_ws_indices = []
-        
-        for cam_frame in move_frames_cam:
-            # Convert Camera Frame -> Wavesurfer Index
-            move_ws_idx = cam_frame * ratio
-            
-            is_spontaneous = True
-            for sound_idx in sound_ws_indices:
-                forbidden_start = sound_idx - move_thres_ws
-                forbidden_end = sound_idx + res_max_thres_ws
-                
-                # Collision detected!
-                if forbidden_start <= move_ws_idx <= forbidden_end:
-                    is_spontaneous = False
-                    break 
-                    
-            if is_spontaneous:
-                spontaneous_ws_indices.append(int(move_ws_idx))
-
-        print(f"DLC Movements Detected: {len(move_frames_cam)} | Spontaneous (Untriggered): {len(spontaneous_ws_indices)}")
-
-        # ---------------------------------------------------------
-        # Step 5: Slice and Plot Spontaneous Vm (RAW)
-        # ---------------------------------------------------------
-        if len(spontaneous_ws_indices) == 0:
-            print("No spontaneous movements found after filtering.")
-        else:
-            baseline_samples = int(baseline_sec * ws_fs)
-            record_samples = int(record_sec * ws_fs)
-            
-            spontaneous_trials = []
-            
-            for ws_center in spontaneous_ws_indices:
-                start_idx = ws_center - baseline_samples
-                end_idx = ws_center + record_samples + 1
-                
-                if start_idx >= 0 and end_idx < len(raw_vm_array):
-                    clip = raw_vm_array[start_idx:end_idx]
-                    
-                    # Simply append the raw trace directly
-                    spontaneous_trials.append(clip)
-            
-            # --- PLOTTING ---
-            fig, ax = plt.subplots(figsize=(8, 6))
-            time_x = np.linspace(-baseline_sec, record_sec, len(spontaneous_trials[0]))
-            
-            for trial in spontaneous_trials:
-                ax.plot(time_x, trial, color='k', alpha=0.15, linewidth=1)
-                
-            grand_mean = np.mean(spontaneous_trials, axis=0)
-            ax.plot(time_x, grand_mean, color='k', linewidth=2.5, label=f'Mean (n={len(spontaneous_trials)})')
-            
-            ax.axvline(0, color='k', linestyle='--', alpha=0.7, label='Movement Onset')
-            
-            ax.set_xlabel('Time from Movement (s)', fontweight='bold')
-            ax.set_ylabel('Vm (mV)', fontweight='bold')  # Updated label
-            ax.set_title(f"{mname}_{target_cell}_{ctype} - Spontaneous Whisker Movement", fontweight='bold')
-            #ax.legend(frameon=False, loc='upper right')
-            
-            # Zoom to the critical window around the movement
-            ax.set_xlim(-0.2, 0.3) 
-            ax.set_ylim(-71, -63)  # You may want to adjust this for raw Vm ranges!
-            
-            sns.despine()
-            plt.tight_layout()
-            # Create a dynamic filename using your variables
-            svg_filename = f"{mname}_Cell{target_cell}_{ctype}_movement_onset_n_{len(spontaneous_ws_indices)}.svg"
-            svg_path = os.path.join(savedir,svg_filename)
-        
-            # Save the figure. transparent=True removes the white background box
-            plt.savefig(svg_path, format='svg', transparent=True)
-            print(f"Saved figure as: {svg_filename}")
-            plt.show()
-#%%
-# =========================================================
-# PyQtGraph: Interactive Full Sweep Alignment
-# =========================================================
-
-# 1. Ensure a Qt application instance exists
-app = QApplication.instance()
-if app is None:
-    app = QApplication([])
-
-# 2. Create the main interactive window
-win = pg.GraphicsLayoutWidget(show=True, title=f"Sweep Overview: {mname} Cell {target_cell}")
-win.resize(1200, 800)
-win.setBackground('w') # Set background to white for a cleaner look
-
-# 3. Create True Time Arrays (in seconds)
-time_ws = np.arange(len(raw_vm_array)) / ws_fs
-time_cam = np.arange(len(w1)) / cam0_fs
-
-# ---------------------------------------------------------
-# TOP PLOT: Raw Vm Trace
-# ---------------------------------------------------------
-p1 = win.addPlot(row=0, col=0, title="<b>Raw Vm Trace</b>")
-p1.setLabel('left', 'Vm', units='V') # PyQtGraph auto-scales to mV if you pass V, so labeling is tricky. Let's stick to literal units.
-p1.setLabel('left', 'Vm (mV)')
-p1.showGrid(x=True, y=True, alpha=0.3)
-
-# Enable auto-downsampling for lightning-fast panning on 20kHz data
-p1.setClipToView(True)
-p1.setDownsampling(mode='peak', auto=True) 
-
-# Plot the Vm (Black line)
-p1.plot(time_ws, raw_vm_array, pen=pg.mkPen('k', width=1))
-
-# Add Legend to Top Plot
-legend = p1.addLegend(offset=(10, 10))
-# Create invisible dummy lines just for the legend labels
-legend.addItem(pg.PlotDataItem(pen=pg.mkPen('r', width=2, style=Qt.DashLine)), 'Tone Delivered')
-legend.addItem(pg.PlotDataItem(pen=pg.mkPen('g', width=2)), 'DLC Movement Onset')
-
-# ---------------------------------------------------------
-# BOTTOM PLOT: DLC Whisker Kinematics
-# ---------------------------------------------------------
-p2 = win.addPlot(row=1, col=0, title="<b>Whisker Kinematics</b>")
-p2.setLabel('left', 'Speed', units='Z-Score')
-p2.setLabel('bottom', 'Time', units='s')
-p2.showGrid(x=True, y=True, alpha=0.3)
-
-# Link the X-axis of the bottom plot to the top plot!
-p2.setXLink(p1)
-
-# Plot the DLC Data (Blue line). Must convert pandas column to numpy array!
-dlc_array = w1['Z-score_Distance'].to_numpy()
-p2.plot(time_cam, dlc_array, pen=pg.mkPen((0, 114, 189), width=1.5)) # MATLAB Blue
-
-# Add the horizontal movement threshold line
-thresh_line = pg.InfiniteLine(pos=4, angle=0, pen=pg.mkPen('gray', style=Qt.DashLine))
-p2.addItem(thresh_line)
-
-# ---------------------------------------------------------
-# OVERLAYS: Add Vertical Lines for Tones and Movements
-# ---------------------------------------------------------
-# Add Tones (Red Dashed Lines)
-for s_idx in sound_ws_indices:
-    tone_sec = s_idx / ws_fs
-    line_top = pg.InfiniteLine(pos=tone_sec, angle=90, pen=pg.mkPen('r', width=1.5, style=Qt.DashLine))
-    line_bot = pg.InfiniteLine(pos=tone_sec, angle=90, pen=pg.mkPen('r', width=1.5, style=Qt.DashLine))
-    p1.addItem(line_top)
-    p2.addItem(line_bot)
-
-# Add Movements (Green Solid Lines)
-for m_frame in move_frames_cam:
-    move_sec = m_frame / cam0_fs
-    line_top = pg.InfiniteLine(pos=move_sec, angle=90, pen=pg.mkPen('g', width=1.5))
-    line_bot = pg.InfiniteLine(pos=move_sec, angle=90, pen=pg.mkPen('g', width=1.5))
-    p1.addItem(line_top)
-    p2.addItem(line_bot)
-
-# ---------------------------------------------------------
-# Execution
-# ---------------------------------------------------------
-# Ensure both plots start fully zoomed out to the data limits
-p1.autoRange()
-
-# Run the PyQtGraph event loop
-pg.exec()
-#%% The first lick
-import numpy as np
-import matplotlib.pyplot as plt
-import seaborn as sns
-
-def align_to_first_response_lick(vm_trials, lfp_trials, lick_trials, fs, tone_baseline_sec=1.0, response_window_sec=1.0, pre_lick_sec=0.5, post_lick_sec=1.0, threshold=0.2):
-    """
-    Finds the first lick (> 0.2V) ONLY within the designated response window following the tone.
-    Extracts a new window of data centered exactly on that specific lick.
-    """
-    aligned_vm = []
-    aligned_lfp = []
-    aligned_lick = []
-    
-    # Calculate slice sizes
-    pre_samples = int(pre_lick_sec * fs)
-    post_samples = int(post_lick_sec * fs)
-
-    # Calculate exact array indices for the Tone and the end of the Response Window
-    tone_idx = int(tone_baseline_sec * fs)
-    window_end_idx = int((tone_baseline_sec + response_window_sec) * fs)
-
-    for i in range(len(lick_trials)):
-        lick_trace = lick_trials[i]
-        vm_trace = vm_trials[i]
-        
-        has_lfp = len(lfp_trials) > 0 and len(lfp_trials[i]) > 0
-        lfp_trace = lfp_trials[i] if has_lfp else []
-
-        # ---------------------------------------------------------
-        # CRITICAL FIX: Only look for licks inside the response window!
-        # ---------------------------------------------------------
-        valid_lick_window = lick_trace[tone_idx:window_end_idx]
-        
-        # Find threshold crossings within this specific window
-        crossings = np.where(np.array(valid_lick_window) >= threshold)[0]
-
-        # If a lick occurred in the valid window
-        if len(crossings) > 0:
-            # Map the local window index back to the true index in the full trace
-            first_lick_idx = tone_idx + crossings[0]
-
-            # Safety check: Ensure the slice won't go out of bounds
-            if (first_lick_idx - pre_samples >= 0) and (first_lick_idx + post_samples < len(lick_trace)):
-
-                aligned_vm.append(vm_trace[first_lick_idx - pre_samples : first_lick_idx + post_samples])
-                aligned_lick.append(lick_trace[first_lick_idx - pre_samples : first_lick_idx + post_samples])
-
-                if has_lfp:
-                    aligned_lfp.append(lfp_trace[first_lick_idx - pre_samples : first_lick_idx + post_samples])
-
-    return aligned_vm, aligned_lfp, aligned_lick
-#%%
-import numpy as np
-import pyqtgraph as pg
-import matplotlib.pyplot as plt
-import seaborn as sns
-from PyQt5.QtWidgets import QApplication
-from PyQt5.QtCore import Qt
-import pandas as pd
-
-# =========================================================
-# Lick-Aligned Plotting: Matplotlib (Vm) + PyQtGraph (Preview)
-# =========================================================
-target_cell = 2        # <-- Change this to the Cell you want to view
-target_outcome = 'Hit' # Options: 'Hit', 'CatchHit'
-mname = 'MTH084'
-ctype = 'D1'
-
-ws_fs = 20000
-pre_lick = 0.5  
-post_lick = 1.0 
-
-# --- 1. Extract the Data (Assuming final_master_dataset exists) ---
-sweep_data = final_master_dataset[
-    (final_master_dataset['Cell_counter'] == target_cell) &
-    (final_master_dataset['Sweep_type'] == 'GoNoGo')
-]
-
-if is_excluded(mname, target_cell):
-    print(f"Cell {mname}_{target_cell} is on the exclusion list — skipping.")
-elif sweep_data.empty:
-    print(f"Error: No GoNoGo sweeps found for Cell {target_cell}.")
+        _ch_mov_dir = os.path.join(analysis_folder, 'Chords_movement')
+        os.makedirs(_ch_mov_dir, exist_ok=True)
+        _passive_movement_analysis('Chords', CHORD_LABELS, CHORD_MAP, _ch_mov_dir,
+                                   onset_z=ch_movement_onset_z,
+                                   mov_ylim=ch_movement_z_ylim,
+                                   vm_ylim=ch_vm_onset_ylim,
+                                   mov_xlim=ch_movement_z_xlim,
+                                   vm_xlim=ch_vm_onset_xlim)
 else:
-    sweep_row = sweep_data.iloc[0]
-    trimmedtime = sweep_row['Trimmed_time']
-    vm = sweep_row['Sweep_ws_Vm']
-    lfp = sweep_row['Sweep_ws_LFP']
-    lick = sweep_row['Sweep_ws_licks']
-    
-    ws_data = {'Vm': vm, 'LFP': lfp, 'Licks': lick} if isinstance(lfp, (list, np.ndarray)) else {'Vm': vm, 'Licks': lick}
-        
-    bonsai = sweep_row['Bonsai_StateTransitions'][0]
-    bonsai['Id'] = decode_data(bonsai['Id'])
-    bon_pd = pd.DataFrame(bonsai)
+    print("Chords movement section skipped (ANALYSIS_TYPE != 'chords').")
 
-    print(f"Extracting Go/NoGo epochs for Cell {target_cell}...")
-    epochs = extract_trial_epochs(
-        ws_data=ws_data, timeframe=[trimmedtime[0], trimmedtime[1]],
-        result_dict=bon_pd, sampling_rate=ws_fs, baseline=1.0, record=2.0
-    )
 
-    # --- 2. Align to the First Response Lick ---
-    vm_aligned, lfp_aligned, lick_aligned = align_to_first_response_lick(
-        vm_trials=epochs[target_outcome]['vm'], 
-        lfp_trials=epochs[target_outcome].get('lfp', []), 
-        lick_trials=epochs[target_outcome]['lick'], 
-        fs=ws_fs, tone_baseline_sec=1.0, response_window_sec=1.0,     
-        pre_lick_sec=pre_lick, post_lick_sec=post_lick, threshold=0.2          
-    )
-
-    if len(vm_aligned) == 0:
-        print(f"No valid '{target_outcome}' licks found.")
+# =========================================================
+# WHITENOISE (passive) — REPRESENTATIVE cell (like Section 4.5)
+# Plots ONE cell's ΔVm per dB level (its own trials, grey + mean±SEM across
+# trials). PICK the cell to inspect right here with wn_rep_* (editable on THIS
+# step in the GUI). Skipped if excluded; falls back to the first WN cell if the
+# named cell isn't found.
+# =========================================================
+#%% WHITENOISE — representative cell
+# --- choose the representative Whitenoise cell (editable on this step) ---
+wn_rep_mouse = 'MTH084'
+wn_rep_cell  = 1
+wn_rep_ctype = 'D1'
+if ANALYSIS_TYPE == 'whitenoise':
+    if is_excluded(wn_rep_mouse, wn_rep_cell):
+        print(f"Representative WN cell {wn_rep_mouse}_{wn_rep_cell} "
+              f"is excluded — skipping.")
     else:
-        time_x = np.linspace(-pre_lick, post_lick, len(vm_aligned[0]))
-        has_lfp = len(lfp_aligned) > 0
-
-        # Calculate Grand Mean without baseline subtraction
-        grand_mean_vm = np.mean(vm_aligned, axis=0)
-
-        # =========================================================
-        # OUTPUT 1: Matplotlib (Publication-Ready Vm Only)
-        # =========================================================
-        fig, ax_vm = plt.subplots(figsize=(8, 6))
-        
-        # Plot Individual Raw Trials
-        for trial in vm_aligned:
-            ax_vm.plot(time_x, trial, color='k', alpha=0.15, linewidth=1)
-            
-        # Plot Grand Mean
-        ax_vm.plot(time_x, grand_mean_vm, color='k', linewidth=2.5, label=f'Mean (n={len(vm_aligned)})')
-        
-        # Formatting
-        ax_vm.axvline(0, color='black', linestyle='--', alpha=0.8, label='First Lick')
-        
-        ax_vm.set_ylabel('Vm (mV)', fontweight='bold')
-        ax_vm.set_xlabel('Time from First Lick (s)', fontweight='bold')
-        ax_vm.set_title(f"{mname}_{target_cell}_{ctype} - Vm Aligned to Lick", fontweight='bold')
-        #ax_vm.legend(frameon=False, loc='upper right')
-        
-        ax_vm.set_xlim(-0.2, 0.3) # Zoom to the action
-        ax_vm.set_ylim(-72, -64) # Commented out: adjust based on your cell's actual resting potential!
-        sns.despine()
-        plt.tight_layout()
-        # Create a dynamic filename using your variables
-        svg_filename = f"{mname}_Cell{target_cell}_{ctype}_{target_outcome}_firstlick_n_{len(vm_aligned)}.svg"
-        svg_path = os.path.join(savedir,svg_filename)
-    
-        # Save the figure. transparent=True removes the white background box
-        plt.savefig(svg_path, format='svg', transparent=True)
-        print(f"Saved figure as: {svg_filename}")
-        # We use block=False so the script continues and launches PyQtGraph immediately
-        plt.show(block=False) 
-
-        # =========================================================
-        # OUTPUT 2: PyQtGraph (Interactive Multi-Panel Preview)
-        # =========================================================
-        app = QApplication.instance()
-        if app is None: app = QApplication([])
-
-        win_multi = pg.GraphicsLayoutWidget(show=True, title=f"Alignment Preview - Cell {target_cell}")
-        win_multi.resize(1000, 800)
-        win_multi.setBackground('w')
-
-        # --- Vm Panel ---
-        p_vm = win_multi.addPlot(row=0, col=0, title=f"<b>Vm ({target_outcome} Trials)</b>")
-        p_vm.setLabel('left', 'Vm (mV)')
-        p_vm.showGrid(x=True, y=True, alpha=0.3)
-        p_vm.setClipToView(True); p_vm.setDownsampling(mode='peak', auto=True)
-
-        for trial in vm_aligned:
-            p_vm.plot(time_x, trial, pen=pg.mkPen(color=(0, 0, 0, 40), width=1)) 
-        p_vm.plot(time_x, grand_mean_vm, pen=pg.mkPen('r', width=2.5))
-        p_vm.addItem(pg.InfiniteLine(pos=0, angle=90, pen=pg.mkPen('r', style=Qt.DashLine)))
-
-        # --- LFP Panel ---
-        if has_lfp:
-            p_lfp = win_multi.addPlot(row=1, col=0, title="<b>LFP</b>")
-            p_lfp.setLabel('left', 'LFP (µV)')
-            p_lfp.setXLink(p_vm)
-            p_lfp.showGrid(x=True, y=True, alpha=0.3)
-            p_lfp.setClipToView(True); p_lfp.setDownsampling(mode='peak', auto=True)
-
-            for trial in lfp_aligned:
-                p_lfp.plot(time_x, trial, pen=pg.mkPen(color=(0, 0, 0, 40), width=1))
-            p_lfp.plot(time_x, np.mean(lfp_aligned, axis=0), pen=pg.mkPen('k', width=2.5))
-            p_lfp.addItem(pg.InfiniteLine(pos=0, angle=90, pen=pg.mkPen('r', style=Qt.DashLine)))
-
-        # --- Lick Sensor Panel ---
-        p_lick = win_multi.addPlot(row=2 if has_lfp else 1, col=0, title="<b>Lick Sensor</b>")
-        p_lick.setLabel('left', 'Sensor (V)')
-        p_lick.setLabel('bottom', 'Time from First Lick (s)')
-        p_lick.setXLink(p_vm)
-        p_lick.showGrid(x=True, y=True, alpha=0.3)
-
-        for trial in lick_aligned:
-            p_lick.plot(time_x, trial, pen=pg.mkPen(color=(230, 171, 2, 70), width=1)) 
-        p_lick.plot(time_x, np.mean(lick_aligned, axis=0), pen=pg.mkPen('k', width=2.5))
-        p_lick.addItem(pg.InfiniteLine(pos=0, angle=90, pen=pg.mkPen('r', style=Qt.DashLine)))
-        p_lick.addItem(pg.InfiniteLine(pos=0.2, angle=0, pen=pg.mkPen('gray', style=Qt.DashLine)))
-
-        # Execute PyQtGraph
-        pg.exec()
-
-
-      
-#%% Intrinsic property analysis
-# 1. Filter for Characterization sweeps ONCE for the whole dataset
-char_data = final_master_dataset.loc[(final_master_dataset['Sweep_type'] == 'Characterization') &
-                                     (final_master_dataset['AP_threshold_mV'].isna() == False)].reset_index(drop=True)
-char_data = apply_exclusions(char_data, label='Intrinsic property analysis')
-#c_group = char_data[''].groupby(['Cell_type', 'Group']).mean()
-intrinsic_key = ['Rheobase_pA','AP_1_2_width_ms','Resting_Membrane_Potential_mV','Membrane_Resistance_MΩ','AP_peak_mV', 
-                  'AP_threshold_mV','Amplitude_mV','Peak_upstroke_mV_ms','Peak_downstroke_mV_ms', 'Voltage_Sag_mV']
-group = char_data['Group'].drop_duplicates().to_numpy()
-
-cin = char_data.loc[char_data['Cell_type']=='CIN']
-
-
-sns.set_theme(style="ticks", context="talk")
-fig, ax = plt.subplots(figsize=(10, 6))
-
-# Define a color palette for the behavioral groups
-#palette = {'': '#2ca02c', 'NoGo': '#d62728'}
-
-# A. Plot the Raw Data Scatter
-# dodge=True separates the behavior groups side-by-side
-sns.stripplot(
-    data=char_data,
-    x='Group',
-    y='AP_1_2_width_ms',
-    hue='Cell_type',
-    #palette=palette,
-    dodge=True,
-    alpha=0.3,         # Make points transparent so the mean stands out
-    jitter=0.2,        # Spread points horizontally to prevent overlap
-    zorder=1,          # Push points to the background layer
-    legend=False,      # Hide legend here to prevent duplicates
-    ax=ax
-    )
-
-# B. Plot the Mean and SEM
-# errorbar=('se', 1) automatically calculates the Standard Error of the Mean
-sns.pointplot(
-    data=char_data,
-    x='Group',
-    y='AP_1_2_width_ms',
-    hue='Cell_type',
-    #palette=palette,
-    dodge=0.53,        # Align the means with the dodged scatter points
-    errorbar=('se', 1), 
-    capsize=0.1,       # Add horizontal caps to the error bars
-    markers='D',       # Use a diamond marker for the mean
-    linestyle='none',  # Do not connect means across different cell types
-    err_kws={'linewidth': 2.5}, # Thicken the error bars
-    zorder=2,          # Pull the mean/SEM to the foreground layer
-    ax=ax
-    )
-
-# ---------------------------------------------------------
-# 3. Formatting and Cleanup
-# ---------------------------------------------------------
-#ax.set_title('Firing Rates by Cell Type and Behavioral Outcome', pad=20, fontweight='bold')
-ax.set_xlabel('Group', fontweight='bold')
-ax.set_ylabel('AP_1_2_width_ms', fontweight='bold')
-
-# Clean up the legend
-handles, labels = ax.get_legend_handles_labels()
-ax.legend(handles, labels, title='Cell_type', frameon=False, 
-          bbox_to_anchor=(1.05, 1), loc='upper left')
-
-sns.despine() # Remove top and right borders for a cleaner look
-plt.tight_layout()
-
-plt.show()
-
-#%%
-
-for key in intrinsic_key:
-    c_group = char_data.groupby(['Cell_type', 'Group'])[key]
-    sns.set_theme(style="ticks", context="talk")
-    fig, ax = plt.subplots(figsize=(10, 6))
-    
-    # Define a color palette for the behavioral groups
-    palette = {'': '#2ca02c', 'NoGo': '#d62728'}
-    
-    # A. Plot the Raw Data Scatter
-    # dodge=True separates the behavior groups side-by-side
-    sns.stripplot(
-        data=df,
-        x='Cell_Type',
-        y='Firing_Rate',
-        hue='Behavioral_Group',
-        palette=palette,
-        dodge=True,
-        alpha=0.3,         # Make points transparent so the mean stands out
-        jitter=0.2,        # Spread points horizontally to prevent overlap
-        zorder=1,          # Push points to the background layer
-        legend=False,      # Hide legend here to prevent duplicates
-        ax=ax
-        )
-    
-    # B. Plot the Mean and SEM
-    # errorbar=('se', 1) automatically calculates the Standard Error of the Mean
-    sns.pointplot(
-        data=df,
-        x='Cell_Type',
-        y='Firing_Rate',
-        hue='Behavioral_Group',
-        palette=palette,
-        dodge=0.53,        # Align the means with the dodged scatter points
-        errorbar=('se', 1), 
-        capsize=0.1,       # Add horizontal caps to the error bars
-        markers='D',       # Use a diamond marker for the mean
-        linestyle='none',  # Do not connect means across different cell types
-        err_kws={'linewidth': 2.5}, # Thicken the error bars
-        zorder=2,          # Pull the mean/SEM to the foreground layer
-        ax=ax
-        )
-
-    # ---------------------------------------------------------
-    # 3. Formatting and Cleanup
-    # ---------------------------------------------------------
-    ax.set_title('Firing Rates by Cell Type and Behavioral Outcome', pad=20, fontweight='bold')
-    ax.set_xlabel('Cell Type', fontweight='bold')
-    ax.set_ylabel('Firing Rate (Hz)', fontweight='bold')
-    
-    # Clean up the legend
-    handles, labels = ax.get_legend_handles_labels()
-    ax.legend(handles, labels, title='Behavioral Group', frameon=False, 
-              bbox_to_anchor=(1.05, 1), loc='upper left')
-    
-    sns.despine() # Remove top and right borders for a cleaner look
-    plt.tight_layout()
-    
-    plt.show()
-    
-# 2. Group by your two categories and grab the last row for each group
-# This automatically drops any empty combinations so it never crashes!
-c_group = char_data.groupby(['Cell_type', 'Group'])
-for index, row in c_group:
-    print(row)
-    c = row['Cell_type']
-    g = row['Group']
-    
-    # c_g_data is a Series containing your dictionaries
-    c_g_data = char_data.loc[(char_data['Cell_type']==c) & (char_data['Group']==g)]
-    c_g_fillna = c_g_data.loc[c_g_data['AP_threshold_mV'].isna() == False].reset_index(drop=True)
-    
-    meta_files = {}
-    
-    
-    
-    
-    for key in dataset.keys():
-        if key in meta_files:
-            dataset[key].append(meta_files[key])
+        _rep_dir = os.path.join(analysis_folder, 'Whitenoise_representative')
+        os.makedirs(_rep_dir, exist_ok=True)
+        _wn_all = final_master_dataset[
+            final_master_dataset['Sweep_type'] == 'Whitenoise']
+        _one = _wn_all[
+            (_wn_all['Mouse_ID'].astype(str) == str(wn_rep_mouse)) &
+            (_wn_all['Cell_counter'] == int(wn_rep_cell))]
+        _rep_label = f"{wn_rep_mouse}_{wn_rep_cell} ({wn_rep_ctype})"
+        if _one.empty and not _wn_all.empty:
+            # Configured cell absent -> fall back to the first Whitenoise cell so a
+            # representative figure is still produced (log the substitution).
+            _fr = _wn_all.iloc[0]
+            _one = _wn_all[
+                (_wn_all['Mouse_ID'].astype(str) == str(_fr['Mouse_ID'])) &
+                (_wn_all['Cell_counter'] == _fr['Cell_counter'])]
+            _rep_label = (f"{_fr['Mouse_ID']}_{int(_fr['Cell_counter'])} "
+                          f"({_fr.get('Cell_type')})")
+            print(f"Representative WN cell {wn_rep_mouse}_"
+                  f"{wn_rep_cell} not found — using first available "
+                  f"Whitenoise cell {_rep_label} instead. "
+                  f"(Set wn_rep_mouse/_cell on THIS step to pick.)")
+        if _one.empty:
+            print("Representative WN: no Whitenoise cells available.")
         else:
-            dataset[key].append(None)
-    
-    # Loop directly through the dictionaries in that Series
-    intrinsic = {}
-    for keys in intrinsic_list:
-        if keys not in dataset:
-            dataset[keys] = []
-    for my_dict in c_g_fillna['Intrinsic_property']:
-        # my_dict is the actual dictionary! We just grab the key from it.
-        data = my_dict['Intrinsic_property']
-        for keys in intrinsic_list:
-            dataset[keys] = []
-        print(data)
-        
+            # This cell's per-trial epochs per level (representative: unit=trial).
+            _rep_level_trials = {lbl: [] for lbl in WHITENOISE_LABELS}
+            for _, _r in _one.iterrows():
+                _tt, _vm = _r.get('Trimmed_time'), _r.get('Sweep_ws_Vm')
+                _bon = _r.get('Bonsai_StateTransitions')
+                if _tt is None or _vm is None or _bon is None:
+                    continue
+                _bp = normalize_bonsai_dataframe(_bon[0])
+                if 'Sound' not in _bp.columns:
+                    continue
+                _eps = extract_whitenoise_epochs(
+                    ws_data={'Vm': _vm}, timeframe=[_tt[0], _tt[1]],
+                    result_dict=_bp, sampling_rate=ws_fs,
+                    baseline=passive_baseline_sec, record=passive_record_sec)
+                for _lbl in WHITENOISE_LABELS:
+                    for _e in _eps.get(_lbl, {}).get('vm', []):
+                        _rep_level_trials[_lbl].append(np.asarray(_e, dtype=float))
+            _rep_n = sum(len(v) for v in _rep_level_trials.values())
+            print(f"Representative WN {_rep_label}: {_rep_n} trial(s) across "
+                  f"{len(WHITENOISE_LABELS)} levels")
+            _rep_tag = _rep_label.split(' ')[0].replace('_', 'Cell')
+            plot_passive_level_panels(
+                _rep_level_trials, WHITENOISE_LABELS, fs=ws_fs,
+                baseline_sec=passive_baseline_sec, record_sec=passive_record_sec,
+                stim_dur_sec=passive_stim_dur_sec, xlim=passive_xlim,
+                ylim=passive_ylim, unit='trial',
+                stim_colors={'80dB': '#e8524f', '70dB': '#f4a24e',
+                             '60dB': '#f2e84f', '50dB': '#7fbf7b'},
+                title=f'White noise — representative {_rep_label}',
+                save_dir=_rep_dir,
+                save_name_base=f'Whitenoise_representative_{_rep_tag}',
+                preview=preview_figures, **SAVE_KW)
+            print(f"✅ Representative WN figure saved to: {_rep_dir}")
+else:
+    print("Whitenoise representative section skipped.")
 
 
-
-
-#%%
-ind_figure = True
-for h5_filename in h5filepath:
-    my_data = load_h5_to_dict(h5_filename)
-    my_data_pd = h5_dict_pd(my_data)
-    path = os.path.dirname(h5_filename)
-    del my_data
-    # Basic information
-    sampling_rate = my_data_pd['Sweep_ws_sampling_rate'][0]
-    m_id = my_data_pd['Mouse_ID'][0]
-    group = my_data_pd['Group'][0]
-    sex = my_data_pd['Mouse_sex'][0]
-    treat = my_data_pd['Treatment'][0]
-    admin = my_data_pd['Administration'][0]
-    dose = my_data_pd['Dose'][0]
-    # Create a folder for saving of individual data
-    foldername = m_id + '_Analyzed_Data'
-    pathtosave = os.path.join(path,foldername)
-    if not os.path.exists(pathtosave):
-        os.makedirs(pathtosave)
-    # Go/NoGo
-    chara_data = my_data_pd.loc[my_data_pd['Sweep_type']=='GoNoGo']
-    chara_data = apply_exclusions(chara_data, label=f'Per-mouse figures: {m_id}')
-    cell_id = chara_data['Cell_counter'].drop_duplicates()
-    # Data trimmer for behaviors
-    # Preview all behavior wavesurfer data
-    for cell in cell_id:
-        cell_datafram = chara_data.loc[chara_data['Cell_counter']==int(cell)].reset_index(drop=True)
-        cell_type = cell_datafram['Cell_type'][0]
-        for sweep in cell_datafram['Sweep_counter']:
-            cell_data = cell_datafram.loc[cell_datafram['Sweep_counter']==sweep].reset_index(drop=True)
-            if ", " in cell_data['Brain_Region'][0]:
-                brain_vm = cell_data['Brain_Region'][0].split(', ')[0][2:-1]
-                brain_lfp = cell_data['Brain_Region'][0].split(', ')[1][1:-2]
-                lfp = cell_data['Sweep_ws_LFP'][0]
-            else:
-                brain_vm = cell_data['Brain_Region'][0][2:-2]
-            vm = cell_data['Sweep_ws_Vm'][0]
-            lick = cell_data['Sweep_ws_licks'][0]
-            try:
-                lfp
-            except NameError:
-                ws_data = {'Vm':vm,
-                           'Licks':lick}
-            else:
-                ws_data = {'Vm':vm,
-                           'LFP':lfp,
-                           'Licks':lick}
-            bon = cell_datafram['Bonsai_StateTransitions'][0][0]
-            bon_id = decode_data(bon['Id'])
-            bon['Id'] = bon_id
-            bon_pd = pd.DataFrame(bon)
-            bon_noiti = bon_pd.loc[(bon_pd['Id'] == 'Go') | (bon_pd['Id'] == 'NoGo') | (bon_pd['Id'] == 'CatchTrial') ].reset_index(drop=True)
-            tone_dict = {29:'5.6 kHz',
-                         30:'11 kHz',
-                         31:'No tone'}
-            cam0_fs = 200
-            cam1_fs = 60
-            ws_fs = 2*10e3
-            timeframe = cell_data['Trimmed_time'][0]
-            baseline = 1
-            recording = 2
-            # Aligned to Tone
-            epochs = extract_trial_epochs(ws_data=ws_data,
-                timeframe = [timeframe[0],timeframe[1]],
-                result_dict=bon_pd, 
-                sampling_rate=ws_fs, 
-                baseline=baseline, 
-                record=recording
-                )
-            time_list ={'Short':[-0.2,0.3],
-                        'Long':[-0.5,1]}
-            hit_rate = len(epochs['Hit']['vm'])/np.sum(len(epochs['Hit']['vm'])+len(epochs['Miss']['vm']))
-            catch_hit_rate = len(epochs['CatchHit']['vm'])/np.sum(len(epochs['CatchHit']['vm'])+len(epochs['CatchMiss']['vm']))
-            if group == 'GoNoGo_expert' or group == 'Go_expert':
-                false_rate = len(epochs['Timeout']['vm'])/np.sum(len(epochs['Timeout']['vm'])+len(epochs['CorrectRejection']['vm']))
-            else:
-                false_rate = np.nan
-                
-            
-            
-            
-            
-            # Preview data to check if
-            hit_vm = epochs['Hit']['vm']
-            miss_vm = epochs['Miss']['vm']
-            hit_lfp = epochs['Hit']['lfp']
-            miss_lfp = epochs['Miss']['lfp']
-            go = {'vm':hit_vm+miss_vm,
-                  'lfp':hit_lfp+miss_lfp}
-            catch_hit_vm = epochs['CatchHit']['vm']
-            catch_miss_vm = epochs['CatchMiss']['vm']
-            catch_hit_lfp = epochs['CatchHit']['lfp']
-            catch_miss_lfp = epochs['CatchMiss']['lfp']
-            catch = {'vm':catch_hit_vm+catch_miss_vm,
-                     'lfp':catch_hit_lfp+catch_miss_lfp}
-            if group == 'GoNoGo_expert' or group == 'Go_expert':
-                timeout_vm = epochs['Timeout']['vm']
-                correct_rej_vm = epochs['CorrectRejection']['vm']
-                timeout_lfp = epochs['Timeout']['lfp']
-                correct_rej_lfp = epochs['CorrectRejection']['lfp']
-                nogo = {'vm':timeout_vm+correct_rej_vm,
-                        'lfp':timeout_lfp+correct_rej_lfp}
-                t_group = {'Go':go,
-                           'NoGo':nogo,
-                           'Catch':catch}
-            else:
-                t_group = {'Go':go,
-                           'Catch':catch}
-            if ind_figure == True:
-                plt.ioff()
-                dataplotting(data_dict=epochs, m_id=m_id, cell=cell, cell_type=cell_type, path=pathtosave, timerange=time_list, sweep=sweep)
-                dataplotting(data_dict=t_group, m_id=m_id, cell=cell, cell_type=cell_type, path=pathtosave, timerange=time_list, sweep=sweep)
-            dt_ms = 1000 / ws_fs
-            # Total go, nogo, and catch trial analysis
-            # Analyze Go-responsive, Go-non-responsive, NoGo-responsive, NoGo-non-responsive Neurons
-            # early slope
-            slope = []
-            dvm_early = []
-            dvm_mid = []
-            dvm_late = []
-            ap_hist = []
-            for b_group in t_group:
-                for r_group in t_group[b_group]:
-                    if r_group == 'vm':
-                        data = t_group[b_group][r_group]
-                        time = np.arange(len(data[0]))*1000 / ws_fs - baseline*1000
-                        time_base = np.where((time >= -200) & (time <=0 ))[0]
-                        slope_range = np.where((time >= 20) & (time <=30 ))[0]
-                        dvm_early_range = np.where((time >= 20) & (time <=50 ))[0]
-                        dvm_mid_range = np.where((time >= 50) & (time <=250 ))[0]
-                        dvm_late_range = np.where((time >= 250) & (time <=1000 ))[0]
-                        time_spike_index = np.where((time >= -200) & (time <=1000 ))[0]
-                        data_normalized = []
-                        ap_rate = []
-                        for data_trial in data:
-                            trial_mean = np.mean(data_trial[time_base])
-                            ap_index = find_ap_peaks(v_data=data_trial, sampling_rate=ws_fs, cell_type=cell_type, custom_threshold=None)
-                            ap_rate_his = []
-                            if ap_index.size == 0:
-                                ap_rate_his = np.zeros(24)
-                            else:
-                                ap_times = time[ap_index]
-                                ap_base_mask = (ap_times >= -200) & (ap_times < 0)
-                                ap_rate_base = len(ap_times[ap_base_mask]) / 0.2
-                                ap_record_mask = ap_times <= 0
-                                ap_rate_record = len(ap_times[ap_record_mask]) / 1
-                                period_start = -200
-                                period_end = 1000
-                                period_step = 50
-                                
-                                while period_start < period_end:
-                                    count_mask = (ap_times >= period_start) & (ap_times < period_start+period_step)
-                                    rate = len(ap_times[count_mask]) / (period_step/1000)
-                                    ap_rate_his.append(rate)
-                                    period_start += period_step
-                            data_normalized.append(data_trial-trial_mean)
-                            ap_rate.append(ap_rate_his)
-                        ap_hist.append(np.mean(ap_rate,axis=0))
-                        data_mean = np.mean(data_normalized,axis=0)
-                        base_mean = np.mean(data_mean[time_base])
-                        vm_early_s = data_mean[slope_range]  #
-                        vm_slope = np.gradient(vm_early_s) / dt_ms
-                        slope_mean = np.mean(vm_slope)
-                        slope.append(slope_mean)
-                        if slope_mean >= 0:
-                            dvm_e = max(data_mean[dvm_early_range]) - base_mean
-                        else:
-                            dvm_e = min(data_mean[dvm_early_range]) - base_mean
-                        dvm_m = np.mean(data_mean[dvm_mid_range]) - base_mean
-                        dvm_l = np.mean(data_mean[dvm_late_range]) - base_mean
-                        dvm_early.append(dvm_e)
-                        dvm_mid.append(dvm_m)
-                        dvm_late.append(dvm_l)
-                        
-                    elif r_group == 'lfp':
-                        continue
-                #meta.append([slope,dvm_early,dvm_mid,dvm_late,ap_hist])
-plt.ion()      
-#%%            
-            # Go-Hit vs Miss, NoGo-correct, timeout
-            
-            # raw trace for demo
-            
-            # --- Process GO Trials (Hit + Miss) ---
-            go_vm, total_go_trial, go_vm_mean = combine_and_average(hit_vm, miss_vm)
-                
-            # --- Process NOGO Trials (Timeout + Correct Rejection) ---
-            nogo_vm, total_nogo_trial, nogo_vm_mean = combine_and_average(timeout_vm, correct_rej_vm)
-                
-            # --- Process CATCH Trials (CatchHit + CatchMiss) ---
-            catch_vm, total_catch_trial, catch_vm_mean = combine_and_average(catch_hit_vm, catch_miss_vm)
-            
-
-
-
-            # --- Process GO Trials (Hit + Miss) ---
-            go_lfp, total_go_trial, go_lfp_mean = combine_and_average(hit_lfp, miss_lfp)
-                
-            # --- Process NOGO Trials (Timeout + Correct Rejection) ---
-            nogo_lfp, total_nogo_trial, nogo_lfp_mean = combine_and_average(timeout_lfp, correct_rej_lfp)
-                
-            # --- Process CATCH Trials (CatchHit + CatchMiss) ---
-            catch_lfp, total_catch_trial, catch_lfp_mean = combine_and_average(catch_hit_lfp, catch_miss_lfp)
-            meta_files = {'Vm_aligned_to_Gotone':go_vm_mean,
-                          'LFP_aligned_to_Gotone':go_lfp_mean,
-                          'Vm_aligned_to_NoGotone':nogo_vm_mean,
-                          'LFP_aligned_to_NoGotone':nogo_lfp_mean,
-                          'Vm_aligned_to_Catchtone':catch_vm_mean,
-                          'LFP_aligned_to_Catchtone':catch_lfp_mean}
-            # 1. Generate the X-axis (Time) based on your sample rate
-            
-            win = pg.GraphicsLayoutWidget(show=True, title='Vm_aligned_to_Gotone')
-            time_x = np.arange(len(meta_files['Vm_aligned_to_Gotone'])) / ws_fs - 0.5
-            
-            # Create first plot
-            p1 = win.addPlot(row=0, col=0)
-            p1.plot(time_x, meta_files['Vm_aligned_to_Gotone'], title="Vm", pen='b')
-            p1.setLabel('left', 'Vm (mV)') # Update units as needed
-            p1.setLabel('bottom', 'Time', units='s')
-            p1.showGrid(x=True, y=True)
-            
-            # Add another plot in the same row
-            win.nextRow()
-            p2 = win.addPlot(row=1, col=0, colspan=2)
-            p2.plot(time_x, meta_files['LFP_aligned_to_Gotone'], title="LFP", pen='b')
-            p2.setLabel('left', 'LFP (uV)') # Update units as needed
-            p2.setLabel('bottom', 'Time', units='s')
-            p2.showGrid(x=True, y=True)
-            win.show()
-            app.exec_()
-        
-        # 1. Initialize new columns dynamically if they don't exist yet
-        for key in meta_files.keys():
-            if key not in dataset:
-                dataset[key] = [None] * len(dataset['Cell_counter'])
-
-        # 2. --- UPDATE EXISTING ROWS (GoNoGo) ---
-        for idx, c in enumerate(dataset['Cell_counter']):
-            # ADDED: Check Mouse_ID so we only update this specific mouse's cell
-            if c == cell and dataset['Mouse_ID'][idx] == m_id:
-                for key in meta_files.keys():
-                    dataset[key][idx] = meta_files[key]
-# Determine if cell was responsive by whitenoise or chords
-        
-#del my_data, my_data_for_pandas, my_data_pd     
-#del vm_merged, vm_data, current, cur_merged       
-#%%     
-df = pd.DataFrame(dataset)
-
-go_vm_d1 = df.loc[df['Cell_type'] == 'D1']['Vm_aligned_to_Gotone']
-go_vm_d2 = df.loc[df['Cell_type'] == 'D2']['Vm_aligned_to_Gotone']
-nogo_vm_d1 = df.loc[df['Cell_type'] == 'D1']['Vm_aligned_to_NoGotone']
-nogo_vm_d2 = df.loc[df['Cell_type'] == 'D2']['Vm_aligned_to_NoGotone']
-catch_vm_d1 = df.loc[df['Cell_type'] == 'D1']['Vm_aligned_to_Catchtone']
-catch_vm_d2 = df.loc[df['Cell_type'] == 'D2']['Vm_aligned_to_Catchtone']
-
-go_vm_means = df.groupby('Cell_type')['Vm_aligned_to_Gotone'].mean()
-nogo_vm_means = df.groupby('Cell_type')['Vm_aligned_to_NoGotone'].mean()
-catch_vm_means = df.groupby('Cell_type')['Vm_aligned_to_Catchtone'].mean()
-
-
-# 1. Check how many D1 and D2 cells are actually in the DataFrame
-print("Cell Counts:")
-print(df['Cell_type'].value_counts())
-
-# 2. Extract the D1 arrays specifically to look at them
-d1_arrays = df.loc[df['Cell_type'] == 'D1']['Vm_aligned_to_Gotone'].tolist()
-
-print(f"\nNumber of D1 arrays collected: {len(d1_arrays)}")
-
-# 3. If there is more than 1 array, check if they are identical
-if len(d1_arrays) > 1:
-    are_identical = np.array_equal(d1_arrays[0], d1_arrays[1])
-    print(f"Are the first two D1 arrays exact duplicates? {are_identical}")
-
-def safe_sem(array_series):
-    # 1. Filter out the NaNs and empty arrays (keep only arrays with actual trace data)
-    valid_arrays = [arr for arr in array_series if isinstance(arr, np.ndarray) and np.size(arr) > 100]
-    
-    # 2. If we don't have enough valid cells to calculate an error bar, return an empty trace
-    if len(valid_arrays) < 2:
-        return np.zeros(10001) # Returns a flat line if SEM is impossible
-        
-    # 3. Stack the clean arrays and calculate SEM
-    stacked = np.vstack(valid_arrays)
-    return stats.sem(stacked, axis=0)
-
-# Calculate your SEMs!
-go_vm_sems = df.groupby('Cell_type')['Vm_aligned_to_Gotone'].apply(safe_sem)
-nogo_vm_sems = df.groupby('Cell_type')['Vm_aligned_to_NoGotone'].apply(safe_sem)
-catch_vm_sems = df.groupby('Cell_type')['Vm_aligned_to_Catchtone'].apply(safe_sem)
-
-time = np.arange(len(go_vm_means['D1'])) /sampling_rate - 0.2
-
-plt.figure(figsize=(10, 6))
-
-# Set up some colors so D1 and D2 look distinct
-colors = {'D1': '#1f77b4', 'D2': '#ff7f0e', 'Undetermined': 'gray'}
-
-# 2. Loop through the groups and plot the continuous traces
-for cell_type in go_vm_means.index:
-    mean_trace = go_vm_means[cell_type]
-    sem_trace = go_vm_sems[cell_type]
-    
-    color = colors.get(cell_type, 'black')
-    
-    # Plot the solid mean line
-    plt.plot(time, mean_trace, color=color, label=f'{cell_type} Mean')
-    
-    # Plot the shaded SEM error bar region around the line
-    plt.fill_between(time, 
-                     mean_trace - sem_trace, 
-                     mean_trace + sem_trace, 
-                     color=color, alpha=0.3) # alpha=0.3 makes it perfectly transparent
-
-# 3. Add details
-plt.title('Go')
-plt.fill_between((0,0.1), -5, 10, color='gray',alpha=0.2)
-plt.ylim(-5,10)
-plt.xlabel('Time (s)')
-plt.ylabel('Vm (mV)')
-plt.legend()
-plt.tight_layout()
-plt.show()
-#%%
-
-
-
-
-
-# 2. Set up the figure
-plt.figure(figsize=(8, 6))
-
-# 3. Plot the raw data points from your DataFrame
-sns.stripplot(
-    data=df, 
-    x='Cell_type', 
-    y='Membrane_Resistance_MΩ',
-    color='gray', 
-    alpha=0.6, 
-    jitter=True, 
-    size=7,        # Slightly larger dots
-    zorder=1
-)
-
-# 4. Plot the Mean (I set this to a wide horizontal bar for a modern look)
-sns.pointplot(
-    data=df, 
-    x='Cell_type', 
-    y='Membrane_Resistance_MΩ',
-    estimator='mean', 
-    errorbar=None,     # 'se' adds Standard Error bars. Use 'sd' for Standard Deviation.
-    color='black', 
-    markers='_',       # This creates a sleek horizontal line for the mean
-    linestyle='', 
-    markersize=60,     # Makes the mean line wide enough to cover the scattered dots
-    zorder=2
-)
-
-plt.ylim(0,150)
-# 5. Clean up the aesthetics
-#plt.title('Rheobase')
-plt.ylabel('Membrane_Resistance_MΩ', fontsize=12)
-#plt.xlabel(x_column.replace('_', ' '), fontsize=12)
-#plt.legend()
-sns.despine() 
-
-plt.tight_layout()
-plt.show()
-
-
-#%%
-# 1. Define a pretty color palette for your cell types
-# Feel free to change these hex codes to match your presentation/lab colors
-my_palette = {"D1": "#2a9d8f", "D2": "#e76f51", "Undetermined": "#adb5bd"}
-
-# 2. Set up the figure with 2 subplots (top and bottom) 
-# height_ratios makes the bottom plot larger than the top one
-fig, (ax_top, ax_bottom) = plt.subplots(2, 1, sharex=True, figsize=(8, 6))
-fig.subplots_adjust(hspace=0.08)  # Adjusts the size of the "gap" between plots
-
-# 3. Plot the exact same data on BOTH axes
-for ax in [ax_top, ax_bottom]:
-    
-    # Raw data dots (now colored by Cell_type)
-    sns.stripplot(
-        data=df, 
-        x='Cell_type', 
-        y='Resting_Membrane_Potential_mV',
-        hue='Cell_type',       # Adds color!
-        palette='gray', 
-        alpha=0.6, 
-        jitter=True, 
-        size=7, 
-        zorder=1, 
-        ax=ax, 
-        legend=False           # Hides the redundant legend
-    )
-
-    # The Mean horizontal line
-    sns.pointplot(
-        data=df, 
-        x='Cell_type', 
-        y='Resting_Membrane_Potential_mV',
-        estimator='mean', 
-        errorbar=None, 
-        color='black', 
-        markers='_', 
-        linestyle='', 
-        markersize=50, 
-        zorder=2, 
-        ax=ax
-    )
-
-# ==========================================
-# 4. THE BROKEN AXIS LOGIC
-# ==========================================
-
-# Set the y-limits for the top and bottom pieces. 
-# *** YOU WILL NEED TO ADJUST THESE NUMBERS BASED ON YOUR DATA SPREAD ***
-ax_top.set_ylim(-20, 0)      # Top axis: For your outliers near zero
-ax_bottom.set_ylim(-110, -60) # Bottom axis: For the bulk of your healthy cells
-
-# Hide the spines between the two axes to make it look continuous
-ax_top.spines['bottom'].set_visible(False)
-ax_bottom.spines['top'].set_visible(False)
-ax_top.tick_params(labeltop=False, bottom=False) 
-ax_bottom.xaxis.tick_bottom()
-
-# Add the standard diagonal "cut" marks to the y-axis
-d = .015  # Size of the diagonal lines
-kwargs = dict(transform=ax_top.transAxes, color='black', clip_on=False)
-ax_top.plot((-d, +d), (-d, +d), **kwargs)        # Top-left diagonal
-#ax_top.plot((1 - d, 1 + d), (-d, +d), **kwargs)  # Top-right diagonal
-
-kwargs.update(transform=ax_bottom.transAxes)     # Switch to the bottom axes
-ax_bottom.plot((-d, +d), (1 - d, 1 + d), **kwargs)  # Bottom-left diagonal
-#ax_bottom.plot((1 - d, 1 + d), (1 - d, 1 + d), **kwargs)  # Bottom-right diagonal
-
-# ==========================================
-# 5. FINAL AESTHETICS
-# ==========================================
-
-# Clean up the labels
-ax_top.set_ylabel('') # Clear top ylabel so it doesn't double up
-ax_top.set_xlabel('')
-ax_bottom.set_ylabel('Resting Membrane Potential (mV)', fontsize=12)
-ax_bottom.set_xlabel('Cell Type', fontsize=12)
-
-# Despine the outside borders
-sns.despine(ax=ax_top, bottom=True)
-sns.despine(ax=ax_bottom, top=True)
-
-plt.show()
-
-    
+# =========================================================
+# CHORDS (passive) — REPRESENTATIVE cell (like Section 4.5)
+# PICK the cell to inspect right here with ch_rep_* (editable on THIS step).
+# =========================================================
+#%% CHORDS — representative cell
+# --- choose the representative Chords cell (editable on this step) ---
+ch_rep_mouse = 'MTH084'
+ch_rep_cell  = 1
+ch_rep_ctype = 'D1'
+if ANALYSIS_TYPE == 'chords':
+    if is_excluded(ch_rep_mouse, ch_rep_cell):
+        print(f"Representative Chords cell {ch_rep_mouse}_"
+              f"{ch_rep_cell} is excluded — skipping.")
+    else:
+        _rep_dir = os.path.join(analysis_folder, 'Chords_representative')
+        os.makedirs(_rep_dir, exist_ok=True)
+        _ch_all = final_master_dataset[
+            final_master_dataset['Sweep_type'] == 'Chords']
+        _one = _ch_all[
+            (_ch_all['Mouse_ID'].astype(str) == str(ch_rep_mouse)) &
+            (_ch_all['Cell_counter'] == int(ch_rep_cell))]
+        _rep_label = f"{ch_rep_mouse}_{ch_rep_cell} ({ch_rep_ctype})"
+        if _one.empty and not _ch_all.empty:
+            _fr = _ch_all.iloc[0]
+            _one = _ch_all[
+                (_ch_all['Mouse_ID'].astype(str) == str(_fr['Mouse_ID'])) &
+                (_ch_all['Cell_counter'] == _fr['Cell_counter'])]
+            _rep_label = (f"{_fr['Mouse_ID']}_{int(_fr['Cell_counter'])} "
+                          f"({_fr.get('Cell_type')})")
+            print(f"Representative Chords cell {ch_rep_mouse}_"
+                  f"{ch_rep_cell} not found — using first available "
+                  f"Chords cell {_rep_label} instead. "
+                  f"(Set ch_rep_mouse/_cell on THIS step to pick.)")
+        if _one.empty:
+            print("Representative Chords: no Chords cells available.")
+        else:
+            _rep_level_trials = {lbl: [] for lbl in CHORD_LABELS}
+            for _, _r in _one.iterrows():
+                _tt, _vm = _r.get('Trimmed_time'), _r.get('Sweep_ws_Vm')
+                _bon = _r.get('Bonsai_StateTransitions')
+                if _tt is None or _vm is None or _bon is None:
+                    continue
+                _bp = normalize_bonsai_dataframe(_bon[0])
+                if 'Sound' not in _bp.columns:
+                    continue
+                _eps = extract_chord_epochs(
+                    ws_data={'Vm': _vm}, timeframe=[_tt[0], _tt[1]],
+                    result_dict=_bp, sampling_rate=ws_fs,
+                    baseline=passive_baseline_sec, record=passive_record_sec)
+                for _lbl in CHORD_LABELS:
+                    for _e in _eps.get(_lbl, {}).get('vm', []):
+                        _rep_level_trials[_lbl].append(np.asarray(_e, dtype=float))
+            _rep_n = sum(len(v) for v in _rep_level_trials.values())
+            print(f"Representative Chords {_rep_label}: {_rep_n} trial(s) across "
+                  f"{len(CHORD_LABELS)} bands")
+            _rep_tag = _rep_label.split(' ')[0].replace('_', 'Cell')
+            _CH_STIM_COLORS = dict(zip(CHORD_LABELS, [
+                '#e8524f', '#f4a24e', '#f2e84f', '#7fbf7b',
+                '#5b8ff0', '#7a5bd6', '#f07be0', '#f050c8']))
+            plot_passive_level_panels(
+                _rep_level_trials, CHORD_LABELS, fs=ws_fs,
+                baseline_sec=passive_baseline_sec, record_sec=passive_record_sec,
+                stim_dur_sec=passive_stim_dur_sec, xlim=passive_xlim,
+                ylim=passive_ylim, unit='trial', stim_colors=_CH_STIM_COLORS,
+                ncols=4,
+                title=f'Chords — representative {_rep_label}',
+                save_dir=_rep_dir,
+                save_name_base=f'Chords_representative_{_rep_tag}',
+                preview=preview_figures, **SAVE_KW)
+            print(f"✅ Representative Chords figure saved to: {_rep_dir}")
+else:
+    print("Chords representative section skipped.")

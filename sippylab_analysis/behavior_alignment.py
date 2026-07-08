@@ -342,14 +342,14 @@ def extract_whitenoise_epochs(ws_data, timeframe, result_dict, sampling_rate, ba
     ws_end_frame = int(timeframe[1]*sampling_rate+1)
     
     # Map your Sound IDs to readable Decibel labels
-    db_map = {15: '90dB', 16: '75dB', 17: '60dB', 18: '45dB'}
-    
+    db_map = {15: '80dB', 16: '70dB', 17: '60dB', 18: '50dB'}
+
     # Initialize storage dictionary
     epochs = {
-        '90dB': {'vm': [], 'lfp': []},
-        '75dB': {'vm': [], 'lfp': []},
+        '80dB': {'vm': [], 'lfp': []},
+        '70dB': {'vm': [], 'lfp': []},
         '60dB': {'vm': [], 'lfp': []},
-        '45dB': {'vm': [], 'lfp': []}
+        '50dB': {'vm': [], 'lfp': []}
     }
     
     # Safely slice the data within the trimmed timeframe
@@ -406,6 +406,92 @@ def extract_whitenoise_epochs(ws_data, timeframe, result_dict, sampling_rate, ba
             epochs[db_label]['lfp'].append(lfp_clip[start:end])
 
     return epochs
+
+
+def extract_passive_epochs(ws_data, timeframe, result_dict, sampling_rate,
+                           sound_id_label_map, baseline=0.2, record=0.3):
+    """Slice Vm/LFP around each passive-sweep stimulus, keyed by Sound ID.
+
+    Generic version of :func:`extract_whitenoise_epochs`: instead of the fixed dB
+    map it takes ``sound_id_label_map`` ({int Sound ID -> category label}), so it
+    serves BOTH Whitenoise (dB levels) and Chords (frequency bands) — pass
+    ``config.DB_MAP`` or ``config.CHORD_MAP`` respectively. Categorization,
+    timeframe trimming, Wavesurfer-gap interpolation and slice boundaries are
+    identical to the whitenoise extractor (logic preserved verbatim); only the
+    label lookup is parameterized. Returns ``{label: {'vm': [...], 'lfp': [...]}}``
+    with one entry per label in ``sound_id_label_map``.
+    """
+    ws_start_frame = int(timeframe[0]*sampling_rate)
+    ws_end_frame = int(timeframe[1]*sampling_rate+1)
+
+    # One bucket per stimulus category (preserve map insertion order for panels).
+    epochs = {label: {'vm': [], 'lfp': []}
+              for label in dict.fromkeys(sound_id_label_map.values())}
+
+    # Safely slice the data within the trimmed timeframe
+    vm_clip = ws_data['Vm'][ws_start_frame:ws_end_frame]
+    has_lfp = 'LFP' in ws_data
+    if has_lfp:
+        lfp_clip = ws_data['LFP'][ws_start_frame:ws_end_frame]
+
+    # Handle old vs new column headers
+    if 'elapsed_time_s' in result_dict.columns:
+        x_valid = result_dict['elapsed_time_s'].to_numpy().copy()
+        trial_col = 'trial'
+    else:
+        x_valid = result_dict['ElapsedTime'].to_numpy().copy()
+        trial_col = 'Trial'
+
+    # Trim and clean Bonsai data
+    x_full = result_dict['Wavesurfer'].to_numpy().copy()
+
+    nan_mask = np.isnan(x_full)
+    if nan_mask.any():
+        x_full[nan_mask] = np.interp(x_valid[nan_mask], x_valid[~nan_mask], x_full[~nan_mask])
+
+    result_dict['Wavesurfer'] = [int(i) for i in x_full]
+
+    bon_trim = result_dict.loc[(result_dict['Wavesurfer'] > ws_start_frame) & (result_dict['Wavesurfer'] < ws_end_frame)].reset_index(drop=True)
+    grouped = bon_trim.groupby(trial_col)
+
+    for trial_id, trialdata in grouped:
+        if len(trialdata) < 1:
+            continue
+
+        sound_id = trialdata.iloc[-1]['Sound']
+        ws_index = trialdata.iloc[-1]['Wavesurfer']
+
+        if pd.isna(sound_id) or int(sound_id) not in sound_id_label_map:
+            continue
+
+        label = sound_id_label_map[int(sound_id)]
+
+        # Slice boundaries
+        start = int(ws_index - (baseline * sampling_rate))
+        end = int(ws_index + (record * sampling_rate) + 1)
+
+        if start < 0 or end > len(vm_clip):
+            continue
+
+        epochs[label]['vm'].append(vm_clip[start:end])
+        if has_lfp:
+            epochs[label]['lfp'].append(lfp_clip[start:end])
+
+    return epochs
+
+
+def extract_chord_epochs(ws_data, timeframe, result_dict, sampling_rate,
+                         chord_map=None, baseline=0.2, record=0.3):
+    """Slice Vm/LFP around each passive Chords stimulus, keyed by chord band.
+
+    Thin wrapper over :func:`extract_passive_epochs` using ``config.CHORD_MAP``
+    (Sound IDs 2..9 -> 'Chord 1'..'Chord 7' + 'No Chord'). Pass ``chord_map`` to
+    override. Returns ``{chord_label: {'vm': [...], 'lfp': [...]}}``.
+    """
+    if chord_map is None:
+        from .config import CHORD_MAP as chord_map
+    return extract_passive_epochs(ws_data, timeframe, result_dict, sampling_rate,
+                                  chord_map, baseline=baseline, record=record)
 
 
 def align_to_first_response_lick(vm_trials, lfp_trials, lick_trials, fs, tone_baseline_sec=1.0, response_window_sec=1.0, pre_lick_sec=0.5, post_lick_sec=1.0, threshold=0.2):

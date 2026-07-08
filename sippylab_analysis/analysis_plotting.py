@@ -1475,3 +1475,224 @@ def _fmt_param(v):
             "[" + ", ".join(_fmt_param(x) for x in v) + "]"
     return str(v)
     return labels, values
+
+
+# =========================================================
+# PASSIVE SWEEPS (Whitenoise / Chords) — per-level ΔVm panels + heatmaps
+# ---------------------------------------------------------
+# Passive sweeps have NO behavioral outcome, no licking, no expertise split —
+# just a Vm response per stimulus LEVEL (dB for Whitenoise, frequency band for
+# Chords). These two helpers draw the reference-figure layout: one subplot per
+# level (grey individual trials + dark mean±SEM), and a companion per-cell Vm
+# heatmap (one panel per level). Baseline subtraction (pre-stimulus mean) turns
+# each trace into ΔVm so panels are comparable.
+# =========================================================
+def _baseline_subtract_trials(trials, time_x, baseline_window=(-0.2, 0.0)):
+    """Return a list of ΔVm trials: each trial minus its own pre-stimulus mean.
+
+    ``time_x`` is the shared time axis (s, stimulus at 0). Trials shorter/longer
+    than ``time_x`` are skipped. NaN-safe.
+    """
+    lo, hi = baseline_window
+    base_mask = (time_x >= lo) & (time_x < hi)
+    out = []
+    for tr in safe_array_list(trials):
+        tr = np.asarray(tr, dtype=float)
+        if tr.shape[0] != time_x.shape[0]:
+            continue
+        b = np.nanmean(tr[base_mask]) if base_mask.any() else 0.0
+        out.append(tr - b)
+    return out
+
+
+def plot_passive_level_panels(level_traces, level_labels,
+                              fs=20000, baseline_sec=0.2, record_sec=0.3,
+                              stim_dur_sec=0.1, xlim=None, ylim=None,
+                              title='', ylabel='ΔVm (mV)',
+                              stim_colors=None, ncols=4, unit='cell',
+                              baseline_window=(-0.2, 0.0),
+                              save_dir=None, save_name_base=None,
+                              save_figures=True, save_svg=True, save_png=True,
+                              png_dpi=300, preview=True):
+    """One subplot per stimulus level: grey per-unit traces + dark mean±SEM ΔVm.
+
+    Matches the reference passive figures (Whitenoise dB / Chords): each panel
+    shows every input trace in light grey, the mean ± SEM as a bold black line/
+    band, a shaded stimulus window [0, ``stim_dur_sec``], time on the x-axis
+    (stimulus at 0). Traces are baseline-subtracted (pre-stimulus mean) so ΔVm≈0
+    before the stimulus.
+
+    The statistical unit is whatever the caller passes as the per-level list:
+      * GROUP analysis -> one MEAN trace PER CELL (``unit='cell'``): the band is
+        the CORRECTED SEM across cells (N = cells), grey = per-cell means.
+      * REPRESENTATIVE analysis -> one trace PER TRIAL for a single cell
+        (``unit='trial'``): grey = that cell's trials, band = SEM across trials.
+
+    Parameters
+    ----------
+    level_traces : dict[label -> list-of-arrays]
+        Per-unit traces for each stimulus level (per-cell means for group; per-
+        trial for representative).
+    level_labels : list[str]
+        Panel order (missing keys drawn empty).
+    unit : str
+        Annotation noun for the per-panel count ('cell' -> "n=… cells").
+    stim_colors : dict[label -> color], optional
+        Shade color for each level's stimulus window (defaults to a light grey).
+    """
+    labels = list(level_labels)
+    n = len(labels)
+    ncols = min(ncols, n) if n else 1
+    nrows = int(np.ceil(n / ncols)) if n else 1
+    fig, axes = plt.subplots(nrows, ncols,
+                             figsize=(3.2 * ncols, 3.0 * nrows),
+                             constrained_layout=True, squeeze=False)
+    axes_flat = axes.ravel()
+
+    time_x = np.linspace(-baseline_sec, record_sec,
+                         int((baseline_sec + record_sec) * fs) + 1)
+    any_data = False
+    for ax, label in zip(axes_flat, labels):
+        traces = _baseline_subtract_trials(level_traces.get(label, []), time_x,
+                                           baseline_window)
+        # Shaded stimulus window.
+        shade = (stim_colors or {}).get(label, '#cccccc')
+        ax.axvspan(0.0, stim_dur_sec, color=shade, alpha=0.45, lw=0, zorder=0)
+        ax.axvline(0, color='k', lw=0.8, alpha=0.5, zorder=1)
+        if traces:
+            any_data = True
+            mat = np.vstack(traces)
+            mean = np.nanmean(mat, axis=0)
+            # SEM across the N units (cells for group analysis) = σ/√N.
+            se = sem(mat, axis=0, nan_policy='omit')
+            # For the GROUP figure (unit='cell') show ONLY mean ± SEM — NOT the
+            # individual per-cell traces. For the REPRESENTATIVE figure
+            # (unit='trial') the single cell's individual trials ARE the point, so
+            # draw those faint in the background.
+            if unit != 'cell':
+                for tr in traces:                   # representative: show trials
+                    ax.plot(time_x, tr, color='0.75', lw=0.4, alpha=0.35, zorder=2)
+            ax.fill_between(time_x, mean - se, mean + se,
+                            facecolor='0.7', edgecolor='none',
+                            alpha=0.9, lw=0, zorder=5)
+            ax.plot(time_x, mean, color='k', lw=1.6, zorder=6)
+            ax.set_title(f'{label}\n(n={mat.shape[0]} {unit}s)',
+                         fontweight='bold')
+        else:
+            ax.set_title(f'{label}\n(no {unit}s)', fontweight='bold')
+        if xlim:
+            ax.set_xlim(*xlim)
+        if ylim:
+            ax.set_ylim(*ylim)
+        ax.set_xlabel('Time (s)', fontweight='bold')
+        if ax in (axes[r][0] for r in range(nrows)):
+            ax.set_ylabel(ylabel, fontweight='bold')
+        sns.despine(ax=ax)
+
+    for ax in axes_flat[n:]:                         # hide unused panels
+        ax.axis('off')
+
+    if not any_data:
+        print(f"No passive-panel data for {title!r} — skip")
+        plt.close(fig)
+        return
+    if title:
+        fig.suptitle(title, fontweight='bold', fontsize=14)
+    save_figure_multi(fig, save_dir, save_name_base,
+                      save_figures, save_svg, save_png, png_dpi)
+    if preview:
+        plt.show(block=True)
+    plt.close(fig)
+
+
+def plot_passive_level_heatmaps(level_cell_means, level_labels,
+                                fs=20000, baseline_sec=0.2, record_sec=0.3,
+                                xlim=None, cmap='bwr', vmin=-15, vmax=15,
+                                title='', cbar_label='ΔVm (mV)',
+                                sort_window=(0.0, 0.1),
+                                baseline_window=(-0.2, 0.0),
+                                ncols=4, save_dir=None, save_name_base=None,
+                                save_figures=True, save_svg=True, save_png=True,
+                                png_dpi=300, preview=True):
+    """Per-cell Vm heatmap, one panel per stimulus level (levels as panels).
+
+    Companion to :func:`plot_passive_level_panels`. Each panel is a per-cell mean
+    ΔVm heatmap for one level: one row per cell, sorted (within the panel) by
+    post-stimulus change (mean over ``sort_window`` minus ``baseline_window``),
+    descending. Mirrors :func:`plot_celltype_heatmaps` (explicit cell edges +
+    shading='flat' so a single-cell panel still renders).
+
+    Parameters
+    ----------
+    level_cell_means : dict[label -> list-of-per-cell-mean-arrays]
+        One 1-D mean ΔVm trace per cell for each level (already the cell's mean
+        across its trials). Baseline subtraction is applied here too.
+    """
+    labels = list(level_labels)
+    n = len(labels)
+    ncols = min(ncols, n) if n else 1
+    nrows = int(np.ceil(n / ncols)) if n else 1
+    fig, axes = plt.subplots(nrows, ncols,
+                             figsize=(3.4 * ncols, 3.4 * nrows),
+                             constrained_layout=True, squeeze=False)
+    axes_flat = axes.ravel()
+
+    time_x = np.linspace(-baseline_sec, record_sec,
+                         int((baseline_sec + record_sec) * fs) + 1)
+    lo_s, hi_s = sort_window
+    sort_mask = (time_x >= lo_s) & (time_x <= hi_s)
+    lo_b, hi_b = baseline_window
+    base_mask = (time_x >= lo_b) & (time_x < hi_b)
+
+    any_data = False
+    last_mesh = None
+    for ax, label in zip(axes_flat, labels):
+        means = _baseline_subtract_trials(level_cell_means.get(label, []),
+                                          time_x, baseline_window)
+        if not means:
+            ax.set_title(f'{label}\n(no cells)', fontweight='bold')
+            ax.set_yticks([])
+            ax.set_xlabel('Time (s)', fontweight='bold')
+            continue
+        any_data = True
+        mat = np.vstack(means)
+        change = (np.nanmean(mat[:, sort_mask], axis=1)
+                  - np.nanmean(mat[:, base_mask], axis=1))
+        mat = mat[np.argsort(change)[::-1]]
+        n_cells = mat.shape[0]
+        y_edges = np.arange(0.5, n_cells + 1.5)
+        _dt = (time_x[1] - time_x[0]) if len(time_x) > 1 else 1.0
+        x_edges = np.concatenate([time_x - _dt / 2.0, [time_x[-1] + _dt / 2.0]])
+        last_mesh = ax.pcolormesh(x_edges, y_edges, mat, cmap=cmap,
+                                  vmin=vmin, vmax=vmax, shading='flat',
+                                  rasterized=True)
+        ax.axvline(0, color='k', linewidth=1.5)
+        if xlim:
+            ax.set_xlim(*xlim)
+        ax.set_ylim(n_cells + 0.5, 0.5)
+        _yt = _integer_cell_ticks(n_cells)
+        ax.set_yticks(_yt)
+        ax.set_yticklabels([str(int(v)) for v in _yt])
+        ax.set_title(f'{label}\n(n={n_cells} cells)', fontweight='bold')
+        ax.set_xlabel('Time (s)', fontweight='bold')
+        ax.set_ylabel('Cell #' if ax in (axes[r][0] for r in range(nrows))
+                      else '', fontweight='bold')
+
+    for ax in axes_flat[n:]:
+        ax.axis('off')
+
+    if not any_data:
+        print(f"No passive-heatmap data for {title!r} — skip")
+        plt.close(fig)
+        return
+    if last_mesh is not None:
+        cb = fig.colorbar(last_mesh, ax=axes.ravel().tolist(), location='right',
+                          fraction=0.02, pad=0.02)
+        cb.set_label(cbar_label, fontweight='bold')
+    if title:
+        fig.suptitle(title, fontweight='bold', fontsize=14)
+    save_figure_multi(fig, save_dir, save_name_base,
+                      save_figures, save_svg, save_png, png_dpi)
+    if preview:
+        plt.show(block=True)
+    plt.close(fig)
