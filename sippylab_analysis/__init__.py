@@ -23,7 +23,7 @@ from .dlc_kinematics import (compute_whisker_kinematics, compute_bodypart_kinema
                              compute_pupil_diameter,
                              detect_movement_onsets, filter_spontaneous_movements,
                              filter_events_near_licks, filter_onsets_clean_baseline,
-                             ws_indices_to_cam_frames,
+                             estimate_cam_ws_offset, ws_indices_to_cam_frames,
                              PUPIL_PARTS, PUPIL_CLOSE_P, PUPIL_MIN_OPEN_POINTS,
                              PUPIL_CLOSE_MIN_FRAMES)
 from .pupil_face_analysis import (pupil_tone_aligned_epochs,

@@ -652,12 +652,9 @@ def run_behavioral_characterization(
     restrict_to : list[str] | None
         None -> use every cell type. A list -> keep only those cell types.
     min_trials : int | None
-        If given, keep only cells that reached at least this many trials in at
-        least one trial type (n_Go_total for Hit rate, n_NoGo_total for FA
-        rate). This makes the reported n / filename tag reflect cells that
-        actually qualified for behavioral characterization. None disables the
-        extra filter and relies on the per-column NaN handling baked in during
-        dataset building.
+        If given, qualify cells independently for each metric: Go trials for hit
+        rate, NoGo trials for false-alarm rate, both for d', and Hit trials for
+        response time. None disables the minimum-trial filter.
     behavior_level : {'cell', 'mouse'}
         'cell'  -> one open circle per recorded cell (matches this pipeline).
         'mouse' -> collapse to one row per mouse via groupby('Mouse_ID').mean()
@@ -687,15 +684,6 @@ def run_behavioral_characterization(
         df_behavior = df_behavior[
             df_behavior['Cell_type'].isin(restrict_to)].copy()
 
-    # Keep only cells that reached `min_trials` in at least one trial type
-    # (Go for Hit rate, NoGo for FA rate). Done before any mouse collapse so it
-    # acts on per-cell trial counts.
-    if (min_trials is not None
-            and {'n_Go_total', 'n_NoGo_total'} <= set(df_behavior.columns)):
-        keep = ((df_behavior['n_Go_total'].fillna(0)  >= min_trials) |
-                (df_behavior['n_NoGo_total'].fillna(0) >= min_trials))
-        df_behavior = df_behavior[keep].copy()
-
     if behavior_level == 'mouse':
         agg_cols = ['Hit_rate', 'FA_rate', 'dprime', 'response_time_s',
                     'n_Go_total', 'n_NoGo_total']
@@ -707,44 +695,69 @@ def run_behavioral_characterization(
                   **{c: 'first' for c in keep_first if c in df_behavior.columns}})
         )
 
-    naive_df  = df_behavior.loc[df_behavior['Behavior_Category'] == 'Naive'].copy()
-    expert_df = df_behavior.loc[df_behavior['Behavior_Category'] == 'Expert'].copy()
-    n_naive   = len(naive_df)
-    n_expert  = len(expert_df)
-
     scope = "AllCellTypes" if restrict_to is None else "_".join(restrict_to)
     trials_sfx = "" if min_trials is None else f"_min{min_trials}"
     level_sfx = "" if behavior_level == 'cell' else f"_{behavior_level}level"
-    behavior_tag = f"{scope}_Nai{n_naive}_Exp{n_expert}{trials_sfx}{level_sfx}"
+    behavior_tag = f"{scope}{trials_sfx}{level_sfx}"
 
-    print(f"\n{'='*60}\nBehavioral characterization ({behavior_tag})")
-    print(f"Naive cells: {n_naive}  |  Expert cells: {n_expert}\n{'='*60}")
+    print(f"\n{'='*60}\nBehavioral characterization ({behavior_tag})\n{'='*60}")
 
     # (column, title, ylabel, ylim, hline, filename-base)
     panels = [
-        ('Hit_rate',        'Hit rate',                   'P(Lick)',            (-0.02, 1.05), None, 'Hit'),
-        ('FA_rate',         'False alarm rate',           'P(Lick)',            (-0.02, 1.05), None, 'FA'),
-        ('dprime',          "d' (discriminability)",      "d'",                 None,          0,    'dprime'),
-        ('response_time_s', 'Response time (Hit trials)', 'Time from tone (s)', None,          None, 'RT'),
+        ('Hit_rate', 'Hit rate', 'P(Lick)', (-0.02, 1.05), None, 'Hit',
+         ('n_Go_total',)),
+        ('FA_rate', 'False alarm rate', 'P(Lick)', (-0.02, 1.05), None, 'FA',
+         ('n_NoGo_total',)),
+        ('dprime', "d' (discriminability)", "d'", None, 0, 'dprime',
+         ('n_Go_total', 'n_NoGo_total')),
+        ('response_time_s', 'Response time (Hit trials)', 'Time from tone (s)',
+         None, None, 'RT', ('Hit_trial',)),
     ]
-    for col, ttl, ylab, ylim_, hline_, fbase in panels:
+    qualification_cols = []
+    for col, ttl, ylab, ylim_, hline_, fbase, count_cols in panels:
+        if min_trials is None:
+            qualified = pd.Series(True, index=df_behavior.index)
+        else:
+            qualified = pd.Series(True, index=df_behavior.index)
+            for count_col in count_cols:
+                counts = (pd.to_numeric(df_behavior[count_col], errors='coerce')
+                          .fillna(0) if count_col in df_behavior.columns
+                          else pd.Series(0, index=df_behavior.index))
+                qualified &= counts >= int(min_trials)
+        qcol = f'qualified_{col}'
+        df_behavior[qcol] = qualified.astype(bool)
+        qualification_cols.append(qcol)
+        panel_df = df_behavior.loc[qualified].copy()
+        naive_df = panel_df.loc[
+            panel_df['Behavior_Category'] == 'Naive'].copy()
+        expert_df = panel_df.loc[
+            panel_df['Behavior_Category'] == 'Expert'].copy()
+        n_naive, n_expert = len(naive_df), len(expert_df)
+        n_qualified = len(panel_df)
+        print(f"{ttl}: qualified Naive={n_naive}, Expert={n_expert}")
+        if n_qualified == 0:
+            print(f"  no cells reach min_trials={min_trials}; figure skipped")
+            continue
         behavior_metric_plot(
             df_naive=naive_df, df_expert=expert_df, col=col,
             title=ttl, ylabel=ylab,
             color_naive=color_naive, color_expert=color_expert,
             ylim=ylim_, hline=hline_,
             save_dir=behavior_savedir,
-            save_name_base=f'{fbase}_{behavior_tag}',
+            save_name_base=(f'{fbase}_{behavior_tag}_Nai{n_naive}_Exp{n_expert}_'
+                            f'QualifiedCells{n_qualified}'),
             preview=preview, **save_kw,
         )
 
     # ---- Save behavioral summary table ----
     behavior_cols = [c for c in ['Mouse_ID', 'Cell_counter', 'Cell_type',
                                  'Behavior_Category', 'n_Go_total', 'n_NoGo_total',
-                                 'Hit_rate', 'FA_rate', 'dprime', 'response_time_s']
+                                 'Hit_rate', 'FA_rate', 'dprime', 'response_time_s',
+                                 *qualification_cols]
                      if c in df_behavior.columns]
     behavior_csv = os.path.join(behavior_savedir,
-                                f'behavioral_metrics_{behavior_tag}.csv')
+                                f'behavioral_metrics_{behavior_tag}_'
+                                f'QualifiedCells{int(df_behavior[qualification_cols].any(axis=1).sum())}.csv')
     df_behavior[behavior_cols].to_csv(behavior_csv, index=False)
     print(f"\u2705 Saved behavioral table: {behavior_csv}")
 
@@ -753,11 +766,14 @@ def run_behavioral_characterization(
         for ctype in df_behavior['Cell_type'].dropna().unique():
             ctype_dir = os.path.join(behavior_savedir, ctype)
             os.makedirs(ctype_dir, exist_ok=True)
-            nai = naive_df[naive_df['Cell_type'] == ctype]
-            exp = expert_df[expert_df['Cell_type'] == ctype]
-            if len(nai) == 0 and len(exp) == 0:
-                continue
-            for col, ttl, ylab, ylim_, hline_, _ in panels:
+            for col, ttl, ylab, ylim_, hline_, _, _count_cols in panels:
+                panel_df = df_behavior.loc[df_behavior[f'qualified_{col}']]
+                nai = panel_df[(panel_df['Cell_type'] == ctype) &
+                               (panel_df['Behavior_Category'] == 'Naive')]
+                exp = panel_df[(panel_df['Cell_type'] == ctype) &
+                               (panel_df['Behavior_Category'] == 'Expert')]
+                if len(nai) == 0 and len(exp) == 0:
+                    continue
                 behavior_metric_plot(
                     df_naive=nai, df_expert=exp, col=col,
                     title=f'{ctype}: {ttl}', ylabel=ylab,
@@ -765,7 +781,7 @@ def run_behavioral_characterization(
                     ylim=ylim_, hline=hline_,
                     save_dir=ctype_dir,
                     save_name_base=f'{ctype}_{ttl.replace(" ", "_")}_'
-                                   f'Nai_{len(nai)}_Exp_{len(exp)}',
+                                   f'QualifiedNai{len(nai)}_Exp{len(exp)}',
                     preview=preview, **save_kw,
                 )
 

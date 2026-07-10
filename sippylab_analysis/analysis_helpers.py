@@ -591,6 +591,125 @@ def filter_cells(df, outcome_col, min_trials=5, group_cat=None):
     return out.loc[out[outcome_col] >= min_trials].copy()
 
 
+ELIGIBILITY_COLUMNS = [
+    'task', 'analysis', 'condition', 'signal', 'cohort',
+    'Mouse_ID', 'Cell_counter', 'Cell_type', 'Behavior_Category',
+    'observed_trials', 'min_trials_required', 'qualified',
+    'qualification_reason',
+]
+
+
+def qualify_cells(df, count_col, min_trials, task, analysis, condition,
+                  signal='', cohort=''):
+    """Filter cells by a condition-specific trial count and build audit rows.
+
+    The input remains untouched. Missing/non-numeric counts are treated as zero,
+    so every candidate cell receives an explicit qualified/excluded record.
+    """
+    import pandas as pd
+
+    if df is None:
+        df = pd.DataFrame()
+    counts = (pd.to_numeric(df[count_col], errors='coerce').fillna(0)
+              if count_col in df.columns
+              else pd.Series(0, index=df.index, dtype=float))
+    qualified = counts >= int(min_trials)
+    audit = pd.DataFrame(index=df.index)
+    for col in ('Mouse_ID', 'Cell_counter', 'Cell_type', 'Behavior_Category'):
+        audit[col] = df[col] if col in df.columns else np.nan
+    audit['task'] = str(task)
+    audit['analysis'] = str(analysis)
+    audit['condition'] = str(condition)
+    audit['signal'] = str(signal or '')
+    audit['cohort'] = str(cohort or '')
+    audit['observed_trials'] = counts.astype(int)
+    audit['min_trials_required'] = int(min_trials)
+    audit['qualified'] = qualified.astype(bool)
+    audit['qualification_reason'] = np.where(
+        qualified, 'qualified', 'below_min_trials')
+    return df.loc[qualified].copy(), audit[ELIGIBILITY_COLUMNS].reset_index(drop=True)
+
+
+def eligibility_record(task, analysis, condition, row, observed_trials,
+                       min_trials, signal='', cohort=''):
+    """Create one long-format eligibility audit record from a row-like object."""
+    try:
+        n_float = float(observed_trials)
+        n = int(n_float) if np.isfinite(n_float) else 0
+    except (TypeError, ValueError):
+        n = 0
+    qualified = n >= int(min_trials)
+    getter = row.get if hasattr(row, 'get') else lambda _k, default=None: default
+    return {
+        'task': str(task), 'analysis': str(analysis),
+        'condition': str(condition), 'signal': str(signal or ''),
+        'cohort': str(cohort or ''),
+        'Mouse_ID': getter('Mouse_ID', np.nan),
+        'Cell_counter': getter('Cell_counter', np.nan),
+        'Cell_type': getter('Cell_type', np.nan),
+        'Behavior_Category': getter(
+            'Behavior_Category', getter('Group', np.nan)),
+        'observed_trials': n, 'min_trials_required': int(min_trials),
+        'qualified': qualified,
+        'qualification_reason': ('qualified' if qualified
+                                 else 'below_min_trials'),
+    }
+
+
+def qualified_cell_count(records):
+    """Number of unique qualified Mouse_ID/Cell_counter pairs in audit records."""
+    import pandas as pd
+
+    df = pd.DataFrame(records)
+    if df.empty or 'qualified' not in df.columns:
+        return 0
+    q = df.loc[df['qualified'].astype(bool)]
+    if q.empty:
+        return 0
+    return len(q[['Mouse_ID', 'Cell_counter']].drop_duplicates())
+
+
+def write_task_eligibility_csv(records, analysis_folder, task, analyses=None):
+    """Upsert eligibility records into one task-level CSV.
+
+    Rows for the supplied analysis names are replaced atomically in-memory
+    before writing, which lets GUI steps run independently without duplicating
+    or erasing records produced by other steps.
+    """
+    import pandas as pd
+
+    task_tag = str(task).replace(' ', '')
+    path = os.path.join(analysis_folder, f'{task_tag}_min_trial_eligibility.csv')
+    new = pd.DataFrame(records)
+    for col in ELIGIBILITY_COLUMNS:
+        if col not in new.columns:
+            new[col] = np.nan
+    new = new[ELIGIBILITY_COLUMNS]
+    replace = set(str(x) for x in (analyses or new['analysis'].dropna().unique()))
+    if os.path.exists(path):
+        try:
+            old = pd.read_csv(path)
+        except Exception:
+            old = pd.DataFrame(columns=ELIGIBILITY_COLUMNS)
+    else:
+        old = pd.DataFrame(columns=ELIGIBILITY_COLUMNS)
+    for col in ELIGIBILITY_COLUMNS:
+        if col not in old.columns:
+            old[col] = np.nan
+    if replace and 'analysis' in old.columns:
+        old = old.loc[~old['analysis'].astype(str).isin(replace)]
+    out = pd.concat([old[ELIGIBILITY_COLUMNS], new], ignore_index=True)
+    keys = ['task', 'analysis', 'condition', 'signal', 'cohort',
+            'Mouse_ID', 'Cell_counter']
+    if not out.empty:
+        out = (out.drop_duplicates(keys, keep='last')
+               .sort_values(keys, kind='stable').reset_index(drop=True))
+    os.makedirs(analysis_folder, exist_ok=True)
+    out.to_csv(path, index=False)
+    print(f"✅ Updated minimum-trial eligibility: {path} ({len(out)} rows)")
+    return path
+
+
 def count_trials(df, col_name):
     return sum(len(x) for x in df[col_name] if isinstance(x, list))
 

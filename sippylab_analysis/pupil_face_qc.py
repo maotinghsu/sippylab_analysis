@@ -609,7 +609,7 @@ def _ask_yes_no(question, default_yes=True, via_qt=True):
 
 
 def onset_frames_from_result(res, df_dlc=None, cam_fs=CAM0_FS, ws_fs=WS_FS,
-                             offset=0.0):
+                             offset=None):
     """Build the ``onset_frames`` dict for :func:`qc_preview_dlc_sweep` from an
     :func:`analyze_dlc_sweep` result.
 
@@ -624,6 +624,9 @@ def onset_frames_from_result(res, df_dlc=None, cam_fs=CAM0_FS, ws_fs=WS_FS,
     """
     from .dlc_kinematics import ws_indices_to_cam_frames
     from .pupil_face_analysis import directional_pupil_onsets
+
+    if offset is None:
+        offset = float(res.get('offset', 0.0))
 
     def _cam(ws):
         return ws_indices_to_cam_frames(ws, cam_fs=cam_fs, ws_fs=ws_fs,
@@ -688,7 +691,7 @@ class DLCQCRunner:
 
     def analyze(self, df_dlc, sound_ws_indices, behavior_df=None, cell_id=None,
                 cam_fs=CAM0_FS, ws_fs=WS_FS, video_path=None,
-                onset_offset=0.0, **analyze_kwargs):
+                offset=0.0, onset_offset=None, **analyze_kwargs):
         """Run :func:`analyze_dlc_sweep`, then optionally preview it. Returns the dict.
 
         The analysis runs FIRST so the preview can mark the DETECTED MOVEMENT
@@ -697,13 +700,18 @@ class DLCQCRunner:
 
         ``video_path`` (optional cam0 .avi) is forwarded to the preview, giving
         the 2×2 movement-panels + draggable/playable video layout.
-        ``onset_offset`` is the sweep's camera<->WaveSurfer offset (WS samples);
-        it maps the KEPT (tone-excluded) onsets back onto the camera-native panels.
-        Leave 0.0 only when the analysis itself used offset=0.
+        ``offset`` is the sweep's camera<->WaveSurfer offset (WS samples). The
+        same value is used for tone exclusion, returned WS onset indices, and
+        mapping the kept markers back onto the camera-native QC panels.
+        ``onset_offset`` is retained as a backward-compatible alias.
         """
+        if onset_offset is not None:
+            if offset != 0.0 and not np.isclose(offset, onset_offset):
+                raise ValueError("offset and onset_offset must match")
+            offset = onset_offset
         res = analyze_dlc_sweep(
             df_dlc, sound_ws_indices, cam_fs=cam_fs, ws_fs=ws_fs,
-            **analyze_kwargs)
+            offset=offset, **analyze_kwargs)
         if not self._skip_preview:
             label = f"cell {cell_id}" if cell_id is not None else "this cell"
             want_preview = _ask_yes_no(f"Preview DLC tracking for {label}?",
@@ -715,7 +723,7 @@ class DLCQCRunner:
                     title=f"DLC QC — {label}", video_path=video_path,
                     onset_frames=onset_frames_from_result(
                         res, df_dlc=df_dlc, cam_fs=cam_fs, ws_fs=ws_fs,
-                        offset=onset_offset))
+                        offset=offset))
             else:
                 # decline silences future asks for this session
                 self._skip_preview = True
