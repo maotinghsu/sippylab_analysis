@@ -375,7 +375,8 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
     from sippylab_analysis import (DLCQCRunner, signal_epochs_by_outcome,
                                    vm_around_onsets, spontaneous_movement_events,
                                    directional_pupil_onsets, analyze_dlc_sweep,
-                                   pick_cam0_video, filter_onsets_clean_baseline)
+                                   pick_cam0_video, filter_onsets_clean_baseline,
+                                   estimate_cam_ws_offset)
     from sippylab_analysis.ephys_processing import remove_aps_and_interpolate
     _video_cols = [c for c in final_master_dataset.columns if 'video' in c.lower()]
 
@@ -467,6 +468,18 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
             if 'Sound' not in _bon.columns:
                 print(f"      skip: no 'Sound' column in Bonsai")
                 continue
+            # The movement trace is on the camera clock but tone exclusion and
+            # Vm slicing are on the WaveSurfer clock. Recover THIS passive
+            # sweep's origin shift from its timestamp-aligned metadata; never
+            # substitute zero, which moves events by seconds on real data.
+            try:
+                _cam_ws_offset = estimate_cam_ws_offset(
+                    _bon, cam_fs=CAM0_FS, ws_fs=ws_fs)
+            except ValueError as _e:
+                print(f"      skip: cannot align camera to WaveSurfer ({_e})")
+                continue
+            print(f"      [align] cam<->ws offset = {_cam_ws_offset:.0f} ws "
+                  f"(~{_cam_ws_offset/ws_fs:.2f}s)")
             _ctype = str(_sw.get('Cell_type', '')).strip()
             # Behavior group (Expert / Naive) from the cell's Group metadata, the
             # same rule GoNoGo uses. 'Other' can't be plotted in either group, so
@@ -495,8 +508,13 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
             if 'cam0_index' in _ev.columns:
                 _valid = _ev['Sound'].map(
                     lambda s: level_id_map.get(int(s)) is not None)
-                _sound_cam = (_ev.loc[_valid, 'cam0_index']
-                              .dropna().astype(float).values.tolist())
+                _stim = _ev.loc[_valid]
+                _ratio = ws_fs / CAM0_FS
+                _sound_cam = [
+                    (float(_r['cam0_index'])
+                     if pd.notna(_r['cam0_index'])
+                     else (float(_r['Wavesurfer']) - _cam_ws_offset) / _ratio)
+                    for _, _r in _stim.iterrows()]
             # Behavior overlay for the QC (include cam0_index so events align to
             # the camera clock, mirroring Section 3.1). Drop non-trial rows.
             _drop_states = {'Lick', 'ManualReward', 'ITIProlonged',
@@ -533,17 +551,16 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
                     # Analyze, then ask-once QC (Preview cell N?); NO silences asks.
                     # Same call shape as Section 3.1 -> video + tracking + overlays
                     # + the DETECTED MOVEMENT ONSETS marked on each panel.
-                    # onset_offset=0.0 matches this helper's own onset detection
-                    # below (spontaneous_movement_events(..., offset=0.0)); using a
-                    # different offset here would misplace the 'kept' markers.
                     _res = _qc.analyze(_df_dlc, _sound_ws,
                                        behavior_df=_beh_df,
                                        cell_id=f"{_m} cell {int(_c)} ({sweep_type})",
                                        video_path=_cam0_video,
                                        tone_cam_frames=_sound_cam,
-                                       onset_offset=0.0)
+                                       offset=_cam_ws_offset)
                 else:
-                    _res = analyze_dlc_sweep(_df_dlc, _sound_ws)
+                    _res = analyze_dlc_sweep(
+                        _df_dlc, _sound_ws, tone_cam_frames=_sound_cam,
+                        offset=_cam_ws_offset)
             except Exception as _e:
                 print(f"  [{sweep_type} movement] {_m} c{_c}: DLC failed ({_e})")
                 continue
@@ -554,16 +571,18 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
                 if _mdf is None or _col not in _mdf.columns:
                     continue
                 _trace = _mdf[_col].to_numpy(dtype=float)
-                # camera-clock trace; place each stimulus via its cam0 frame if
-                # present, else naive ws->cam. Slice ±window in CAMERA frames.
+                # Camera-clock trace: prefer each event's aligned cam0 frame. If
+                # one row lacks it, invert the sweep's measured offset; never use
+                # the zero-origin ws/ratio conversion. Slice ±window in frames.
                 _by_level = {lbl: [] for lbl in level_labels}
                 _cam = (_ev['cam0_index'].astype(float).tolist()
                         if 'cam0_index' in _ev.columns else None)
                 for _i, (_w, _lbl) in enumerate(zip(_ev_ws, _ev_lbl)):
                     if _lbl is None:
                         continue
-                    _f = (_cam[_i] if _cam is not None
-                          else _w / (ws_fs / CAM0_FS))
+                    _cam_i = _cam[_i] if _cam is not None else np.nan
+                    _f = (_cam_i if np.isfinite(_cam_i) else
+                          (_w - _cam_ws_offset) / (ws_fs / CAM0_FS))
                     _f0 = int(_f - _mov_baseline * CAM0_FS)
                     _f1 = int(_f + _mov_record * CAM0_FS) + 1
                     if _f0 < 0 or _f1 > len(_trace):
@@ -590,13 +609,13 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
             try:
                 _pdir = directional_pupil_onsets(
                     _res['pupil_df'], _sound_ws, threshold=_onset_z,
-                    cam_fs=CAM0_FS, ws_fs=ws_fs, offset=0.0)
+                    cam_fs=CAM0_FS, ws_fs=ws_fs, offset=_cam_ws_offset)
                 _, _, _wh = spontaneous_movement_events(
                     _df_dlc, 'Whisker_1', _sound_ws, threshold=_onset_z,
-                    cam_fs=CAM0_FS, ws_fs=ws_fs, offset=0.0)
+                    cam_fs=CAM0_FS, ws_fs=ws_fs, offset=_cam_ws_offset)
                 _, _, _fa = spontaneous_movement_events(
                     _df_dlc, 'face_2', _sound_ws, threshold=_onset_z,
-                    cam_fs=CAM0_FS, ws_fs=ws_fs, offset=0.0)
+                    cam_fs=CAM0_FS, ws_fs=ws_fs, offset=_cam_ws_offset)
             except Exception as _e:
                 print(f"  [{sweep_type} movement] {_m} c{_c}: onset detect "
                       f"failed ({_e})")
@@ -1746,7 +1765,8 @@ from sippylab_analysis import (DLCQCRunner, pick_cam0_video,
                                spontaneous_pupil_events, spontaneous_movement_events,
                                directional_pupil_onsets, filter_events_near_licks,
                                filter_onsets_clean_baseline,
-                               first_lick_times_by_outcome)
+                               first_lick_times_by_outcome,
+                               estimate_cam_ws_offset)
 from sippylab_analysis.ephys_processing import remove_aps_and_interpolate
 from sippylab_analysis.io_utils import decode_data
 
@@ -1906,14 +1926,9 @@ for _, _cell_row in dataset_cells_sec3.iterrows():
         # still shows catch bars (it reads `behavior_df`/state_id, not this list).
         _tones = _bon_pd[_bon_pd['state_id'].isin(SOUND_PLAYED_STATES)]
         _sound_ws_indices = _tones['Wavesurfer'].dropna().astype(float).values.tolist()
-        # True per-tone CAMERA frames (video-aligned) for the tone-aligned pupil
-        # slice. cam0_index is on the camera clock the pupil trace uses; the
-        # WaveSurfer clock is offset by seconds, so slicing at ws/ratio would be
-        # ~seconds off. None -> analyzer falls back to the naive ws conversion.
-        _sound_cam_frames = None
-        if 'cam0_index' in _tones.columns:
-            _sound_cam_frames = (_tones['cam0_index'].dropna()
-                                 .astype(float).values.tolist())
+        # True per-tone CAMERA frames are finalized after the sweep offset is
+        # estimated below. Direct cam0_index values are preferred; any missing
+        # event frame is reconstructed by inverting that measured offset.
         # State transitions for the QC overlay. Drop the explicit `Lick` rows
         # the newer Python acquisition (maotinghsu/gonogo_task) writes at every
         # detected lick, plus the long-standing non-trial rows, so the overlay
@@ -1964,30 +1979,37 @@ for _, _cell_row in dataset_cells_sec3.iterrows():
             _sweep_row['Bonsai_StateTransitions'][0])
 
     # Camera<->WaveSurfer offset for THIS sweep, from the (cam0_index, Wavesurfer)
-    # tone pairs: ws = (ws_fs/cam_fs)*cam0_index + offset. cam0_index is aligned to
+    # paired rows: ws = (ws_fs/cam_fs)*cam0_index + offset. cam0_index is aligned to
     # the video; the WaveSurfer clock is offset by seconds. Used so movement
     # camera frames map to the CORRECT WaveSurfer sample for Vm slicing (and the
-    # tone-exclusion). 0 if cam0_index is unavailable (old data -> naive mapping).
+    # tone-exclusion). Missing alignment is a skip condition, not a zero fallback.
     # Computed BEFORE runner.analyze so the QC preview can map the kept onsets
     # back onto the camera-native movement panels.
-    _cam_ws_offset = 0.0
-    if _bon_clean is not None and 'cam0_index' in _bon_clean.columns:
-        _ratio = ws_fs / CAM0_FS
-        _pair = _bon_clean.dropna(subset=['Wavesurfer', 'cam0_index'])
-        _pw = _pair['Wavesurfer'].to_numpy(float)
-        _pc = _pair['cam0_index'].to_numpy(float)
-        _valid = _pc > 0
-        if _valid.sum() >= 1:
-            _cam_ws_offset = float(np.median(_pw[_valid] - _ratio * _pc[_valid]))
+    try:
+        if _bon_clean is None:
+            raise ValueError("no Bonsai_StateTransitions")
+        _cam_ws_offset = estimate_cam_ws_offset(
+            _bon_clean, cam_fs=CAM0_FS, ws_fs=ws_fs)
+    except ValueError as _e:
+        print(f"  - {_label}: cannot align camera to WaveSurfer ({_e}), skip")
+        continue
     print(f"    [align] {_label}: cam<->ws offset = {_cam_ws_offset:.0f} ws "
           f"(~{_cam_ws_offset/ws_fs:.2f}s)")
+
+    _ratio = ws_fs / CAM0_FS
+    _tone_rows = _tones.dropna(subset=['Wavesurfer'])
+    _sound_cam_frames = [
+        (float(_r['cam0_index'])
+         if 'cam0_index' in _tone_rows.columns and pd.notna(_r['cam0_index'])
+         else (float(_r['Wavesurfer']) - _cam_ws_offset) / _ratio)
+        for _, _r in _tone_rows.iterrows()]
 
     _res = runner.analyze(
         _df_dlc, _sound_ws_indices,
         behavior_df=_behavior_df, cell_id=_label,
         video_path=_cam0_video,
         tone_cam_frames=_sound_cam_frames,
-        onset_offset=_cam_ws_offset,     # QC: place kept onsets on the cam axis
+        offset=_cam_ws_offset,  # same mapping for exclusion, WS indices, and QC
     )
     dlc_results[(_mouse, _cell)] = _res
     print(f"  - {_label}: pupil_spont={len(_res['pupil_spont_ws_indices'])}  "

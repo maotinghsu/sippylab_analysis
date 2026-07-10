@@ -157,14 +157,22 @@ DLC tracking overlay.
   `*_spont_ws_indices` (WaveSurfer, post-exclusion) — mixing them silently shifts
   every marker by the per-sweep clock offset (seconds).
 - Use `ws_indices_to_cam_frames(ws, offset=...)` to map the KEPT onsets back, with
-  the **same `offset`** the analysis used (`DLCQCRunner.analyze(..., onset_offset=)`).
-  Section 3.1 passes its `_cam_ws_offset`; the passive helper passes `0.0` because
-  its own detection uses `offset=0.0`.
+  the **same `offset`** the analysis used (`DLCQCRunner.analyze(..., offset=)`).
+  Both Section 3.1 and the passive helper estimate their sweep's offset from
+  paired `Wavesurfer`/`cam0_index` metadata and pass it through every stage.
 - `onset_frames_from_result(res, offset=…)` builds the dict; pupil is split into
   Dilation/Constriction via `directional_pupil_onsets` (the magnitude detector in
   `analyze_dlc_sweep` does not preserve direction).
 - **`DLCQCRunner.analyze` runs the analysis BEFORE the preview** — previewing first
   would have no onsets to mark. Don't "restore" the old order.
+- Pass the per-sweep offset as `offset=` to `DLCQCRunner.analyze`; the runner
+  threads that one value through tone exclusion, returned WaveSurfer indices,
+  and QC marker mapping. Before the 2026-07-10 fix, `onset_offset=` affected only
+  the marker mapping while `analyze_dlc_sweep` silently excluded with offset 0.
+- Passive Whitenoise/Chords movement uses the same rule as GoNoGo: estimate the
+  offset from that sweep's paired `Wavesurfer`/`cam0_index` metadata and thread it
+  through analysis, QC, tone exclusion, returned WS indices, and Vm slicing.
+  Missing paired alignment is a skip/error condition, never an `offset=0` fallback.
 - Kept onsets render filled; rejected ones hollow (they sit inside a shaded window).
 
 ### Representative figures: raw trials + mean, NO SEM band (2026-07-09)
