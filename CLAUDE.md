@@ -182,6 +182,22 @@ DLC tracking overlay.
   One cell's trial-to-trial spread is not a population estimate, so a SEM band there
   is misleading.
 
+### Minimum trials are condition-specific in every task (2026-07-10)
+`min_trials_per_cell` is one shared, GUI-editable threshold for GoNoGo, Chords,
+and Whitenoise. A cell qualifies independently for each outcome, stimulus level,
+or derived lick/movement event; paired panels require the minimum on both sides.
+Never qualify a cell from its total trials pooled across conditions.
+
+- Behavioral metrics use their native denominator: Go trials for Hit rate, NoGo
+  trials for false-alarm rate, both for d', and Hit trials for response time.
+- Passive representative figures show only qualifying levels and are skipped if
+  none qualify.
+- Each task writes `<Task>_min_trial_eligibility.csv`; GUI steps replace only
+  their own analysis rows so reports from other steps remain intact.
+- Figure filenames state qualified sample sizes. Multi-condition figures use the
+  unique cells represented anywhere in the figure; panel titles/CSV retain the
+  exact condition-specific counts.
+
 ### Catch trials NEVER anchor a tone-exclusion window (2026-07-09)
 On a catch trial **no sound is played**. So a lick or movement occurring near a
 catch trial is *spontaneous* — there is nothing for it to have been evoked by.

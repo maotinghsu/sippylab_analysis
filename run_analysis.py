@@ -37,6 +37,8 @@ from sippylab_analysis.analysis_helpers import (
     trace_mean_sem, compute_cell_metrics,
     per_bin_mannwhitney, stars_from_p,
     filter_cells, count_trials, add_metrics_to_row,
+    qualify_cells, eligibility_record, qualified_cell_count,
+    write_task_eligibility_csv,
     dprime, mean_response_time,
     # intrinsic helpers
     _scalar, _compute_baseline_ap_rate, _parse_fi,
@@ -235,13 +237,14 @@ def _build_passive_dataset(sweep_type, extract_fn, level_labels,
     that Go tone (see ``_mouse_go_tone``). Used by Chords to sub-split the Expert
     group. Mice with no derivable Go tone are skipped and named in the log.
 
-    Returns ``(level_trials, level_cell_means, cell_types, n_cells)``:
+    Returns ``(level_trials, level_cell_means, cell_types, n_cells, audit)``:
       level_trials     — {label: [trial arrays pooled across cells]}
       level_cell_means — {label: [one MEAN trace per cell that had trials]}
                           -> this is the GROUP unit: mean±SEM ACROSS these is the
                           corrected (across-cell) SEM.
       cell_types       — sorted unique Cell_type strings seen
       n_cells          — number of cells contributing >=1 epoch to any level
+      audit            — per-cell/per-level minimum-trial eligibility records
     """
     from sippylab_analysis.ephys_processing import remove_aps_and_interpolate
     _pdata = final_master_dataset.loc[
@@ -255,7 +258,7 @@ def _build_passive_dataset(sweep_type, extract_fn, level_labels,
             print(f"  [Passive {sweep_type}] no 'Group' column — cannot split by "
                   f"behavior group; returning 0 cells for {behavior_group}.")
             return ({lbl: [] for lbl in level_labels},
-                    {lbl: [] for lbl in level_labels}, [], 0)
+                    {lbl: [] for lbl in level_labels}, [], 0, [])
         _bg = _pdata['Group'].map(classify_expertise)
         _pdata = _pdata[_bg == str(behavior_group)].reset_index(drop=True)
     if go_tone is not None:
@@ -273,6 +276,7 @@ def _build_passive_dataset(sweep_type, extract_fn, level_labels,
     level_cell_means = {lbl: [] for lbl in level_labels}
     cell_types = set()
     contributing = set()
+    eligibility = []
 
     for _mouse in _pdata['Mouse_ID'].dropna().unique():
         _m_data = _pdata.loc[_pdata['Mouse_ID'] == _mouse].reset_index(drop=True)
@@ -322,6 +326,15 @@ def _build_passive_dataset(sweep_type, extract_fn, level_labels,
             _has_any = False
             for _lbl in level_labels:
                 _trials = _cell_by_level[_lbl]
+                eligibility.append(eligibility_record(
+                    sweep_type, 'PassiveVmByLevel', _lbl,
+                    {'Mouse_ID': _mouse, 'Cell_counter': int(_cc),
+                     'Cell_type': _ctype,
+                     'Behavior_Category': classify_expertise(
+                         _c_data.iloc[0].get('Group'))},
+                    len(_trials), min_trials_per_cell,
+                    cohort=(str(go_tone) if go_tone is not None
+                            else str(behavior_group or ''))))
                 if len(_trials) < min_trials_per_cell:
                     continue
                 _has_any = True
@@ -333,7 +346,7 @@ def _build_passive_dataset(sweep_type, extract_fn, level_labels,
                     cell_types.add(str(_ctype).strip())
 
     return (level_trials, level_cell_means,
-            sorted(cell_types), len(contributing))
+            sorted(cell_types), len(contributing), eligibility)
 
 
 def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
@@ -415,6 +428,7 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
                       f"({[os.path.basename(x) for x in allc]})")
 
     _n_found = _n_ok = 0
+    _eligibility = []
 
     # Ask-once QC gate (same as Section 3.1): asks "Preview cell N?" once per cell;
     # YES shows the 3-panel pupil/face/whisker QC (with stimulus overlays), NO
@@ -426,10 +440,10 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
     _sig_cols = {'Pupil': 'Z-score_DiameterChange_signed',
                  'Whisker': 'Z-score_Distance', 'Face': 'Z-score_Distance'}
     _sig_df = {'Pupil': 'pupil_df', 'Whisker': 'whisker_df', 'Face': 'face_df'}
-    # Entries are (cell_type, behavior_group, mean_trace) so both families can be
-    # split two ways (cell type x Expert/Naive) when the figures are drawn.
+    # Entries carry (mouse, cell, cell_type, behavior_group, mean_trace) so both
+    # eligibility counts and cell type x group splits remain exact.
     famA = {sig: {lbl: [] for lbl in level_labels} for sig in _sig_cols}
-    # Family B: Vm@onset ΔVm per cell, (signal -> [ (ctype, group, mean_trace) ]).
+    # Family B uses the same identity-bearing tuple layout as Family A.
     _FAMB_SIGS = ('PupilDilation', 'PupilConstriction', 'Whisker', 'Face')
     famB = {s: [] for s in _FAMB_SIGS}
 
@@ -450,16 +464,37 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
     for _m in _pdata['Mouse_ID'].dropna().unique():
         for _c in _pdata.loc[_pdata['Mouse_ID'] == _m,
                              'Cell_counter'].dropna().unique():
+            _sw = _pdata[(_pdata['Mouse_ID'] == _m)
+                         & (_pdata['Cell_counter'] == _c)].iloc[0]
             _h5, _why = _find_h5(str(_m), int(_c))
             if not _h5:
                 print(f"  [{sweep_type} movement] {_m} cell {int(_c)}: "
                       f"no tracking ({_why})")
+                _missing_bg = classify_expertise(_sw.get('Group'))
+                if split_expert_by_go_tone and _missing_bg == 'Expert':
+                    _missing_tone = _mouse_go_tone(_m)
+                    if _missing_tone is not None:
+                        _missing_bg = f"Expert_{_tone_tag(_missing_tone)}"
+                _missing_meta = {
+                    'Mouse_ID': _m, 'Cell_counter': int(_c),
+                    'Cell_type': str(_sw.get('Cell_type', '')).strip(),
+                    'Behavior_Category': _missing_bg,
+                }
+                for _sig in _sig_cols:
+                    for _lbl in level_labels:
+                        _eligibility.append(eligibility_record(
+                            sweep_type, 'PassiveMovementByLevel', _lbl,
+                            _missing_meta, 0, min_trials_per_cell,
+                            signal=_sig, cohort=_missing_bg))
+                for _sig in _FAMB_SIGS:
+                    _eligibility.append(eligibility_record(
+                        sweep_type, 'PassiveVmAtMovementOnset', _sig,
+                        _missing_meta, 0, min_trials_per_cell,
+                        signal=_sig, cohort=_missing_bg))
                 continue
             _n_found += 1
             print(f"  [{sweep_type} movement] {_m} cell {int(_c)}: "
                   f"{os.path.basename(_h5)}")
-            _sw = _pdata[(_pdata['Mouse_ID'] == _m)
-                         & (_pdata['Cell_counter'] == _c)].iloc[0]
             _bon_raw = _sw.get('Bonsai_StateTransitions')
             if _bon_raw is None:
                 print(f"      skip: no Bonsai_StateTransitions")
@@ -593,9 +628,15 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
                 for _lbl in level_labels:
                     # min_trials: a cell contributes to a level only with enough
                     # stimulus repeats at that level (same rule as GoNoGo).
+                    _eligibility.append(eligibility_record(
+                        sweep_type, 'PassiveMovementByLevel', _lbl,
+                        {'Mouse_ID': _m, 'Cell_counter': int(_c),
+                         'Cell_type': _ctype, 'Behavior_Category': _bgroup},
+                        len(_by_level[_lbl]), min_trials_per_cell,
+                        signal=_sig, cohort=_bgroup))
                     if len(_by_level[_lbl]) >= min_trials_per_cell:
                         famA[_sig][_lbl].append(
-                            (_ctype, _bgroup,
+                            (str(_m), int(_c), _ctype, _bgroup,
                              np.nanmean(np.vstack(_by_level[_lbl]), axis=0)))
 
             # ---- Family B: ΔVm around spontaneous movement onsets ----
@@ -640,9 +681,15 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
                                         delta=True,
                                         baseline_window=MOVEMENT_BASELINE_WIN)
                 # min_trials: need enough onset events for this signal to count.
+                _eligibility.append(eligibility_record(
+                    sweep_type, 'PassiveVmAtMovementOnset', _s,
+                    {'Mouse_ID': _m, 'Cell_counter': int(_c),
+                     'Cell_type': _ctype, 'Behavior_Category': _bgroup},
+                    len(_eps), min_trials_per_cell,
+                    signal=_s, cohort=_bgroup))
                 if len(_eps) >= min_trials_per_cell:
                     famB[_s].append(
-                        (_ctype, _bgroup, np.nanmean(np.vstack(
+                        (str(_m), int(_c), _ctype, _bgroup, np.nanmean(np.vstack(
                             [np.asarray(e, float) for e in _eps]), axis=0)))
             _n_ok += 1
 
@@ -662,9 +709,9 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
     _seen_ct = set()
     for _sig in _sig_cols:
         for _lbl in level_labels:
-            _seen_ct.update(ct for ct, _g, _t in famA[_sig][_lbl])
+            _seen_ct.update(ct for _m, _c, ct, _g, _t in famA[_sig][_lbl])
     for _s in _FAMB_SIGS:
-        _seen_ct.update(ct for ct, _g, _t in famB[_s])
+        _seen_ct.update(ct for _m, _c, ct, _g, _t in famB[_s])
     _order = ['D1', 'D2', 'CIN']
     _ctypes = [c for c in _order if c in _seen_ct] + \
               sorted(c for c in _seen_ct if c and c not in _order)
@@ -685,12 +732,15 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
             _ct_dir = os.path.join(savedir, str(_ct), _bg)
             for _sig in _sig_cols:
                 _level_means = {
-                    lbl: [t for ct, g, t in famA[_sig][lbl]
+                    lbl: [t for _m, _c, ct, g, t in famA[_sig][lbl]
                           if ct == _ct and g == _bg]
                     for lbl in level_labels}
                 if not any(_level_means[l] for l in level_labels):
                     continue
-                _n = max(len(_level_means[l]) for l in level_labels)
+                _ids = {(m, c) for lbl in level_labels
+                        for m, c, ct, g, _t in famA[_sig][lbl]
+                        if ct == _ct and g == _bg}
+                _n = len(_ids)
                 os.makedirs(_ct_dir, exist_ok=True)
                 plot_passive_level_panels(
                     _level_means, level_labels, fs=CAM0_FS,
@@ -702,7 +752,7 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
                           f'movement by level (mean±SEM across cells)',
                     save_dir=_ct_dir,
                     save_name_base=(f'{sweep_type}_{_ct}_{_bg}_{_sig}_'
-                                    f'movement_by_level_n{_n}'),
+                                    f'movement_by_level_QualifiedCells{_n}'),
                     preview=preview_figures, **SAVE_KW)
 
     # ---- Family B figures: SEPARATED BY CELL TYPE x BEHAVIOR GROUP ----
@@ -712,7 +762,7 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
         for _bg in _bgroups:
             _ct_dir = os.path.join(savedir, str(_ct), _bg)
             for _s in _FAMB_SIGS:
-                _traces = [t for ct, g, t in famB[_s]
+                _traces = [t for _m, _c, ct, g, t in famB[_s]
                            if ct == _ct and g == _bg]
                 if not _traces:
                     continue
@@ -727,8 +777,49 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
                           f'{_s} onset (mean±SEM across cells)',
                     save_dir=_ct_dir,
                     save_name_base=(f'{sweep_type}_{_ct}_{_bg}_'
-                                    f'Vm_at_{_s}_onset_n{len(_traces)}'),
+                                    f'Vm_at_{_s}_onset_QualifiedCells{len(_traces)}'),
                     preview=preview_figures, **SAVE_KW)
+    # Cells skipped before epoch extraction (missing tracking/alignment/etc.)
+    # still receive explicit zero-count rows in the task audit.
+    _elig_keys = {
+        (str(r['analysis']), str(r['signal']), str(r['condition']),
+         str(r['Mouse_ID']), int(r['Cell_counter']))
+        for r in _eligibility if pd.notna(r.get('Cell_counter'))}
+    for _, _candidate in _pdata.drop_duplicates(
+            ['Mouse_ID', 'Cell_counter']).iterrows():
+        _candidate_bg = classify_expertise(_candidate.get('Group'))
+        if split_expert_by_go_tone and _candidate_bg == 'Expert':
+            _candidate_tone = _mouse_go_tone(_candidate['Mouse_ID'])
+            if _candidate_tone is not None:
+                _candidate_bg = f"Expert_{_tone_tag(_candidate_tone)}"
+        _candidate_meta = {
+            'Mouse_ID': _candidate['Mouse_ID'],
+            'Cell_counter': int(_candidate['Cell_counter']),
+            'Cell_type': str(_candidate.get('Cell_type', '')).strip(),
+            'Behavior_Category': _candidate_bg,
+        }
+        for _sig in _sig_cols:
+            for _lbl in level_labels:
+                _key = ('PassiveMovementByLevel', _sig, _lbl,
+                        str(_candidate['Mouse_ID']),
+                        int(_candidate['Cell_counter']))
+                if _key not in _elig_keys:
+                    _eligibility.append(eligibility_record(
+                        sweep_type, 'PassiveMovementByLevel', _lbl,
+                        _candidate_meta, 0, min_trials_per_cell,
+                        signal=_sig, cohort=_candidate_bg))
+        for _sig in _FAMB_SIGS:
+            _key = ('PassiveVmAtMovementOnset', _sig, _sig,
+                    str(_candidate['Mouse_ID']),
+                    int(_candidate['Cell_counter']))
+            if _key not in _elig_keys:
+                _eligibility.append(eligibility_record(
+                    sweep_type, 'PassiveVmAtMovementOnset', _sig,
+                    _candidate_meta, 0, min_trials_per_cell,
+                    signal=_sig, cohort=_candidate_bg))
+    write_task_eligibility_csv(
+        _eligibility, analysis_folder, sweep_type,
+        analyses=['PassiveMovementByLevel', 'PassiveVmAtMovementOnset'])
     print(f"✅ {sweep_type} movement analysis (cell type x behavior group) "
           f"saved to: {savedir}")
 
@@ -1139,6 +1230,40 @@ dataset_cells = apply_exclusions(dataset_cells, label='Section 1: dataset_cells'
 print(f"Built pooled cell-level dataset: {len(dataset_cells)} cells")
 
 if _gonogo_mode:
+    _gonogo_base_eligibility = []
+    for _, _er in dataset_cells.iterrows():
+        for _oc in OUTCOME_SUFFIX:
+            _gonogo_base_eligibility.append(eligibility_record(
+                'GoNoGo', 'VmByOutcome', _oc, _er,
+                _er.get(f'{_oc}_trial', 0), min_trials_per_cell))
+        _behavior_counts = {
+            'HitRate': _er.get('n_Go_total', 0),
+            'FalseAlarmRate': _er.get('n_NoGo_total', 0),
+            'DPrime': min(_er.get('n_Go_total', 0),
+                          _er.get('n_NoGo_total', 0)),
+            'ResponseTime': _er.get('Hit_trial', 0),
+        }
+        for _condition, _count in _behavior_counts.items():
+            _gonogo_base_eligibility.append(eligibility_record(
+                'GoNoGo', 'BehavioralMetrics', _condition, _er,
+                _count, min_trials_per_cell))
+        if _er.get('Behavior_Category') == 'Expert':
+            for _a, _b in [
+                ('Hit', 'CorrectRejection'), ('Miss', 'Timeout'),
+                ('Hit', 'Miss'), ('Hit', 'Timeout'),
+                ('Miss', 'CorrectRejection'),
+                ('Timeout', 'CorrectRejection'),
+            ]:
+                _gonogo_base_eligibility.append(eligibility_record(
+                    'GoNoGo', 'VmPairedOutcome', f'{_a}_vs_{_b}', _er,
+                    min(_er.get(f'{_a}_trial', 0),
+                        _er.get(f'{_b}_trial', 0)),
+                    min_trials_per_cell, cohort='Expert'))
+    write_task_eligibility_csv(
+        _gonogo_base_eligibility, analysis_folder, 'GoNoGo',
+        analyses=['VmByOutcome', 'VmPairedOutcome', 'BehavioralMetrics'])
+
+if _gonogo_mode:
     available_cell_types = sorted(
         dataset_cells['Cell_type'].dropna().unique().tolist())
 else:
@@ -1179,6 +1304,15 @@ for ctype in cell_types_final:
         if df_grp.empty:
             print(f"{ctype} | no {behav_cat} cells — skipping heatmap")
             continue
+        _heat_qualified = df_grp[[
+            f'{_oc}_trial' for _oc in
+            ('Hit', 'Miss', 'Timeout', 'CorrectRejection')
+        ]].fillna(0).ge(min_trials_per_cell).any(axis=1)
+        _heat_n = int(_heat_qualified.sum())
+        if _heat_n == 0:
+            print(f"{ctype} | no {behav_cat} cells reach minimum trials — "
+                  "skipping heatmap")
+            continue
         plot_celltype_heatmaps(
             df_grp, ctype,
             group_label=behav_cat,
@@ -1188,7 +1322,8 @@ for ctype in cell_types_final:
             vmin=heatmap_vlim[0], vmax=heatmap_vlim[1],
             min_trials=min_trials_per_cell,
             save_dir=celltype_savedir,
-            save_name_base=f'{ctype}_{behav_cat}_Vm_heatmaps_Hit_Miss_FA_CR',
+            save_name_base=(f'{ctype}_{behav_cat}_Vm_heatmaps_Hit_Miss_FA_CR_'
+                            f'QualifiedCells{_heat_n}'),
             preview=preview_figures, **SAVE_KW,
         )
 
@@ -1217,6 +1352,10 @@ for ctype in cell_types_final:
              'FA_vs_CR', 'False Alarm', 'Correct Rejection', '#ff7f0e', '#2ca02c'),
         ]:
             (_da, _ka), (_db, _kb) = _pair
+            _pair_n = int((
+                (_df_expert[f'{_ka}_trial'] >= min_trials_per_cell) &
+                (_df_expert[f'{_kb}_trial'] >= min_trials_per_cell)
+            ).sum())
             plot_paired_outcome_heatmaps(
                 _df_expert, ctype, _pair,
                 group_label='Expert',
@@ -1226,7 +1365,8 @@ for ctype in cell_types_final:
                 vmin=heatmap_vlim[0], vmax=heatmap_vlim[1],
                 min_trials=min_trials_per_cell,
                 save_dir=celltype_savedir,
-                save_name_base=f'{ctype}_Expert_{_tag}_pairedHeatmap',
+                save_name_base=(f'{ctype}_Expert_{_tag}_pairedHeatmap_'
+                                f'QualifiedCells{_pair_n}'),
                 preview=preview_figures, **SAVE_KW,
             )
 
@@ -1256,7 +1396,7 @@ for ctype in cell_types_final:
                     save_dir=celltype_savedir,
                     save_name_base=(
                         f'{ctype}_Expert_{_tag}_withFirstLickPSTH_'
-                        f'Cells_{_n_sh}_{_ka}Trials_{_ta}_{_kb}Trials_{_tb}'
+                        f'QualifiedCells{_n_sh}_{_ka}Trials{_ta}_{_kb}Trials{_tb}'
                     ),
                     preview=preview_figures, **SAVE_KW,
                 )
@@ -1302,7 +1442,7 @@ for ctype in cell_types_final:
                     save_dir=celltype_savedir,
                     save_name_base=(
                         f'{ctype}_{ga}_vs_{gb}_{outcome}{lick_tag}_'
-                        f'{ga[:3]}Cells_{n_a}_{gb[:3]}Cells_{n_b}_'
+                        f'Qualified{ga[:3]}Cells{n_a}_{gb[:3]}Cells{n_b}_'
                         f'{ga[:3]}Trials_{t_a}_{gb[:3]}Trials_{t_b}'
                     ),
                     preview=preview_figures, **SAVE_KW,
@@ -1325,7 +1465,7 @@ for ctype in cell_types_final:
                         save_dir=celltype_savedir,
                         save_name_base=(
                             f'{ctype}_{ga}_vs_{gb}_{outcome}_{file_tag}_'
-                            f'{ga[:3]}Cells_{n_a}_{gb[:3]}Cells_{n_b}'
+                            f'Qualified{ga[:3]}Cells{n_a}_{gb[:3]}Cells{n_b}'
                         ),
                         preview=preview_figures, **SAVE_KW,
                     )
@@ -1357,7 +1497,7 @@ for ctype in cell_types_final:
                         save_dir=celltype_savedir,
                         save_name_base=(
                             f'{ctype}_Expert_FalseAlarm_vs_{sx_b}_'
-                            f'{file_tag}_Cells_{n_pair}'
+                            f'{file_tag}_QualifiedCells{n_pair}'
                         ),
                         preview=preview_figures, **SAVE_KW,
                     )
@@ -1519,6 +1659,15 @@ for _, _cell_row in dataset_cells_filtered.iterrows():
 
 dataset_firstlick = apply_exclusions(
     pd.DataFrame(firstlick_rows), label='Section 2.1: Vm@first-lick')
+_firstlick_audit = []
+for _, _er in dataset_firstlick.iterrows():
+    for _lbl, _key in _FIRSTLICK_OUTCOMES:
+        _firstlick_audit.append(eligibility_record(
+            'GoNoGo', 'VmAtFirstLick', _lbl, _er,
+            _er.get(f'{_lbl}_firstlick_n', 0), min_trials_per_cell))
+write_task_eligibility_csv(
+    _firstlick_audit, analysis_folder, 'GoNoGo',
+    analyses=['VmAtFirstLick'])
 print(f"Section 2.1: Vm@first-lick cells: {len(dataset_firstlick)} "
       f"(of {len(dataset_cells_filtered)} whitelisted)")
 
@@ -1568,7 +1717,7 @@ if not dataset_firstlick.empty:
                 lick_hist_label='Lick',
                 save_dir=_firstlick_savedir,
                 save_name_base=(f'{_ctype}_{_lbl}_Naive_vs_Expert_Vm_at_first_lick_'
-                                f'NaiveCells_{n_a}_ExpertCells_{n_b}'),
+                                f'QualifiedNaiveCells{n_a}_ExpertCells{n_b}'),
                 preview=preview_figures, **SAVE_KW)
             if pvals is not None and bin_centers_s is not None:
                 pd.DataFrame({'time_s': bin_centers_s, 'p_value': pvals}).to_csv(
@@ -1704,6 +1853,18 @@ for _, _cell_row in dataset_cells_filtered.iterrows():
 
 dataset_spont_lick = apply_exclusions(
     pd.DataFrame(spont_lick_rows), label='Section 2.2: Vm@spontaneous-lick')
+_spont_counts = {
+    (str(_er['Mouse_ID']), int(_er['Cell_counter'])):
+        int(_er.get('SpontLick_onset_n', 0))
+    for _, _er in dataset_spont_lick.iterrows()}
+_spontlick_audit = [eligibility_record(
+    'GoNoGo', 'VmAtSpontaneousLick', 'SpontaneousLick', _er,
+    _spont_counts.get((str(_er['Mouse_ID']), int(_er['Cell_counter'])), 0),
+    min_trials_per_cell)
+    for _, _er in dataset_cells_filtered.iterrows()]
+write_task_eligibility_csv(
+    _spontlick_audit, analysis_folder, 'GoNoGo',
+    analyses=['VmAtSpontaneousLick'])
 print(f"Section 2.2: Vm@spontaneous-lick cells: {len(dataset_spont_lick)} "
       f"(of {len(dataset_cells_filtered)} whitelisted)")
 
@@ -1738,7 +1899,7 @@ if not dataset_spont_lick.empty and _SL_COL in dataset_spont_lick.columns:
             xlim=spont_lick_xlim, ylim=vm_onset_ylim, ylabel='ΔVm (mV)',
             save_dir=_spontlick_savedir,
             save_name_base=(f'{_ctype}_Naive_vs_Expert_Vm_at_spontaneous_lick_'
-                            f'NaiveCells_{n_a}_ExpertCells_{n_b}'),
+                            f'QualifiedNaiveCells{n_a}_ExpertCells{n_b}'),
             preview=preview_figures, **SAVE_KW)
         if pvals is not None and bin_centers_s is not None:
             pd.DataFrame({'time_s': bin_centers_s, 'p_value': pvals}).to_csv(
@@ -2314,19 +2475,31 @@ def _movement_outcome_pairs(df_all, sig, fs, ylabel, savedir):
             col_a, col_b = f'{sig}_{oc_a}_all', f'{sig}_{oc_b}_all'
             if col_a not in df_g.columns or col_b not in df_g.columns:
                 continue
-            _, mm_a = _per_mouse_pool(df_g, col_a)
-            _, mm_b = _per_mouse_pool(df_g, col_b)
+            q_a, audit_a = qualify_cells(
+                df_g, f'{oc_a}_{sig}_trial', min_trials_per_cell,
+                'GoNoGo', 'ToneAlignedMovement', oc_a,
+                signal=sig, cohort=group)
+            q_b, audit_b = qualify_cells(
+                df_g, f'{oc_b}_{sig}_trial', min_trials_per_cell,
+                'GoNoGo', 'ToneAlignedMovement', oc_b,
+                signal=sig, cohort=group)
+            _familyA_audit.extend(audit_a.to_dict('records'))
+            _familyA_audit.extend(audit_b.to_dict('records'))
+            _, mm_a = _per_mouse_pool(q_a, col_a)
+            _, mm_b = _per_mouse_pool(q_b, col_b)
             n_a, n_b = len(mm_a), len(mm_b)
-            print(f"{sig} {group}: {la} {n_a} mice | {lb} {n_b} mice")
+            qc_a, qc_b = len(q_a), len(q_b)
+            print(f"{sig} {group}: {la} {qc_a} cells/{n_a} mice | "
+                  f"{lb} {qc_b} cells/{n_b} mice")
             if n_a == 0 and n_b == 0:
                 continue
             # First-lick PSTH row (tone-relative), pooled across this group's
             # mice for each outcome of the pair. Omitted if the column is absent.
             _fl_a_col, _fl_b_col = f'{oc_a}_firstlick_t', f'{oc_b}_firstlick_t'
-            _fl_a = _fl_pool_events(df_g, _fl_a_col) \
-                if _fl_a_col in df_g.columns else None
-            _fl_b = _fl_pool_events(df_g, _fl_b_col) \
-                if _fl_b_col in df_g.columns else None
+            _fl_a = _fl_pool_events(q_a, _fl_a_col) \
+                if _fl_a_col in q_a.columns else None
+            _fl_b = _fl_pool_events(q_b, _fl_b_col) \
+                if _fl_b_col in q_b.columns else None
             # Per-MOUSE heatmap before the comparison graph (same setup as the
             # Section 2 heatmaps): two panels (outcome A / outcome B), each with
             # all qualifying mice, sorted independently by post-tone change.
@@ -2341,7 +2514,8 @@ def _movement_outcome_pairs(df_all, sig, fs, ylabel, savedir):
                 sort_window=(0.0, 1.0), baseline_window=(-0.2, 0.0),
                 save_dir=savedir,
                 save_name_base=(f'AllCells_{group}_{oc_a}_vs_{oc_b}_{sig}_'
-                                f'heatmap_mice_{n_a}_{n_b}'),
+                                f'heatmap_QualifiedCells{qc_a}_{qc_b}_'
+                                f'Mice{n_a}_{n_b}'),
                 preview=preview_figures, **SAVE_KW)
             # Mouse is the unit: the mean±SEM band AND the per-bin stats both use
             # the per-mouse mean traces, so the band is SEM ACROSS MICE (N=1 ->
@@ -2356,7 +2530,7 @@ def _movement_outcome_pairs(df_all, sig, fs, ylabel, savedir):
                 lick_hist_label='First lick',
                 save_dir=savedir,
                 save_name_base=(f'AllCells_{group}_{oc_a}_vs_{oc_b}_{sig}_'
-                                f'mice_{n_a}_{n_b}'),
+                                f'QualifiedCells{qc_a}_{qc_b}_Mice{n_a}_{n_b}'),
                 preview=preview_figures, **SAVE_KW)
             if pvals is not None and bin_centers_s is not None:
                 pd.DataFrame({'time_s': bin_centers_s, 'p_value': pvals}).to_csv(
@@ -2372,10 +2546,28 @@ def _movement_outcome_pairs(df_all, sig, fs, ylabel, savedir):
 print(f"\n{'='*30}\nSection 3.2 — Family A: tone-aligned movement\n{'='*30}")
 _familyA_savedir = os.path.join(analysis_folder, 'Movement_tone_aligned')
 os.makedirs(_familyA_savedir, exist_ok=True)
+_familyA_audit = []
 for _sig, _ in _MOV_SIGNALS:
     _movement_outcome_pairs(
         dataset_tone_mov, _sig,
         fs=CAM0_FS, ylabel=f'{_sig} (z)', savedir=_familyA_savedir)
+_familyA_keys = {
+    (str(r['signal']), str(r['condition']), str(r['Mouse_ID']),
+     int(r['Cell_counter']))
+    for r in _familyA_audit if pd.notna(r.get('Cell_counter'))}
+for _, _candidate in dataset_cells_sec3.iterrows():
+    for _sig, _ in _MOV_SIGNALS:
+        for _oc in _MOV_OUTCOMES:
+            _key = (_sig, _oc, str(_candidate['Mouse_ID']),
+                    int(_candidate['Cell_counter']))
+            if _key not in _familyA_keys:
+                _familyA_audit.append(eligibility_record(
+                    'GoNoGo', 'ToneAlignedMovement', _oc, _candidate, 0,
+                    min_trials_per_cell, signal=_sig,
+                    cohort=_candidate.get('Behavior_Category', '')))
+write_task_eligibility_csv(
+    _familyA_audit, analysis_folder, 'GoNoGo',
+    analyses=['ToneAlignedMovement'])
 
 
 # =====================================================================
@@ -2387,6 +2579,7 @@ print(f"\n{'='*30}\nSection 3.2 — Family B: ΔVm @ movement onset (D1 vs D2)\n
 _familyB_savedir = os.path.join(analysis_folder, 'Vm_at_movement_onset')
 os.makedirs(_familyB_savedir, exist_ok=True)
 _onset_vm = _drop_excluded_mice(dataset_onset_vm)
+_familyB_audit = []
 # Pupil: single set. Whisker/face: three lick variants each —
 #   <sig>          all onsets (licking NOT excluded)
 #   <sig>NoLick    onsets NOT within ±FAMILYB_LICK_EXCL_SEC of a lick
@@ -2403,10 +2596,13 @@ for _sig in _FAMB_SIGNALS:
         df_g = _onset_vm.loc[_onset_vm['Behavior_Category'] == _group].copy()
         if df_g.empty:
             continue
-        df_a = filter_cells(df_g, _vm_trial, min_trials_per_cell, group_cat=None)
-        df_a = df_a.loc[df_a['Cell_type'] == 'D1']
-        df_b = filter_cells(df_g, _vm_trial, min_trials_per_cell, group_cat=None)
-        df_b = df_b.loc[df_b['Cell_type'] == 'D2']
+        _q, _audit = qualify_cells(
+            df_g, _vm_trial, min_trials_per_cell,
+            'GoNoGo', 'VmAtMovementOnset', _sig,
+            signal=_sig, cohort=_group)
+        _familyB_audit.extend(_audit.to_dict('records'))
+        df_a = _q.loc[_q['Cell_type'] == 'D1']
+        df_b = _q.loc[_q['Cell_type'] == 'D2']
         n_a, n_b = len(df_a), len(df_b)
         print(f"Vm@{_sig}onset {_group}: D1 {n_a} cells | D2 {n_b} cells")
         if n_a == 0 and n_b == 0:
@@ -2434,7 +2630,7 @@ for _sig in _FAMB_SIGNALS:
             sort_window=(0.0, 0.5), baseline_window=(-0.5, 0.0),
             save_dir=_familyB_savedir,
             save_name_base=(f'{_group}_D1_vs_D2_Vm_at_{_sig}_onset_'
-                            f'heatmap_D1Cells_{n_a}_D2Cells_{n_b}'),
+                            f'heatmap_QualifiedD1Cells{n_a}_D2Cells{n_b}'),
             preview=preview_figures, **SAVE_KW)
         bin_centers_s, pvals = plot_trace_compare_panel(
             tr_a, tr_b, cm_a, cm_b,
@@ -2445,13 +2641,28 @@ for _sig in _FAMB_SIGNALS:
             lick_times_a=_lick_a, lick_times_b=_lick_b, lick_hist_label='Lick',
             save_dir=_familyB_savedir,
             save_name_base=(f'{_group}_D1_vs_D2_Vm_at_{_sig}_onset_'
-                            f'D1Cells_{n_a}_D2Cells_{n_b}'),
+                            f'QualifiedD1Cells{n_a}_D2Cells{n_b}'),
             preview=preview_figures, **SAVE_KW)
         if pvals is not None and bin_centers_s is not None:
             pd.DataFrame({'time_s': bin_centers_s, 'p_value': pvals}).to_csv(
                 os.path.join(_familyB_savedir,
                     f'{_group}_D1_vs_D2_Vm_at_{_sig}_onset_perbin_pvalues.csv'),
                 index=False)
+_familyB_keys = {
+    (str(r['condition']), str(r['Mouse_ID']), int(r['Cell_counter']))
+    for r in _familyB_audit if pd.notna(r.get('Cell_counter'))}
+for _, _candidate in dataset_cells_sec3.iterrows():
+    for _sig in _FAMB_SIGNALS:
+        _key = (_sig, str(_candidate['Mouse_ID']),
+                int(_candidate['Cell_counter']))
+        if _key not in _familyB_keys:
+            _familyB_audit.append(eligibility_record(
+                'GoNoGo', 'VmAtMovementOnset', _sig, _candidate, 0,
+                min_trials_per_cell, signal=_sig,
+                cohort=_candidate.get('Behavior_Category', '')))
+write_task_eligibility_csv(
+    _familyB_audit, analysis_folder, 'GoNoGo',
+    analyses=['VmAtMovementOnset'])
 
 # All Section 1–3.2 parameters now exist -> dump the sectioned snapshot to a file
 # and render it as a pipeline flowchart documenting what each step did.
@@ -2477,7 +2688,7 @@ for ctype in cell_types_final:
     behavior_tables[ctype] = run_behavioral_characterization(
         dataset_cells_filtered, analysis_folder,
         restrict_to=[ctype],
-        min_trials=None,           # whitelist replaces min_trials filter
+        min_trials=min_trials_per_cell,
         behavior_level='cell',
         run_per_celltype=False,
         color_naive=NAIVE_COLOR, color_expert=EXPERT_COLOR,
@@ -2846,15 +3057,17 @@ if ANALYSIS_TYPE == 'whitenoise':
     _WN_STIM_COLORS = {'80dB': '#e8524f', '70dB': '#f4a24e',
                        '60dB': '#f2e84f', '50dB': '#7fbf7b'}
     _wn_types = cell_types_final if cell_types_final else ['ALL']
+    _wn_eligibility = []
     # Split by CELL TYPE x BEHAVIOR GROUP, exactly like GoNoGo Section 2.
     for _wn_ct in _wn_types:
         for _wn_bg in ['Naive', 'Expert']:
             _ct_filter = None if _wn_ct == 'ALL' else _wn_ct
             _wn_dir = os.path.join(analysis_folder, 'Whitenoise_dB',
                                    str(_wn_ct), _wn_bg)
-            _wn_tr, _wn_cm, _wn_seen, _wn_n = _build_passive_dataset(
+            _wn_tr, _wn_cm, _wn_seen, _wn_n, _wn_audit = _build_passive_dataset(
                 'Whitenoise', extract_whitenoise_epochs, WHITENOISE_LABELS,
                 cell_type=_ct_filter, behavior_group=_wn_bg)
+            _wn_eligibility.extend(_wn_audit)
             print(f"Whitenoise {_wn_ct} / {_wn_bg}: {_wn_n} cell(s)")
             if _wn_n == 0:
                 continue
@@ -2869,7 +3082,7 @@ if ANALYSIS_TYPE == 'whitenoise':
                       f'(mean±SEM across cells)',
                 save_dir=_wn_dir,
                 save_name_base=(f'Whitenoise_{_wn_ct}_{_wn_bg}_'
-                                f'dVm_by_dB_group_n{_wn_n}'),
+                                f'dVm_by_dB_group_QualifiedCells{_wn_n}'),
                 preview=preview_figures, **SAVE_KW)
             plot_passive_level_heatmaps(
                 _wn_cm, WHITENOISE_LABELS, fs=ws_fs,
@@ -2881,8 +3094,11 @@ if ANALYSIS_TYPE == 'whitenoise':
                       f'by level',
                 save_dir=_wn_dir,
                 save_name_base=(f'Whitenoise_{_wn_ct}_{_wn_bg}_'
-                                f'heatmap_by_dB_n{_wn_n}'),
+                                f'heatmap_by_dB_QualifiedCells{_wn_n}'),
                 preview=preview_figures, **SAVE_KW)
+    write_task_eligibility_csv(
+        _wn_eligibility, analysis_folder, 'Whitenoise',
+        analyses=['PassiveVmByLevel'])
     print(f"✅ Whitenoise group figures (cell type x behavior group) under: "
           f"{os.path.join(analysis_folder, 'Whitenoise_dB')}")
 else:
@@ -2901,6 +3117,7 @@ if ANALYSIS_TYPE == 'chords':
         '#e8524f', '#f4a24e', '#f2e84f', '#7fbf7b',
         '#5b8ff0', '#7a5bd6', '#f07be0', '#f050c8']))
     _ch_types = cell_types_final if cell_types_final else ['ALL']
+    _ch_eligibility = []
     # Split by CELL TYPE x BEHAVIOR GROUP, and — Chords only — sub-split the
     # EXPERT group by the mouse's Go tone (5.6 kHz vs 11 kHz). Naive stays whole:
     # the Go tone only carries meaning once the mouse has learned it.
@@ -2915,10 +3132,11 @@ if ANALYSIS_TYPE == 'chords':
             _ct_filter = None if _ch_ct == 'ALL' else _ch_ct
             _ch_dir = os.path.join(analysis_folder, 'Chords_bands',
                                    str(_ch_ct), _ch_bg)
-            _ch_tr, _ch_cm, _ch_seen, _ch_n = _build_passive_dataset(
+            _ch_tr, _ch_cm, _ch_seen, _ch_n, _ch_audit = _build_passive_dataset(
                 'Chords', extract_chord_epochs, CHORD_LABELS,
                 cell_type=_ct_filter, behavior_group=_ch_grp,
                 go_tone=_ch_tone)
+            _ch_eligibility.extend(_ch_audit)
             print(f"Chords {_ch_ct} / {_ch_bg}: {_ch_n} cell(s)")
             if _ch_n == 0:
                 continue
@@ -2933,7 +3151,7 @@ if ANALYSIS_TYPE == 'chords':
                       f'(mean±SEM across cells)',
                 save_dir=_ch_dir,
                 save_name_base=(f'Chords_{_ch_ct}_{_ch_bg}_'
-                                f'dVm_by_band_group_n{_ch_n}'),
+                                f'dVm_by_band_group_QualifiedCells{_ch_n}'),
                 preview=preview_figures, **SAVE_KW)
             plot_passive_level_heatmaps(
                 _ch_cm, CHORD_LABELS, fs=ws_fs,
@@ -2945,8 +3163,11 @@ if ANALYSIS_TYPE == 'chords':
                       f'by band',
                 save_dir=_ch_dir,
                 save_name_base=(f'Chords_{_ch_ct}_{_ch_bg}_'
-                                f'heatmap_by_band_n{_ch_n}'),
+                                f'heatmap_by_band_QualifiedCells{_ch_n}'),
                 preview=preview_figures, **SAVE_KW)
+    write_task_eligibility_csv(
+        _ch_eligibility, analysis_folder, 'Chords',
+        analyses=['PassiveVmByLevel'])
     print(f"✅ Chords group figures (cell type x behavior group; Expert split by "
           f"Go tone) under: {os.path.join(analysis_folder, 'Chords_bands')}")
 else:
@@ -3073,19 +3294,48 @@ if ANALYSIS_TYPE == 'whitenoise':
             _rep_n = sum(len(v) for v in _rep_level_trials.values())
             print(f"Representative WN {_rep_label}: {_rep_n} trial(s) across "
                   f"{len(WHITENOISE_LABELS)} levels")
-            _rep_tag = _rep_label.split(' ')[0].replace('_', 'Cell')
-            plot_passive_level_panels(
-                _rep_level_trials, WHITENOISE_LABELS, fs=ws_fs,
-                baseline_sec=passive_baseline_sec, record_sec=passive_record_sec,
-                stim_dur_sec=passive_stim_dur_sec, xlim=passive_xlim,
-                ylim=passive_ylim, unit='trial',
-                stim_colors={'80dB': '#e8524f', '70dB': '#f4a24e',
-                             '60dB': '#f2e84f', '50dB': '#7fbf7b'},
-                title=f'White noise — representative {_rep_label}',
-                save_dir=_rep_dir,
-                save_name_base=f'Whitenoise_representative_{_rep_tag}',
-                preview=preview_figures, **SAVE_KW)
-            print(f"✅ Representative WN figure saved to: {_rep_dir}")
+            _rep_meta = {
+                'Mouse_ID': str(_one.iloc[0]['Mouse_ID']),
+                'Cell_counter': int(_one.iloc[0]['Cell_counter']),
+                'Cell_type': _one.iloc[0].get('Cell_type'),
+                'Behavior_Category': classify_expertise(_one.iloc[0].get('Group')),
+            }
+            _rep_audit = [eligibility_record(
+                'Whitenoise', 'PassiveRepresentative', _lbl, _rep_meta,
+                len(_rep_level_trials[_lbl]), min_trials_per_cell)
+                for _lbl in WHITENOISE_LABELS]
+            write_task_eligibility_csv(
+                _rep_audit, analysis_folder, 'Whitenoise',
+                analyses=['PassiveRepresentative'])
+            _rep_level_trials = {
+                _lbl: (_tr if len(_tr) >= min_trials_per_cell else [])
+                for _lbl, _tr in _rep_level_trials.items()}
+            _qualified_levels = [
+                _lbl for _lbl, _tr in _rep_level_trials.items() if _tr]
+            _excluded_levels = [
+                _lbl for _lbl in WHITENOISE_LABELS
+                if _lbl not in _qualified_levels]
+            print(f"  qualified levels: {_qualified_levels or 'none'}; "
+                  f"excluded below minimum: {_excluded_levels or 'none'}")
+            if not _qualified_levels:
+                print("Representative WN: no level reaches the minimum-trial "
+                      "criterion — figure skipped.")
+            else:
+                _rep_tag = _rep_label.split(' ')[0].replace('_', 'Cell')
+                plot_passive_level_panels(
+                    _rep_level_trials, WHITENOISE_LABELS, fs=ws_fs,
+                    baseline_sec=passive_baseline_sec,
+                    record_sec=passive_record_sec,
+                    stim_dur_sec=passive_stim_dur_sec, xlim=passive_xlim,
+                    ylim=passive_ylim, unit='trial',
+                    stim_colors={'80dB': '#e8524f', '70dB': '#f4a24e',
+                                 '60dB': '#f2e84f', '50dB': '#7fbf7b'},
+                    title=f'White noise — representative {_rep_label}',
+                    save_dir=_rep_dir,
+                    save_name_base=(f'Whitenoise_representative_{_rep_tag}_'
+                                    f'QualifiedCells1'),
+                    preview=preview_figures, **SAVE_KW)
+                print(f"✅ Representative WN figure saved to: {_rep_dir}")
 else:
     print("Whitenoise representative section skipped.")
 
@@ -3145,20 +3395,48 @@ if ANALYSIS_TYPE == 'chords':
             _rep_n = sum(len(v) for v in _rep_level_trials.values())
             print(f"Representative Chords {_rep_label}: {_rep_n} trial(s) across "
                   f"{len(CHORD_LABELS)} bands")
-            _rep_tag = _rep_label.split(' ')[0].replace('_', 'Cell')
-            _CH_STIM_COLORS = dict(zip(CHORD_LABELS, [
-                '#e8524f', '#f4a24e', '#f2e84f', '#7fbf7b',
-                '#5b8ff0', '#7a5bd6', '#f07be0', '#f050c8']))
-            plot_passive_level_panels(
-                _rep_level_trials, CHORD_LABELS, fs=ws_fs,
-                baseline_sec=passive_baseline_sec, record_sec=passive_record_sec,
-                stim_dur_sec=passive_stim_dur_sec, xlim=passive_xlim,
-                ylim=passive_ylim, unit='trial', stim_colors=_CH_STIM_COLORS,
-                ncols=4,
-                title=f'Chords — representative {_rep_label}',
-                save_dir=_rep_dir,
-                save_name_base=f'Chords_representative_{_rep_tag}',
-                preview=preview_figures, **SAVE_KW)
-            print(f"✅ Representative Chords figure saved to: {_rep_dir}")
+            _rep_meta = {
+                'Mouse_ID': str(_one.iloc[0]['Mouse_ID']),
+                'Cell_counter': int(_one.iloc[0]['Cell_counter']),
+                'Cell_type': _one.iloc[0].get('Cell_type'),
+                'Behavior_Category': classify_expertise(_one.iloc[0].get('Group')),
+            }
+            _rep_audit = [eligibility_record(
+                'Chords', 'PassiveRepresentative', _lbl, _rep_meta,
+                len(_rep_level_trials[_lbl]), min_trials_per_cell)
+                for _lbl in CHORD_LABELS]
+            write_task_eligibility_csv(
+                _rep_audit, analysis_folder, 'Chords',
+                analyses=['PassiveRepresentative'])
+            _rep_level_trials = {
+                _lbl: (_tr if len(_tr) >= min_trials_per_cell else [])
+                for _lbl, _tr in _rep_level_trials.items()}
+            _qualified_levels = [
+                _lbl for _lbl, _tr in _rep_level_trials.items() if _tr]
+            _excluded_levels = [
+                _lbl for _lbl in CHORD_LABELS if _lbl not in _qualified_levels]
+            print(f"  qualified levels: {_qualified_levels or 'none'}; "
+                  f"excluded below minimum: {_excluded_levels or 'none'}")
+            if not _qualified_levels:
+                print("Representative Chords: no band reaches the minimum-trial "
+                      "criterion — figure skipped.")
+            else:
+                _rep_tag = _rep_label.split(' ')[0].replace('_', 'Cell')
+                _CH_STIM_COLORS = dict(zip(CHORD_LABELS, [
+                    '#e8524f', '#f4a24e', '#f2e84f', '#7fbf7b',
+                    '#5b8ff0', '#7a5bd6', '#f07be0', '#f050c8']))
+                plot_passive_level_panels(
+                    _rep_level_trials, CHORD_LABELS, fs=ws_fs,
+                    baseline_sec=passive_baseline_sec,
+                    record_sec=passive_record_sec,
+                    stim_dur_sec=passive_stim_dur_sec, xlim=passive_xlim,
+                    ylim=passive_ylim, unit='trial', stim_colors=_CH_STIM_COLORS,
+                    ncols=4,
+                    title=f'Chords — representative {_rep_label}',
+                    save_dir=_rep_dir,
+                    save_name_base=(f'Chords_representative_{_rep_tag}_'
+                                    f'QualifiedCells1'),
+                    preview=preview_figures, **SAVE_KW)
+                print(f"✅ Representative Chords figure saved to: {_rep_dir}")
 else:
     print("Chords representative section skipped.")
