@@ -235,7 +235,7 @@ def plot_vm_ap_lick_panel(df_a, df_b,
                           ws_fs=20000, baseline_sec=1.0, recording_sec=2.0,
                           vm_xlim=(-0.2, 1.0), vm_ylim=(-5, 10),
                           lick_ylim=(0, 0.2), ap_ylim=None,
-                          lick_threshold=0.1, min_ili_sec=0.05,
+                          lick_threshold=0.1, min_ili_sec=0.1,
                           # stats / colorbar
                           pval_bin_ms=10, pval_clip=(0.001, 1.0),
                           # save / preview
@@ -1514,19 +1514,20 @@ def plot_passive_level_panels(level_traces, level_labels,
                               save_dir=None, save_name_base=None,
                               save_figures=True, save_svg=True, save_png=True,
                               png_dpi=300, preview=True):
-    """One subplot per stimulus level: grey per-unit traces + dark mean±SEM ΔVm.
+    """One subplot per stimulus level: ΔVm mean, with a SEM band OR raw traces.
 
-    Matches the reference passive figures (Whitenoise dB / Chords): each panel
-    shows every input trace in light grey, the mean ± SEM as a bold black line/
-    band, a shaded stimulus window [0, ``stim_dur_sec``], time on the x-axis
-    (stimulus at 0). Traces are baseline-subtracted (pre-stimulus mean) so ΔVm≈0
+    Matches the reference passive figures (Whitenoise dB / Chords): a shaded
+    stimulus window [0, ``stim_dur_sec``], time on the x-axis (stimulus at 0), a
+    bold black mean. Traces are baseline-subtracted (pre-stimulus mean) so ΔVm≈0
     before the stimulus.
 
-    The statistical unit is whatever the caller passes as the per-level list:
-      * GROUP analysis -> one MEAN trace PER CELL (``unit='cell'``): the band is
-        the CORRECTED SEM across cells (N = cells), grey = per-cell means.
+    What is drawn AROUND the mean depends on the statistical unit:
+      * GROUP analysis -> one MEAN trace PER CELL (``unit='cell'``): a grey band
+        showing the CORRECTED SEM across cells (N = cells). Individual per-cell
+        traces are NOT drawn.
       * REPRESENTATIVE analysis -> one trace PER TRIAL for a single cell
-        (``unit='trial'``): grey = that cell's trials, band = SEM across trials.
+        (``unit='trial'``): that cell's raw trials in grey and their mean. NO SEM
+        band — one cell's trial spread is not a population estimate.
 
     Parameters
     ----------
@@ -1563,18 +1564,19 @@ def plot_passive_level_panels(level_traces, level_labels,
             any_data = True
             mat = np.vstack(traces)
             mean = np.nanmean(mat, axis=0)
-            # SEM across the N units (cells for group analysis) = σ/√N.
-            se = sem(mat, axis=0, nan_policy='omit')
-            # For the GROUP figure (unit='cell') show ONLY mean ± SEM — NOT the
-            # individual per-cell traces. For the REPRESENTATIVE figure
-            # (unit='trial') the single cell's individual trials ARE the point, so
-            # draw those faint in the background.
-            if unit != 'cell':
+            # GROUP figure (unit='cell'): mean ± SEM across cells ONLY — the
+            # individual per-cell traces are NOT drawn.
+            # REPRESENTATIVE figure (unit='trial'): one cell's raw trials + their
+            # mean, with NO SEM band (a single cell's trial-to-trial spread is not
+            # a population estimate, so a SEM band there is misleading).
+            if unit == 'cell':
+                se = sem(mat, axis=0, nan_policy='omit')   # σ/√N across cells
+                ax.fill_between(time_x, mean - se, mean + se,
+                                facecolor='0.7', edgecolor='none',
+                                alpha=0.9, lw=0, zorder=5)
+            else:
                 for tr in traces:                   # representative: show trials
-                    ax.plot(time_x, tr, color='0.75', lw=0.4, alpha=0.35, zorder=2)
-            ax.fill_between(time_x, mean - se, mean + se,
-                            facecolor='0.7', edgecolor='none',
-                            alpha=0.9, lw=0, zorder=5)
+                    ax.plot(time_x, tr, color='0.75', lw=0.6, alpha=0.55, zorder=2)
             ax.plot(time_x, mean, color='k', lw=1.6, zorder=6)
             ax.set_title(f'{label}\n(n={mat.shape[0]} {unit}s)',
                          fontweight='bold')

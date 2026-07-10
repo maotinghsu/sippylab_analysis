@@ -62,6 +62,14 @@ MOVEMENT_BASELINE_THRESHOLD = 0.2
 SOUND_PRE_EXCLUSION_SEC = 0.3
 SOUND_POST_EXCLUSION_SEC = 2.0
 
+# State-transition rows that mark a state where a SOUND WAS ACTUALLY PLAYED, and
+# therefore anchor a tone-exclusion window. CATCH TRIALS ARE DELIBERATELY ABSENT:
+# on a catch trial no sound is delivered, so there is nothing to be evoked by and
+# nothing to exclude — licks/movements there are spontaneous and must be KEPT.
+# (Catch rows are still needed for trial structure + QC overlays; use the raw
+# state_id for those, not this set.)
+SOUND_PLAYED_STATES = ('Go', 'NoGo', 'Tone')
+
 VALID_TONE_STATES = {'Go', 'NoGo', 'CatchGo', 'CatchTrial', 'Hit', 'Timeout', 'Tone'}
 # Non-trial state-transition rows that must be filtered out before downstream
 # analysis. `Lick` was added 2026-06-23 — the newer Python acquisition

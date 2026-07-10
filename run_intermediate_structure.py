@@ -25,7 +25,7 @@ from sippylab_analysis.io_utils import (camera_sort_priority, decode_data,
 from sippylab_analysis import loadDataFile   # vendored pywavesurfer reader for WaveSurfer .h5
 from sippylab_analysis.ephys_processing import (process_and_append_sweeps, wsdata_reader,
     Rheobase_AP_viewer, Intrinsic_property_analyzer, F_I_Curved, AP_analyzer,
-    remove_aps_and_interpolate_legacy, datasortedbytime_v2)
+    remove_aps_and_interpolate_legacy, datasortedbytime_v2, ws_channel_factors)
 from sippylab_analysis.behavior_alignment import align_gostate_behavior
 from sippylab_analysis.interactive_preview import (intrinsic_plotting_preview,
                                                    intrinsic_qc_preview, Behavior_ephys_preview)
@@ -157,10 +157,14 @@ for index, file_group in enumerate(list(grouped_files.keys())):
         file1 = loadDataFile(filename=filelist[0], format_string='double' )
         file2 = loadDataFile(filename=filelist[1], format_string='double' )
         sample_rate = file1['header']['AcquisitionSampleRate'][0][0]
+        # Unit-aware Vm scaling: read BEFORE the header is dropped (old files store
+        # Vm in volts, newer ones in mV — see ephys_processing.ws_channel_factors).
+        vm1 = ws_channel_factors(file1)['vm_to_mV']
+        vm2 = ws_channel_factors(file2)['vm_to_mV']
         del file1['header']
         del file2['header']
-        file1data = wsdata_reader(file1)
-        file2data = wsdata_reader(file2)
+        file1data = wsdata_reader(file1, vm_to_mV=vm1)
+        file2data = wsdata_reader(file2, vm_to_mV=vm2)
         data_merged = np.concatenate((file1data,file2data))
         user_ans, cell_type, height_value = intrinsic_plotting_preview(data_merged, sample_rate)
         if user_ans == 'YES':
@@ -185,8 +189,9 @@ for index, file_group in enumerate(list(grouped_files.keys())):
     else:
         file1 = loadDataFile(filename=filelist[0], format_string='double' )
         sample_rate = file1['header']['AcquisitionSampleRate'][0][0]
+        vm1 = ws_channel_factors(file1)['vm_to_mV']   # before header is dropped
         del file1['header']
-        data_merged = wsdata_reader(file1)
+        data_merged = wsdata_reader(file1, vm_to_mV=vm1)
         user_ans, cell_type, height_value = intrinsic_plotting_preview(data_merged, sample_rate)
         if user_ans == 'YES':
             c_type.append(cell_type)
@@ -232,7 +237,9 @@ for index, file_group in enumerate(accepted_keys):
         date = str(datetime.datetime.fromtimestamp(mod_timestamp).date())
         sweep_counter = 1
         sample_rate = file1['header']['AcquisitionSampleRate'][0][0]
-
+        # Unit-aware Vm scaling, read before the header is dropped.
+        vm1 = ws_channel_factors(file1)['vm_to_mV']
+        vm2 = ws_channel_factors(file2)['vm_to_mV']
         del file1['header']
         del file2['header']
         cur_ini = -200
@@ -253,26 +260,28 @@ for index, file_group in enumerate(accepted_keys):
             'Sweep_type': sweep_type
         }
         dataset, sweep_counter, cur_ini = process_and_append_sweeps(
-        file_data=file1, 
-        dataset=dataset, 
-        sweep_counter=sweep_counter, 
-        cur_ini=cur_ini, 
-        sample_rate=sample_rate, 
-        base_period=base_period, 
-        inject_period=inject_period, 
-        post_period=post_period, 
-        metadata=mouse_info
+        file_data=file1,
+        dataset=dataset,
+        sweep_counter=sweep_counter,
+        cur_ini=cur_ini,
+        sample_rate=sample_rate,
+        base_period=base_period,
+        inject_period=inject_period,
+        post_period=post_period,
+        metadata=mouse_info,
+        vm_to_mV=vm1
         )
         dataset, sweep_counter, cur_ini = process_and_append_sweeps(
-        file_data=file2, 
-        dataset=dataset, 
-        sweep_counter=sweep_counter, 
-        cur_ini=cur_ini, 
-        sample_rate=sample_rate, 
-        base_period=base_period, 
-        inject_period=inject_period, 
-        post_period=post_period, 
-        metadata=mouse_info
+        file_data=file2,
+        dataset=dataset,
+        sweep_counter=sweep_counter,
+        cur_ini=cur_ini,
+        sample_rate=sample_rate,
+        base_period=base_period,
+        inject_period=inject_period,
+        post_period=post_period,
+        metadata=mouse_info,
+        vm_to_mV=vm2
         )
         # Calculate intrinsic property
         v_data = np.array(dataset['Sweep_ws_Vm'][-2] + dataset['Sweep_ws_Vm'][-1])
@@ -341,6 +350,7 @@ for index, file_group in enumerate(accepted_keys):
         mod_timestamp = os.path.getmtime(filelist[0])
         date = str(datetime.datetime.fromtimestamp(mod_timestamp).date())
         sweep_counter = 1
+        vm1 = ws_channel_factors(file1)['vm_to_mV']   # before header is dropped
         del file1['header']
         cur_ini = -200
         mouse_info = {
@@ -360,15 +370,16 @@ for index, file_group in enumerate(accepted_keys):
             'Sweep_type': sweep_type
         }
         dataset, sweep_counter, cur_ini = process_and_append_sweeps(
-        file_data=file1, 
-        dataset=dataset, 
-        sweep_counter=sweep_counter, 
-        cur_ini=cur_ini, 
-        sample_rate=sample_rate, 
-        base_period=base_period, 
-        inject_period=inject_period, 
-        post_period=post_period, 
-        metadata=mouse_info
+        file_data=file1,
+        dataset=dataset,
+        sweep_counter=sweep_counter,
+        cur_ini=cur_ini,
+        sample_rate=sample_rate,
+        base_period=base_period,
+        inject_period=inject_period,
+        post_period=post_period,
+        metadata=mouse_info,
+        vm_to_mV=vm1
         )
         # Calculate intrinsic property
         v_data = np.array(dataset['Sweep_ws_Vm'][-1])
@@ -451,12 +462,14 @@ for index, file_group in enumerate(accepted_keys):
     filelist = grouped_files[file_group]
     for filename in filelist:
         file = loadDataFile(filename=filename, format_string='double' )
-        sample_rate = file['header']['AcquisitionSampleRate'][0][0]   
+        sample_rate = file['header']['AcquisitionSampleRate'][0][0]
+        # Unit-aware Vm scaling, read before the header is dropped.
+        vm_to_mV = ws_channel_factors(file)['vm_to_mV']
         del file['header']
         file_data = []
         file_opto = []
         for sweep in file:
-            file_data = file_data + list(file[sweep]['analogScans'][0]*100)
+            file_data = file_data + list(file[sweep]['analogScans'][0]*vm_to_mV)
             file_opto = file_opto + list(file[sweep]['analogScans'][1])
         #cell_type = opto_plotting_preview(file_data, sample_rate)
         # --- THE GATEKEEPER ---
@@ -629,11 +642,20 @@ if len(videos_by_folder) == 0:
     print("WARNING: No videos found! The processing loop is being skipped.")
 for i, folders in enumerate(videos_by_folder.keys()):
     file = loadDataFile(filename=ws_file_path[i], format_string='double' )
-    
+    # Unit-aware Vm/LFP scaling, read BEFORE the header is dropped below. Older
+    # recordings store Vm/LFP in volts; newer ones declare mV (with the amplifier
+    # gain folded into AIChannelScales). See ephys_processing.ws_channel_factors.
+    # NOTE: the true LFP amplifier gain is config.LFP_GAIN (=100). The local
+    # `lfp_gain = 10` above is a legacy name: the old formula `V * 100000/lfp_gain`
+    # equals `V * 1e6/100`, i.e. it already assumed a gain of 100.
+    _ws_factors = ws_channel_factors(file)   # uses VM_GAIN=10, LFP_GAIN=100
+    vm_to_mV = _ws_factors['vm_to_mV']
+    lfp_to_uV = _ws_factors['lfp_to_uV']
+
     # UPDATED SOUNDS CSV LOADER: Handles the new header structure
     sounds_df = pd.read_csv(os.path.join(folders, 'sounds.csv'))
     sounds = sounds_df['sound_index'].to_numpy()
-    
+
     sample_rate = file['header']['AcquisitionSampleRate'][0][0]
     videos = videos_by_folder[folders]
     
@@ -660,8 +682,8 @@ for i, folders in enumerate(videos_by_folder.keys()):
 
     del file['header']
     for sweep in file:
-        file_vm = list(file[sweep]['analogScans'][0]*100)
-        file_lfp = list(file[sweep]['analogScans'][1]*100000/lfp_gain) # uV
+        file_vm = list(file[sweep]['analogScans'][0]*vm_to_mV)    # mV
+        file_lfp = list(file[sweep]['analogScans'][1]*lfp_to_uV)  # uV
         file_sound = list(file[sweep]['analogScans'][2])
         file_licks = list(file[sweep]['analogScans'][3])
         ws_data = {'Vm':file_vm,

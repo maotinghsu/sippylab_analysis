@@ -42,7 +42,7 @@ from typing import Iterable, Optional
 import numpy as np
 import pandas as pd
 
-from .config import (CAM0_FS, WS_FS,
+from .config import (CAM0_FS, WS_FS, SOUND_PLAYED_STATES,
                      SOUND_PRE_EXCLUSION_SEC, SOUND_POST_EXCLUSION_SEC)
 from .dlc_kinematics import (compute_bodypart_kinematics, compute_pupil_diameter)
 from .pupil_face_analysis import analyze_dlc_sweep
@@ -160,7 +160,11 @@ def _add_event_overlays(plot, behavior_df, ws_fs, cam_fs=CAM0_FS,
       a WaveSurfer-native trace MUST pass ``clock='ws'``.
 
     When ``pre_exclusion_sec`` / ``post_exclusion_sec`` are given, also shade the
-    spontaneous-movement TONE-EXCLUSION window ``[tone - pre, tone + post]``.
+    spontaneous-movement TONE-EXCLUSION window ``[tone - pre, tone + post]`` —
+    but ONLY around states where a sound actually played
+    (``config.SOUND_PLAYED_STATES``). Catch trials still get their coloured bar
+    (they ARE trials) yet are NOT shaded, because no sound plays on them and the
+    analysis does not exclude around them. The QC must show what the analysis does.
     """
     if behavior_df is None or 'state_id' not in behavior_df.columns:
         return
@@ -182,8 +186,9 @@ def _add_event_overlays(plot, behavior_df, ws_fs, cam_fs=CAM0_FS,
             continue
         t = float(tv) / _divisor
         if st in _TRIAL_COLORS:
-            # Exclusion window first (behind the crisp tone bar).
-            if _shade:
+            # Exclusion window first (behind the crisp tone bar). Only states
+            # where a SOUND ACTUALLY PLAYED anchor a window — never catch trials.
+            if _shade and st in SOUND_PLAYED_STATES:
                 ex = pg.LinearRegionItem(
                     values=[t - pre_exclusion_sec, t + post_exclusion_sec],
                     brush=pg.mkBrush((150, 150, 150, 45)),
@@ -207,13 +212,26 @@ def qc_preview_dlc_sweep(df_dlc, behavior_df=None, cam_fs=CAM0_FS, ws_fs=WS_FS,
                          pupil_min_close_frames=None,
                          pre_exclusion_sec=SOUND_PRE_EXCLUSION_SEC,
                          post_exclusion_sec=SOUND_POST_EXCLUSION_SEC,
-                         video_path=None):
+                         video_path=None, onset_frames=None):
     """PyQt QC preview of one sweep's DLC tracking, optionally with the video.
 
     Movement panels (z-score, x-axis in seconds, linked): Pupil ΔDiameter
     (signed), face_2 distance, Whisker_1 distance — each with a dashed
     ``MOVEMENT_THRESHOLD_Z`` line and the behavior overlays (Go/NoGo/Catch bars,
     Hit/FalseAlarm lines, shaded tone-exclusion windows).
+
+    ``onset_frames`` (optional): mark the DETECTED MOVEMENT ONSETS on each panel,
+    so you can check they are labeled correctly. Shape::
+
+        {'Pupil':   {'Dilation': [...], 'Constriction': [...], 'kept': [...]},
+         'Whisker': {'Onset': [...], 'kept': [...]},
+         'Face':    {'Onset': [...], 'kept': [...]}}
+
+    All values are **CAMERA FRAMES** (never WaveSurfer samples) — the panels are
+    camera-native, so passing ws indices here would place every marker seconds off
+    (the two clocks are offset per sweep). ``'kept'`` lists the onsets that SURVIVED
+    tone exclusion; any onset not in ``'kept'`` is drawn hollow/dimmed, so a
+    rejected onset is visibly one sitting inside a grey exclusion band.
 
     ``video_path`` (optional): a cam0 ``.avi`` for this sweep. When given and
     openable, the layout becomes a **2×2 grid** — top-left Pupil, top-right
@@ -258,6 +276,55 @@ def qc_preview_dlc_sweep(df_dlc, behavior_df=None, cam_fs=CAM0_FS, ws_fs=WS_FS,
                                 style=pg.QtCore.Qt.DashLine)),
     ]
 
+    # --- movement-onset markers (camera frames) ------------------------------
+    # Panel display name -> key in `onset_frames`. Kept in one place so the
+    # stacked and 2x2 layouts (which pass the same names) stay in sync.
+    _onsets = onset_frames or {}
+    _PANEL_KEY = {
+        "Pupil ΔDiameter (signed)": 'Pupil',
+        "Whisker_1 distance":       'Whisker',
+        "face_2 distance":          'Face',
+    }
+    # Per event-type marker style: (symbol, rgb).
+    _ONSET_STYLE = {
+        'Dilation':     ('t1', (255, 90,  90)),    # up triangle  — red
+        'Constriction': ('t',  (90,  160, 255)),   # down triangle — blue
+        'Onset':        ('o',  (255, 160, 40)),    # circle       — orange
+    }
+
+    def _draw_onsets(p, name, signal):
+        """Scatter the detected onsets for this panel at their own signal value.
+
+        Filled+bright = SURVIVED tone exclusion; hollow+dim = rejected (it will be
+        sitting inside a shaded exclusion window)."""
+        spec = _onsets.get(_PANEL_KEY.get(name, ''), None)
+        if not spec:
+            return
+        kept = set(int(f) for f in spec.get('kept', []) or [])
+        legend_done = set()
+        for etype, style in _ONSET_STYLE.items():
+            frames = spec.get(etype)
+            if not frames:
+                continue
+            symbol, rgb = style
+            for _keep in (True, False):
+                fr = [int(f) for f in frames
+                      if 0 <= int(f) < n and ((int(f) in kept) == _keep)]
+                if not fr:
+                    continue
+                xs = [time_s[f] for f in fr]
+                ys = [float(signal[f]) for f in fr]
+                if _keep:
+                    brush, pen, sz = pg.mkBrush(rgb), pg.mkPen('k', width=1), 11
+                else:
+                    brush = pg.mkBrush(None)
+                    pen, sz = pg.mkPen(rgb + (150,), width=2), 10
+                p.addItem(pg.ScatterPlotItem(
+                    x=xs, y=ys, symbol=symbol, size=sz, brush=brush, pen=pen,
+                    name=None))
+                legend_done.add((etype, _keep))
+        return legend_done
+
     def _style_panel(p, name, signal, color, add_legend, add_xlabel):
         """Apply the shared movement-panel styling (signal, threshold, overlays,
         eye-closed shading, legend) to plot ``p``. Returns nothing."""
@@ -267,10 +334,21 @@ def qc_preview_dlc_sweep(df_dlc, behavior_df=None, cam_fs=CAM0_FS, ws_fs=WS_FS,
             for _st, _pen in _legend_entries:
                 if _st in _present_states:
                     p.plot([], [], pen=_pen, name=_st)
-            if _present_states & set(_TRIAL_COLORS):
+            if _present_states & set(SOUND_PLAYED_STATES):
                 p.plot([], [], pen=pg.mkPen((150, 150, 150), width=8),
                        name=(f'excluded tone window '
                              f'(-{pre_exclusion_sec:g}..+{post_exclusion_sec:g} s)'))
+            if _onsets:
+                for _et, (_sym, _rgb) in _ONSET_STYLE.items():
+                    if any(_et in s for s in _onsets.values() if s):
+                        p.plot([], [], pen=None, symbol=_sym, symbolSize=10,
+                               symbolBrush=pg.mkBrush(_rgb),
+                               symbolPen=pg.mkPen('k', width=1),
+                               name=f'{_et} onset (kept)')
+                p.plot([], [], pen=None, symbol='o', symbolSize=10,
+                       symbolBrush=pg.mkBrush(None),
+                       symbolPen=pg.mkPen((200, 200, 200), width=2),
+                       name='onset rejected (in tone window)')
         p.plot(time_s, signal[:n], pen=pg.mkPen(color, width=1))
         p.setLabel('left', 'Z-score')
         p.showGrid(x=True, y=True)
@@ -295,6 +373,8 @@ def qc_preview_dlc_sweep(df_dlc, behavior_df=None, cam_fs=CAM0_FS, ws_fs=WS_FS,
         _add_event_overlays(p, behavior_df, ws_fs, cam_fs=cam_fs,
                             pre_exclusion_sec=pre_exclusion_sec,
                             post_exclusion_sec=post_exclusion_sec, clock='cam')
+        # Onset markers last so they sit on top of the trace + shaded windows.
+        _draw_onsets(p, name, signal)
         if add_xlabel:
             p.setLabel('bottom', 'Time', units='s')
 
@@ -528,6 +608,55 @@ def _ask_yes_no(question, default_yes=True, via_qt=True):
             return False
 
 
+def onset_frames_from_result(res, df_dlc=None, cam_fs=CAM0_FS, ws_fs=WS_FS,
+                             offset=0.0):
+    """Build the ``onset_frames`` dict for :func:`qc_preview_dlc_sweep` from an
+    :func:`analyze_dlc_sweep` result.
+
+    Everything returned is in CAMERA FRAMES. The ``*_onset_frames`` keys are
+    already camera frames (all detected crossings, pre-exclusion); the KEPT sets
+    come from the ``*_spont_ws_indices`` (WaveSurfer) mapped back through
+    :func:`ws_indices_to_cam_frames` with the same ``offset`` the analysis used.
+
+    Pupil is split into Dilation / Constriction via
+    :func:`directional_pupil_onsets` (the magnitude detector in
+    ``analyze_dlc_sweep`` does not distinguish direction).
+    """
+    from .dlc_kinematics import ws_indices_to_cam_frames
+    from .pupil_face_analysis import directional_pupil_onsets
+
+    def _cam(ws):
+        return ws_indices_to_cam_frames(ws, cam_fs=cam_fs, ws_fs=ws_fs,
+                                        offset=offset)
+
+    out = {}
+    pupil_df = res.get('pupil_df')
+    if pupil_df is not None:
+        try:
+            d = directional_pupil_onsets(
+                pupil_df, res.get('sound_ws_indices') or [],
+                cam_fs=cam_fs, ws_fs=ws_fs, offset=offset)
+            out['Pupil'] = {
+                'Dilation': list(d['dilation_frames']),
+                'Constriction': list(d['constriction_frames']),
+                'kept': _cam(d['dilation_ws_indices'])
+                        + _cam(d['constriction_ws_indices']),
+            }
+        except Exception as _e:      # never let QC break the analysis
+            print(f"   [QC onsets] pupil direction split failed: {_e!r}")
+    if res.get('whisker_onset_frames') is not None:
+        out['Whisker'] = {
+            'Onset': list(res['whisker_onset_frames']),
+            'kept': _cam(res.get('whisker_spont_ws_indices')),
+        }
+    if res.get('face_onset_frames') is not None:
+        out['Face'] = {
+            'Onset': list(res['face_onset_frames']),
+            'kept': _cam(res.get('face_spont_ws_indices')),
+        }
+    return out
+
+
 class DLCQCRunner:
     """Wraps :func:`analyze_dlc_sweep` with an ask-once preview gate.
 
@@ -558,11 +687,23 @@ class DLCQCRunner:
         self._skip_preview = False
 
     def analyze(self, df_dlc, sound_ws_indices, behavior_df=None, cell_id=None,
-                cam_fs=CAM0_FS, ws_fs=WS_FS, video_path=None, **analyze_kwargs):
-        """Optionally preview, then run :func:`analyze_dlc_sweep`. Returns its dict.
+                cam_fs=CAM0_FS, ws_fs=WS_FS, video_path=None,
+                onset_offset=0.0, **analyze_kwargs):
+        """Run :func:`analyze_dlc_sweep`, then optionally preview it. Returns the dict.
+
+        The analysis runs FIRST so the preview can mark the DETECTED MOVEMENT
+        ONSETS it produced — that is the point of the QC: check the onsets are
+        labeled correctly. (Previewing first would have nothing to mark.)
 
         ``video_path`` (optional cam0 .avi) is forwarded to the preview, giving
-        the 2×2 movement-panels + draggable/playable video layout."""
+        the 2×2 movement-panels + draggable/playable video layout.
+        ``onset_offset`` is the sweep's camera<->WaveSurfer offset (WS samples);
+        it maps the KEPT (tone-excluded) onsets back onto the camera-native panels.
+        Leave 0.0 only when the analysis itself used offset=0.
+        """
+        res = analyze_dlc_sweep(
+            df_dlc, sound_ws_indices, cam_fs=cam_fs, ws_fs=ws_fs,
+            **analyze_kwargs)
         if not self._skip_preview:
             label = f"cell {cell_id}" if cell_id is not None else "this cell"
             want_preview = _ask_yes_no(f"Preview DLC tracking for {label}?",
@@ -571,15 +712,16 @@ class DLCQCRunner:
                 qc_preview_dlc_sweep(
                     df_dlc, behavior_df=behavior_df,
                     cam_fs=cam_fs, ws_fs=ws_fs,
-                    title=f"DLC QC — {label}", video_path=video_path)
+                    title=f"DLC QC — {label}", video_path=video_path,
+                    onset_frames=onset_frames_from_result(
+                        res, df_dlc=df_dlc, cam_fs=cam_fs, ws_fs=ws_fs,
+                        offset=onset_offset))
             else:
                 # decline silences future asks for this session
                 self._skip_preview = True
                 print("   (preview disabled for the rest of this session; "
                       "call runner.reset() to re-enable)")
-        return analyze_dlc_sweep(
-            df_dlc, sound_ws_indices, cam_fs=cam_fs, ws_fs=ws_fs,
-            **analyze_kwargs)
+        return res
 
 
 # =========================================================

@@ -429,7 +429,7 @@ def signal_epochs_by_outcome(signal, bon_pd,
 
 
 def first_lick_times_by_outcome(lick_trace, bon_pd, ws_fs=WS_FS,
-                                threshold=0.2, min_ili_sec=0.05,
+                                threshold=0.2, min_ili_sec=0.1,
                                 record_sec=DEFAULT_RECORD_SEC):
     """First-lick time after each tone, RELATIVE to the tone, grouped by outcome.
 

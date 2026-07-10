@@ -12,6 +12,7 @@ from .io_utils import (decode_data, normalize_bonsai_dataframe, extract_h5_node,
 from .ephys_processing import (remove_aps_and_interpolate, remove_aps_and_interpolate_legacy,
                                find_ap_peaks, datasortedbytime, datasortedbytime_v2,
                                combine_and_average, wsdata_reader, process_and_append_sweeps,
+                               ws_channel_factors,
                                Rheobase_AP_viewer, Intrinsic_property_analyzer,
                                F_I_Curved, AP_analyzer)
 from .behavior_alignment import (Datanormalizer, normalize_epoch_data, process_behavior_and_ephys,
@@ -22,6 +23,7 @@ from .dlc_kinematics import (compute_whisker_kinematics, compute_bodypart_kinema
                              compute_pupil_diameter,
                              detect_movement_onsets, filter_spontaneous_movements,
                              filter_events_near_licks, filter_onsets_clean_baseline,
+                             ws_indices_to_cam_frames,
                              PUPIL_PARTS, PUPIL_CLOSE_P, PUPIL_MIN_OPEN_POINTS,
                              PUPIL_CLOSE_MIN_FRAMES)
 from .pupil_face_analysis import (pupil_tone_aligned_epochs,
@@ -35,12 +37,13 @@ from .pupil_face_analysis import (pupil_tone_aligned_epochs,
 try:
     from .pupil_face_qc import (qc_preview_dlc_sweep, DLCQCRunner,
                                 qc_preview_spontaneous_licks, LickQCRunner,
-                                pick_cam0_video)
+                                pick_cam0_video, onset_frames_from_result)
 except Exception as _e:   # PyQt5/pyqtgraph might not be importable
     qc_preview_dlc_sweep = None
     DLCQCRunner = None
     qc_preview_spontaneous_licks = None
     LickQCRunner = None
+    onset_frames_from_result = None
     pick_cam0_video = None
 from .lfp_spectral import (bandpass_filter_lfp, calculate_welch_psd, calculate_raw_fft,
                            compute_paper_bandpower, compute_band_power)

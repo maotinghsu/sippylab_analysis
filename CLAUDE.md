@@ -146,6 +146,89 @@ Behavior events from `behavior_df` are drawn on every panel:
 
 ## Lessons learned (do not relearn these the hard way)
 
+### Movement-onset QC: pass CAMERA FRAMES, never WaveSurfer samples (2026-07-09)
+`qc_preview_dlc_sweep(..., onset_frames=...)` marks the detected movement onsets on
+the pupil/face/whisker panels so you can check they are labeled correctly (Step 8 =
+Section 3.1, Steps 15/16 = passive movement). Same 2×2 layout: panels + video with
+DLC tracking overlay.
+
+- The movement panels are **camera-native**. `onset_frames` values must be camera
+  frames. Onset detectors return `*_onset_frames` (camera, pre-exclusion) **and**
+  `*_spont_ws_indices` (WaveSurfer, post-exclusion) — mixing them silently shifts
+  every marker by the per-sweep clock offset (seconds).
+- Use `ws_indices_to_cam_frames(ws, offset=...)` to map the KEPT onsets back, with
+  the **same `offset`** the analysis used (`DLCQCRunner.analyze(..., onset_offset=)`).
+  Section 3.1 passes its `_cam_ws_offset`; the passive helper passes `0.0` because
+  its own detection uses `offset=0.0`.
+- `onset_frames_from_result(res, offset=…)` builds the dict; pupil is split into
+  Dilation/Constriction via `directional_pupil_onsets` (the magnitude detector in
+  `analyze_dlc_sweep` does not preserve direction).
+- **`DLCQCRunner.analyze` runs the analysis BEFORE the preview** — previewing first
+  would have no onsets to mark. Don't "restore" the old order.
+- Kept onsets render filled; rejected ones hollow (they sit inside a shaded window).
+
+### Representative figures: raw trials + mean, NO SEM band (2026-07-09)
+`plot_passive_level_panels` branches on `unit`:
+- `unit='cell'` (GROUP)  → mean + across-cell SEM band; per-cell traces NOT drawn.
+- `unit='trial'` (REPRESENTATIVE) → that cell's raw trials + their mean, **no SEM**.
+  One cell's trial-to-trial spread is not a population estimate, so a SEM band there
+  is misleading.
+
+### Catch trials NEVER anchor a tone-exclusion window (2026-07-09)
+On a catch trial **no sound is played**. So a lick or movement occurring near a
+catch trial is *spontaneous* — there is nothing for it to have been evoked by.
+Including catch rows in the tone list silently deleted good spontaneous data.
+
+- Build every tone-exclusion list from **`config.SOUND_PLAYED_STATES`**
+  (`'Go', 'NoGo', 'Tone'`). Never hand-write `isin(['Go','NoGo','CatchGo',...])`.
+- This feeds `spontaneous_lick_onsets(..., sound_ws_indices)` (Section 2.2) and,
+  via `analyze_dlc_sweep`, `spontaneous_movement_events` /
+  `directional_pupil_onsets` / `filter_spontaneous_movements` (Section 3.1).
+- Catch trials are still **trials**: they remain in trial grouping/boundaries
+  (`behavior_alignment.py` `gonogo_df`, `STIMULUS_STATES`) and in the QC overlays
+  (which read `behavior_df`/`state_id`, not the tone list — catch bars still show).
+  Only the *exclusion anchor* drops them.
+- Passive (Whitenoise/Chords) sweeps have no catch trials, so they are unaffected.
+
+### Group figures split by CELL TYPE × BEHAVIOR GROUP (2026-07-09)
+Every group-level figure — GoNoGo **and** passive (Whitenoise / Chords) — is
+separated two ways: by `Cell_type` (D1 / D2 / CIN) **and** by behavior group
+(**Naive** / **Expert**). Never plot one without the other.
+
+- The behavior group comes from the per-cell `Group` metadata column via
+  `classify_expertise(Group)` (`sippylab_analysis/plotting.py`) — a substring
+  match on "expert" / "naive", else `'Other'`.
+- `Group` is stamped on **every** sweep row by `run_intermediate_structure.py`
+  regardless of `Sweep_type`, so it is available on passive sweeps even though
+  `dataset_cells` / `Behavior_Category` (built in Section 1) are empty in passive
+  mode — that branch skips the GoNoGo pooling loop entirely.
+- Cells classifying as `'Other'` are **dropped**, not lumped into a third bucket.
+  This matches GoNoGo Section 2, which only ever loops `['Naive', 'Expert']`.
+- Passive helpers take a `behavior_group=` kwarg beside `cell_type=`:
+  `_build_passive_dataset(...)` filters rows; `_passive_movement_analysis(...)`
+  carries `(cell_type, behavior_group, mean_trace)` triples through Family A/B
+  and writes figures to `savedir/<cell_type>/<group>/`.
+- Only make the output directory **after** the `n_cells == 0` guard — with the
+  split there are 2× the combinations and most are empty for any given dataset.
+
+**Chords only:** the Expert group is additionally sub-split by the mouse's **Go
+tone** (5.6 kHz vs 11 kHz) → subgroups `Naive`, `Expert_5p6kHz`, `Expert_11kHz`.
+Naive stays whole (the Go tone only carries meaning once the mouse has learned it).
+Whitenoise and GoNoGo keep the plain Naive/Expert split.
+
+- Go/NoGo tone assignment is **counterbalanced per mouse**, so the tone is a
+  property of the MOUSE, not of a sweep — and there is **no metafile column** for
+  it. `_mouse_go_tone(mouse)` recovers it from the Bonsai `'Go'` state row of that
+  mouse's **GoNoGo** sweeps (Sound ID 29/30 → `config.TONE_MAP`), which are present
+  in `final_master_dataset` even when `ANALYSIS_TYPE == 'chords'`. Passive sweeps
+  carry chord/noise Sound IDs, so the tone can never be read from them. Cached per
+  mouse (`_GO_TONE_CACHE`), including the `None` result.
+- A mouse with Chords sweeps but **no usable GoNoGo sweep** has no derivable Go
+  tone; those cells are **skipped and named in the log**, never silently pooled.
+- `_tone_tag('5.6 kHz') -> '5p6kHz'` for paths/filenames (no spaces or dots);
+  `_group_display('Expert_5p6kHz') -> 'Expert, 5.6 kHz Go tone'` for figure titles.
+  Never put the raw label in a path.
+
 ### Event ↔ WaveSurfer alignment — THE canonical rule (read this before touching any slicing)
 There are **two clocks** in every sweep and they are **offset by seconds** (not
 a rate/drift difference — the slope is exactly `WS_FS/CAM0_FS`; only the origin
@@ -187,6 +270,35 @@ differs, because WaveSurfer arms before the camera starts):
 Tone-event source (unchanged): for GoNoGo/Chords sweeps, Bonsai state
 transitions filtered to `state_id ∈ {Go, NoGo, CatchTrial, Tone}`; for
 Whitenoise, the `Sound` column filtered to `{15,16,17,18}` (dB indices).
+
+### WaveSurfer channel UNITS changed between recording generations (2026-07-09)
+`loadDataFile(..., 'double')` returns each channel in its **native unit**
+(`header['AIChannelUnits']`), because the reader divides the ADC volts by
+`header['AIChannelScales']` (documented as **"V per native unit"**). That native
+unit is a WaveSurfer *setting* and Mao-Ting changed it:
+
+| | Vm (AI0) | LFP (ch1, behavior file) |
+|---|---|---|
+| OLD (MTH084/097/**098**) | `V`, scale **1.0** | `V`, scale **1.0** |
+| NEW (MTH103+) | `mV`, scale **0.01** | `mV`, scale **0.1** |
+
+When `scale == 1` the file holds plain ADC volts and the **amplifier gain is NOT
+applied** → divide by the gain. When `scale != 1` the gain is **already folded
+into the scale** (`0.01 V/mV` = 10 V/V = the x10 headstage), so the native value
+IS the physical one. Hence:
+
+- Vm→mV: old `x1000/VM_GAIN` (= **x100**); new **x1**.
+- LFP→µV: old `x1e6/LFP_GAIN` (= **x10000**); new **x1000**.
+
+Hardcoding `analogScans[0]*100` (as the original code did) gives **-7487 mV** on
+MTH103. Use **`ephys_processing.ws_channel_factors(file)`** → `{'vm_to_mV',
+'lfp_to_uV'}`, and read it **BEFORE** `del file['header']` (every call site in
+`run_intermediate_structure.py` does this now, passing `vm_to_mV=` into
+`wsdata_reader` / `process_and_append_sweeps`). Both helpers default to the
+historical x100 when the header is absent, so old behavior is bit-identical.
+Verified on real data: MTH098 → -92.8 mV, MTH103 → -72.1 mV (both physiological).
+The `lfp_gain = 10` local in `run_intermediate_structure.py` is a legacy name —
+the real gain is `config.LFP_GAIN = 100` (`V*100000/10` == `V*1e6/100`).
 
 ### Movement onset detector quirk
 - `detect_movement_onsets` has a subtle issue carried over from the original

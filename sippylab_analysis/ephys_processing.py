@@ -12,7 +12,8 @@ import matplotlib
 import matplotlib.pyplot as plt
 from scipy.signal import find_peaks, peak_widths, savgol_filter
 
-from .config import CHAR_BASE_PERIOD, CHAR_INJECT_PERIOD, CHAR_POST_PERIOD, CHAR_CURRENT_STEP
+from .config import (CHAR_BASE_PERIOD, CHAR_INJECT_PERIOD, CHAR_POST_PERIOD,
+                     CHAR_CURRENT_STEP, VM_GAIN, LFP_GAIN)
 
 
 def remove_aps_and_interpolate(v_data, sampling_rate=20000, cell_type=''):
@@ -270,26 +271,143 @@ def combine_and_average(list1, list2):
         return np.array([]), 0, np.array([])
 
 
-def wsdata_reader(file):
+def _ws_channel_units(file):
+    """Return ``(names, units, scales)`` from a loaded WaveSurfer file's header.
+
+    Byte-strings are decoded. Returns ``([], [], [])`` if the header is absent
+    (e.g. the caller already did ``del file['header']``).
+    """
+    hdr = file.get('header') if isinstance(file, dict) else None
+    if not hdr:
+        return [], [], []
+
+    def _dec(seq):
+        out = []
+        for b in np.asarray(seq).ravel():
+            out.append(b.decode() if isinstance(b, (bytes, bytearray)) else str(b))
+        return out
+
+    try:
+        names = _dec(hdr['AIChannelNames'])
+        units = _dec(hdr['AIChannelUnits'])
+        scales = [float(s) for s in np.asarray(hdr['AIChannelScales']).ravel()]
+    except (KeyError, TypeError, ValueError):
+        return [], [], []
+    return names, units, scales
+
+
+def ws_channel_factors(file, vm_gain=VM_GAIN, lfp_gain=LFP_GAIN):
+    """Multipliers that convert a WaveSurfer channel to the pipeline's units.
+
+    Targets: **Vm -> mV**, **LFP -> uV**.
+
+    Why this is needed
+    ------------------
+    ``loadDataFile(..., 'double')`` returns each channel in its own NATIVE unit
+    (``header['AIChannelUnits']``), because the reader divides the ADC volts by
+    ``header['AIChannelScales']`` (documented as "V per native unit"). The native
+    unit is a WaveSurfer *setting*, and it changed between recording generations:
+
+      * OLD files (e.g. MTH084/097/098): Vm native = ``V``,  scale = 1.0
+        -> the scale carries NO gain, so the raw volts still need ``/vm_gain``:
+           mV = V * 1000 / vm_gain          (= *100 with vm_gain=10)
+      * NEW files (e.g. MTH103):        Vm native = ``mV``, scale = 0.01
+        -> ``scale`` = 0.01 V/mV = 10 V/V, i.e. the x10 amplifier gain is ALREADY
+           folded into the scale, so the native mV IS the cell's mV:
+           mV = mV * 1                      (applying /vm_gain here would give a
+                                             non-physiological ~ -6.6 mV)
+
+    Same story for LFP: OLD native ``V`` (scale 1) -> uV = V * 1e6 / lfp_gain;
+    NEW native ``mV`` (scale 0.1 = 100 V/V, gain folded in) -> uV = mV * 1e3.
+
+    General rule: convert the NATIVE unit to the target unit, and apply the
+    amplifier-gain divisor ONLY when the channel scale is 1 (i.e. the file stores
+    plain ADC volts and the gain has not been folded into the scale).
+
+    Returns
+    -------
+    dict with keys ``'vm_to_mV'`` and ``'lfp_to_uV'`` (floats). Falls back to the
+    historical hardcoded values (100.0 and ``1e6/lfp_gain``) when the header is
+    missing or a channel's unit is unrecognized, so old call sites keep working.
+    """
+    names, units, scales = _ws_channel_units(file)
+
+    def _factor(idx, target, gain):
+        """target: 'mV' or 'uV'. Returns the multiplier for channel `idx`."""
+        if idx >= len(units):
+            return None
+        u = units[idx].strip().lower()
+        s = scales[idx] if idx < len(scales) else 1.0
+        # native -> volts -> target, then divide by gain only if the scale
+        # did not already fold the gain in (scale == 1 means plain ADC volts).
+        per_volt = {'v': 1.0, 'mv': 1e-3, 'uv': 1e-6, 'µv': 1e-6}.get(u)
+        if per_volt is None:
+            return None
+        volts_per_native = per_volt          # 1 native unit = this many volts
+        target_per_volt = {'mV': 1e3, 'uV': 1e6}[target]
+        f = volts_per_native * target_per_volt
+        if abs(s - 1.0) < 1e-12:             # gain NOT folded into the scale
+            f = f / float(gain)
+        return f
+
+    # Vm is always analog channel 0. LFP is channel 1 when present (named 'LFP').
+    vm_f = _factor(0, 'mV', vm_gain)
+    lfp_idx = None
+    for i, n in enumerate(names):
+        if n.strip().lower() == 'lfp':
+            lfp_idx = i
+            break
+    if lfp_idx is None and len(names) > 1:
+        lfp_idx = 1
+    lfp_f = _factor(lfp_idx, 'uV', lfp_gain) if lfp_idx is not None else None
+
+    return {
+        'vm_to_mV':  float(vm_f) if vm_f is not None else 1000.0 / float(vm_gain),
+        'lfp_to_uV': float(lfp_f) if lfp_f is not None else 1e6 / float(lfp_gain),
+    }
+
+
+def wsdata_reader(file, vm_to_mV=None):
+    """Concatenate analog channel 0 across sweeps, converted to mV.
+
+    ``vm_to_mV`` — multiplier from the file's native Vm unit to mV. Pass the value
+    from :func:`ws_channel_factors` (computed BEFORE ``del file['header']``).
+    Defaults to the historical ``100`` (old files: native volts, gain 10).
+    """
+    if vm_to_mV is None:
+        vm_to_mV = ws_channel_factors(file)['vm_to_mV'] if file.get('header') \
+            else 1000.0 / VM_GAIN
     wsdatalist = []
     for sweep in file:
-        wsdata = file[sweep]['analogScans'][0] * 100
+        if sweep == 'header':
+            continue
+        wsdata = file[sweep]['analogScans'][0] * vm_to_mV
         wsdatalist.extend(wsdata)
     return wsdatalist
 
 
-def process_and_append_sweeps(file_data, dataset, sweep_counter, cur_ini, sample_rate, 
-                              base_period, inject_period, post_period, metadata):
+def process_and_append_sweeps(file_data, dataset, sweep_counter, cur_ini, sample_rate,
+                              base_period, inject_period, post_period, metadata,
+                              vm_to_mV=None):
     """
-    Extracts sweep data, generates current injection arrays, and appends the 
+    Extracts sweep data, generates current injection arrays, and appends the
     formatted metadata to the master dataset.
+
+    ``vm_to_mV`` — multiplier from the file's NATIVE Vm unit to mV (see
+    :func:`ws_channel_factors`). Pass it when the caller has already dropped the
+    header. Defaults to the historical ``1000/VM_GAIN`` (= 100), correct for old
+    files whose Vm channel is stored in plain volts.
     """
+    if vm_to_mV is None:
+        vm_to_mV = ws_channel_factors(file_data)['vm_to_mV'] \
+            if isinstance(file_data, dict) and file_data.get('header') \
+            else 1000.0 / VM_GAIN
     current_sweep_data = []
     current_sweep_inj = []
-    for i, sweep in enumerate(file_data):
+    for i, sweep in enumerate(k for k in file_data if k != 'header'):
         # Initialize INSIDE the loop so each sweep is a separate, discrete array
 
-        
+
         # Extract the analog scan
         analog_scan = file_data[sweep]['analogScans'][0]
         
@@ -303,14 +421,14 @@ def process_and_append_sweeps(file_data, dataset, sweep_counter, cur_ini, sample
             # Increment current for the NEXT sweep
             cur_ini += 25  
             
-            # Convert Vm to mV
-            current_sweep_data.extend(list(analog_scan * 100))
-            
+            # Convert Vm to mV (unit-aware: see ws_channel_factors)
+            current_sweep_data.extend(list(analog_scan * vm_to_mV))
+
         # Scenario 2: Irregular length sweep
         else:
             cur_full = [0] * len(analog_scan)
             current_sweep_inj.extend(cur_full)
-            current_sweep_data.extend(list(analog_scan * 100))
+            current_sweep_data.extend(list(analog_scan * vm_to_mV))
             
     # Build the metadata dictionary for this specific sweep
     meta_files = {

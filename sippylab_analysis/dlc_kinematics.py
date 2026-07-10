@@ -196,6 +196,20 @@ def filter_spontaneous_movements(move_frames_cam, sound_ws_indices, cam_fs=CAM0_
     return out
 
 
+def ws_indices_to_cam_frames(ws_indices, cam_fs=CAM0_FS, ws_fs=WS_FS, offset=0.0):
+    """Inverse of the cam->ws mapping used by :func:`filter_spontaneous_movements`.
+
+    ``ws = cam_frame * (ws_fs/cam_fs) + offset``  =>  ``cam = (ws - offset)/ratio``.
+
+    Use this to place WaveSurfer-clock events (e.g. the KEPT movement onsets) onto
+    a CAMERA-native axis such as the DLC QC movement panels. Pass the SAME
+    ``offset`` that produced the ws indices, or every frame lands seconds off.
+    Returns a list of ints (rounded to the nearest camera frame).
+    """
+    ratio = ws_fs / cam_fs
+    return [int(round((float(i) - offset) / ratio)) for i in (ws_indices or [])]
+
+
 def filter_events_near_licks(event_ws_indices, lick_ws_indices, ws_fs=WS_FS,
                              window_sec=1.0, mode='exclude'):
     """Split movement onsets by proximity to licking (same WaveSurfer clock).

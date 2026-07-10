@@ -153,12 +153,87 @@ DLC_GOODTRACK_ROOT = r"\\research-cifs.nyumc.org\Research\sippylab\sippyt01labsp
 # around every stimulus into its level bucket, then (a) POOL all trials across
 # cells per level (ΔVm trace panels) and (b) keep one per-cell MEAN trace per
 # level (heatmaps). Cell type is read from the sweep row (same as Section 1).
+# Go-tone labels (TONE_MAP values) used to sub-split the Expert group in Chords.
+GO_TONE_LABELS = ['5.6 kHz', '11 kHz']
+_GO_TONE_CACHE = {}
+
+
+def _tone_tag(tone):
+    """Filesystem/figure-name-safe tag for a Go-tone label ('5.6 kHz' -> '5p6kHz')."""
+    return str(tone).replace(' ', '').replace('.', 'p')
+
+
+def _group_display(subgroup):
+    """Human-readable form of a subgroup tag for FIGURE TITLES only.
+
+    'Expert_5p6kHz' -> 'Expert, 5.6 kHz Go tone'; 'Naive' -> 'Naive'. Paths and
+    file names keep the compact tag.
+    """
+    _s = str(subgroup)
+    for _t in GO_TONE_LABELS:
+        if _s == f"Expert_{_tone_tag(_t)}":
+            return f"Expert, {_t} Go tone"
+    return _s
+
+
+def _mouse_go_tone(mouse):
+    """The Go tone ('5.6 kHz' / '11 kHz') this mouse was trained on, or None.
+
+    Go/NoGo tone assignment is COUNTERBALANCED per mouse, so the tone is a
+    property of the MOUSE, not of a sweep. It is only recorded in the Bonsai
+    'Go' state row of that mouse's **GoNoGo** sweeps (Sound ID 29/30 -> TONE_MAP);
+    there is no metafile column for it, and passive (Chords / Whitenoise) sweeps
+    carry chord/noise Sound IDs instead. So we look it up from the GoNoGo rows of
+    `final_master_dataset`, which are present even when ANALYSIS_TYPE != 'gonogo'.
+
+    Returns None when the mouse has no usable GoNoGo sweep (caller skips + logs).
+    Cached per mouse — the scan reads a Bonsai frame per sweep.
+    """
+    _m = str(mouse)
+    if _m in _GO_TONE_CACHE:
+        return _GO_TONE_CACHE[_m]
+    _tone = None
+    _rows = final_master_dataset.loc[
+        (final_master_dataset['Mouse_ID'].astype(str) == _m)
+        & (final_master_dataset['Sweep_type'] == 'GoNoGo')]
+    for _, _row in _rows.iterrows():
+        _bon_raw = _row.get('Bonsai_StateTransitions')
+        if _bon_raw is None:
+            continue
+        try:
+            _bon = normalize_bonsai_dataframe(_bon_raw[0])
+        except Exception:
+            continue
+        if 'Sound' not in _bon.columns or 'state_id' not in _bon.columns:
+            continue
+        _s = _bon.loc[_bon['state_id'] == 'Go', 'Sound'].dropna()
+        if not len(_s):
+            continue
+        _cand = TONE_MAP.get(int(_s.iloc[0]))
+        if _cand in GO_TONE_LABELS:
+            _tone = _cand
+            break
+    _GO_TONE_CACHE[_m] = _tone
+    return _tone
+
+
 def _build_passive_dataset(sweep_type, extract_fn, level_labels,
-                           cell_type=None):
+                           cell_type=None, behavior_group=None, go_tone=None):
     """Build passive per-level Vm epochs from all sweeps of ``sweep_type``.
 
     Pass ``cell_type`` to restrict to one Cell_type (for the per-cell-type group
     figures); None includes every cell type.
+
+    Pass ``behavior_group`` ('Expert' / 'Naive') to restrict to one behavioral
+    group; None includes every group. The group is derived per cell from the
+    ``Group`` metadata column via ``classify_expertise`` — the SAME rule GoNoGo
+    Section 2 uses — so passive and GoNoGo figures split identically. Cells whose
+    Group classifies as 'Other' are dropped when a specific group is requested
+    (matching GoNoGo, which only ever loops over Naive/Expert).
+
+    Pass ``go_tone`` ('5.6 kHz' / '11 kHz') to further restrict to mice trained on
+    that Go tone (see ``_mouse_go_tone``). Used by Chords to sub-split the Expert
+    group. Mice with no derivable Go tone are skipped and named in the log.
 
     Returns ``(level_trials, level_cell_means, cell_types, n_cells)``:
       level_trials     — {label: [trial arrays pooled across cells]}
@@ -175,6 +250,25 @@ def _build_passive_dataset(sweep_type, extract_fn, level_labels,
     if cell_type is not None:
         _pdata = _pdata[_pdata['Cell_type'].astype(str).str.strip()
                         == str(cell_type).strip()].reset_index(drop=True)
+    if behavior_group is not None:
+        if 'Group' not in _pdata.columns:
+            print(f"  [Passive {sweep_type}] no 'Group' column — cannot split by "
+                  f"behavior group; returning 0 cells for {behavior_group}.")
+            return ({lbl: [] for lbl in level_labels},
+                    {lbl: [] for lbl in level_labels}, [], 0)
+        _bg = _pdata['Group'].map(classify_expertise)
+        _pdata = _pdata[_bg == str(behavior_group)].reset_index(drop=True)
+    if go_tone is not None:
+        # Go tone is a MOUSE property (counterbalanced), read from that mouse's
+        # GoNoGo sweeps. Mice with no derivable tone are skipped and named.
+        _tones = {str(m): _mouse_go_tone(m)
+                  for m in _pdata['Mouse_ID'].dropna().unique()}
+        _missing = sorted(m for m, t in _tones.items() if t is None)
+        if _missing:
+            print(f"  [Passive {sweep_type}] no derivable Go tone (no usable "
+                  f"GoNoGo sweep) — skipping mice: {', '.join(_missing)}")
+        _pdata = _pdata[_pdata['Mouse_ID'].astype(str).map(_tones)
+                        == str(go_tone)].reset_index(drop=True)
     level_trials = {lbl: [] for lbl in level_labels}
     level_cell_means = {lbl: [] for lbl in level_labels}
     cell_types = set()
@@ -244,7 +338,8 @@ def _build_passive_dataset(sweep_type, extract_fn, level_labels,
 
 def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
                                onset_z=None, mov_ylim=None, vm_ylim=None,
-                               mov_xlim=(-0.2, 0.5), vm_xlim=(-0.2, 0.5)):
+                               mov_xlim=(-0.2, 0.5), vm_xlim=(-0.2, 0.5),
+                               split_expert_by_go_tone=False):
     """Passive movement analysis (DLC) for Whitenoise / Chords sweeps.
 
     ``onset_z`` — spontaneous movement-onset z threshold (Family B). Defaults to
@@ -262,6 +357,16 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
                  mean±SEM across CELLS, one trace per stimulus level.
       Family B — ΔVm around spontaneous movement onsets (z = MOVEMENT_ONSET_Z,
                  tone-excluded), D1 vs D2 across cells + per-cell heatmap.
+
+    BOTH families are split by CELL TYPE x BEHAVIOR GROUP (Expert / Naive), the
+    same two-way split GoNoGo uses. The group comes from each cell's ``Group``
+    metadata via ``classify_expertise``; cells classifying as 'Other' are dropped.
+    Figures land under ``savedir/<cell_type>/<group>/``.
+
+    ``split_expert_by_go_tone`` (Chords): further split the EXPERT group by the
+    mouse's Go tone -> subgroups 'Naive', 'Expert_5p6kHz', 'Expert_11kHz'. Naive
+    stays a single group (the Go tone only matters once the mouse has learned it).
+    Expert cells with no derivable Go tone are skipped and named in the log.
 
     ``level_id_map``: {Sound ID -> level label} for this sweep type
     (config.DB_MAP or config.CHORD_MAP). ``savedir``: output folder.
@@ -320,8 +425,10 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
     _sig_cols = {'Pupil': 'Z-score_DiameterChange_signed',
                  'Whisker': 'Z-score_Distance', 'Face': 'Z-score_Distance'}
     _sig_df = {'Pupil': 'pupil_df', 'Whisker': 'whisker_df', 'Face': 'face_df'}
+    # Entries are (cell_type, behavior_group, mean_trace) so both families can be
+    # split two ways (cell type x Expert/Naive) when the figures are drawn.
     famA = {sig: {lbl: [] for lbl in level_labels} for sig in _sig_cols}
-    # Family B: Vm@onset ΔVm per cell, keyed (signal -> [ (ctype, mean_trace) ]).
+    # Family B: Vm@onset ΔVm per cell, (signal -> [ (ctype, group, mean_trace) ]).
     _FAMB_SIGS = ('PupilDilation', 'PupilConstriction', 'Whisker', 'Face')
     famB = {s: [] for s in _FAMB_SIGS}
 
@@ -361,6 +468,22 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
                 print(f"      skip: no 'Sound' column in Bonsai")
                 continue
             _ctype = str(_sw.get('Cell_type', '')).strip()
+            # Behavior group (Expert / Naive) from the cell's Group metadata, the
+            # same rule GoNoGo uses. 'Other' can't be plotted in either group, so
+            # skip before the expensive DLC read.
+            _bgroup = classify_expertise(_sw.get('Group'))
+            if _bgroup not in ('Expert', 'Naive'):
+                print(f"      skip: behavior group {_bgroup!r} "
+                      f"(Group={_sw.get('Group')!r}) is neither Expert nor Naive")
+                continue
+            # Chords: sub-split EXPERT by the mouse's Go tone. Naive stays whole.
+            if split_expert_by_go_tone and _bgroup == 'Expert':
+                _gt = _mouse_go_tone(_m)
+                if _gt is None:
+                    print(f"      skip: Expert cell with no derivable Go tone "
+                          f"(no usable GoNoGo sweep for {_m})")
+                    continue
+                _bgroup = f"Expert_{_tone_tag(_gt)}"
             # Passive stimulus events (Wavesurfer samples) + their level labels.
             _ev = _bon.dropna(subset=['Wavesurfer', 'Sound'])
             _ev_ws = _ev['Wavesurfer'].astype(float).tolist()
@@ -407,13 +530,18 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
             try:
                 _df_dlc = pd.read_hdf(_h5)
                 if _qc is not None:
-                    # Ask-once QC (Preview cell N?) then analyze; NO silences asks.
-                    # Same call shape as Section 3.1 -> video + tracking + overlays.
+                    # Analyze, then ask-once QC (Preview cell N?); NO silences asks.
+                    # Same call shape as Section 3.1 -> video + tracking + overlays
+                    # + the DETECTED MOVEMENT ONSETS marked on each panel.
+                    # onset_offset=0.0 matches this helper's own onset detection
+                    # below (spontaneous_movement_events(..., offset=0.0)); using a
+                    # different offset here would misplace the 'kept' markers.
                     _res = _qc.analyze(_df_dlc, _sound_ws,
                                        behavior_df=_beh_df,
                                        cell_id=f"{_m} cell {int(_c)} ({sweep_type})",
                                        video_path=_cam0_video,
-                                       tone_cam_frames=_sound_cam)
+                                       tone_cam_frames=_sound_cam,
+                                       onset_offset=0.0)
                 else:
                     _res = analyze_dlc_sweep(_df_dlc, _sound_ws)
             except Exception as _e:
@@ -448,7 +576,8 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
                     # stimulus repeats at that level (same rule as GoNoGo).
                     if len(_by_level[_lbl]) >= min_trials_per_cell:
                         famA[_sig][_lbl].append(
-                            (_ctype, np.nanmean(np.vstack(_by_level[_lbl]), axis=0)))
+                            (_ctype, _bgroup,
+                             np.nanmean(np.vstack(_by_level[_lbl]), axis=0)))
 
             # ---- Family B: ΔVm around spontaneous movement onsets ----
             _vm_raw = _sw.get('Sweep_ws_Vm')
@@ -494,7 +623,7 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
                 # min_trials: need enough onset events for this signal to count.
                 if len(_eps) >= min_trials_per_cell:
                     famB[_s].append(
-                        (_ctype, np.nanmean(np.vstack(
+                        (_ctype, _bgroup, np.nanmean(np.vstack(
                             [np.asarray(e, float) for e in _eps]), axis=0)))
             _n_ok += 1
 
@@ -514,58 +643,75 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
     _seen_ct = set()
     for _sig in _sig_cols:
         for _lbl in level_labels:
-            _seen_ct.update(ct for ct, _t in famA[_sig][_lbl])
+            _seen_ct.update(ct for ct, _g, _t in famA[_sig][_lbl])
     for _s in _FAMB_SIGS:
-        _seen_ct.update(ct for ct, _t in famB[_s])
+        _seen_ct.update(ct for ct, _g, _t in famB[_s])
     _order = ['D1', 'D2', 'CIN']
     _ctypes = [c for c in _order if c in _seen_ct] + \
               sorted(c for c in _seen_ct if c and c not in _order)
+    # Behavior subgroups, Naive first (GoNoGo Section 2 order). With
+    # split_expert_by_go_tone the Expert entries are 'Expert_5p6kHz' /
+    # 'Expert_11kHz', so derive them from what was actually seen.
+    if split_expert_by_go_tone:
+        _bgroups = ['Naive'] + [f"Expert_{_tone_tag(t)}" for t in GO_TONE_LABELS]
+    else:
+        _bgroups = ['Naive', 'Expert']
 
-    # ---- Family A figures: SEPARATED BY CELL TYPE (like GoNoGo Section 2/3.2) ----
-    # For each cell type -> one figure per signal (Pupil/Whisker/Face), mean±SEM
-    # ACROSS that type's cells, by stimulus level. Output under savedir/<ctype>/.
+    # ---- Family A figures: SEPARATED BY CELL TYPE x BEHAVIOR GROUP ----
+    # For each (cell type, group) -> one figure per signal (Pupil/Whisker/Face),
+    # mean±SEM ACROSS that subgroup's cells, by stimulus level. Output under
+    # savedir/<ctype>/<group>/.
     for _ct in _ctypes:
-        _ct_dir = os.path.join(savedir, str(_ct))
-        for _sig in _sig_cols:
-            _level_means = {lbl: [t for ct, t in famA[_sig][lbl] if ct == _ct]
-                            for lbl in level_labels}
-            if not any(_level_means[l] for l in level_labels):
-                continue
-            os.makedirs(_ct_dir, exist_ok=True)
-            plot_passive_level_panels(
-                _level_means, level_labels, fs=CAM0_FS,
-                baseline_sec=_mov_baseline, record_sec=_mov_record,
-                stim_dur_sec=passive_stim_dur_sec, xlim=mov_xlim,
-                ylim=mov_ylim,
-                ylabel=f'{_sig} (z)', unit='cell',
-                title=f'{sweep_type} ({_ct}) — {_sig} movement by level '
-                      f'(mean±SEM across cells)',
-                save_dir=_ct_dir,
-                save_name_base=f'{sweep_type}_{_ct}_{_sig}_movement_by_level',
-                preview=preview_figures, **SAVE_KW)
+        for _bg in _bgroups:
+            _ct_dir = os.path.join(savedir, str(_ct), _bg)
+            for _sig in _sig_cols:
+                _level_means = {
+                    lbl: [t for ct, g, t in famA[_sig][lbl]
+                          if ct == _ct and g == _bg]
+                    for lbl in level_labels}
+                if not any(_level_means[l] for l in level_labels):
+                    continue
+                _n = max(len(_level_means[l]) for l in level_labels)
+                os.makedirs(_ct_dir, exist_ok=True)
+                plot_passive_level_panels(
+                    _level_means, level_labels, fs=CAM0_FS,
+                    baseline_sec=_mov_baseline, record_sec=_mov_record,
+                    stim_dur_sec=passive_stim_dur_sec, xlim=mov_xlim,
+                    ylim=mov_ylim,
+                    ylabel=f'{_sig} (z)', unit='cell',
+                    title=f'{sweep_type} ({_ct}, {_group_display(_bg)}) — {_sig} '
+                          f'movement by level (mean±SEM across cells)',
+                    save_dir=_ct_dir,
+                    save_name_base=(f'{sweep_type}_{_ct}_{_bg}_{_sig}_'
+                                    f'movement_by_level_n{_n}'),
+                    preview=preview_figures, **SAVE_KW)
 
-    # ---- Family B figures: SEPARATED BY CELL TYPE ----
-    # For each cell type -> one figure per movement signal, ΔVm @ onset mean±SEM
-    # ACROSS that type's cells. Output under savedir/<ctype>/.
+    # ---- Family B figures: SEPARATED BY CELL TYPE x BEHAVIOR GROUP ----
+    # For each (cell type, group) -> one figure per movement signal, ΔVm @ onset
+    # mean±SEM ACROSS that subgroup's cells. Output under savedir/<ctype>/<group>/.
     for _ct in _ctypes:
-        _ct_dir = os.path.join(savedir, str(_ct))
-        for _s in _FAMB_SIGS:
-            _traces = [t for ct, t in famB[_s] if ct == _ct]
-            if not _traces:
-                continue
-            os.makedirs(_ct_dir, exist_ok=True)
-            plot_passive_level_panels(
-                {_ct: _traces}, [_ct], fs=ws_fs,
-                baseline_sec=_famB_baseline, record_sec=_mov_record,
-                stim_dur_sec=0.0, xlim=vm_xlim,
-                ylim=vm_ylim,
-                ylabel='ΔVm (mV)', unit='cell',
-                title=f'{sweep_type} ({_ct}) — ΔVm @ {_s} onset '
-                      f'(mean±SEM across cells)',
-                save_dir=_ct_dir,
-                save_name_base=f'{sweep_type}_{_ct}_Vm_at_{_s}_onset',
-                preview=preview_figures, **SAVE_KW)
-    print(f"✅ {sweep_type} movement analysis (per cell type) saved to: {savedir}")
+        for _bg in _bgroups:
+            _ct_dir = os.path.join(savedir, str(_ct), _bg)
+            for _s in _FAMB_SIGS:
+                _traces = [t for ct, g, t in famB[_s]
+                           if ct == _ct and g == _bg]
+                if not _traces:
+                    continue
+                os.makedirs(_ct_dir, exist_ok=True)
+                plot_passive_level_panels(
+                    {_ct: _traces}, [_ct], fs=ws_fs,
+                    baseline_sec=_famB_baseline, record_sec=_mov_record,
+                    stim_dur_sec=0.0, xlim=vm_xlim,
+                    ylim=vm_ylim,
+                    ylabel='ΔVm (mV)', unit='cell',
+                    title=f'{sweep_type} ({_ct}, {_group_display(_bg)}) — ΔVm @ '
+                          f'{_s} onset (mean±SEM across cells)',
+                    save_dir=_ct_dir,
+                    save_name_base=(f'{sweep_type}_{_ct}_{_bg}_'
+                                    f'Vm_at_{_s}_onset_n{len(_traces)}'),
+                    preview=preview_figures, **SAVE_KW)
+    print(f"✅ {sweep_type} movement analysis (cell type x behavior group) "
+          f"saved to: {savedir}")
 
 
 save_answer  = input("Save figures? (YES/NO): ").strip().upper()
@@ -1484,14 +1630,16 @@ for _, _cell_row in dataset_cells_filtered.iterrows():
 
     # Tone events (WaveSurfer samples) from this sweep's Bonsai state transitions
     # — same derivation as Section 3.1, used only to exclude the tone window.
+    # CATCH TRIALS ARE EXCLUDED FROM THIS LIST (config.SOUND_PLAYED_STATES): no
+    # sound plays on a catch trial, so there is no tone-evoked response to reject
+    # — licks there are genuinely spontaneous and must be KEPT.
     # _bon_qc keeps the state labels (for the QC overlay); catch states are
     # collapsed to a single 'CatchTrial' category for a clean legend.
     _sound_ws_indices = []
     _bon_qc = None
     if _sweep_row['Bonsai_StateTransitions'] is not None:
         _bon = normalize_bonsai_dataframe(_sweep_row['Bonsai_StateTransitions'][0])
-        _tones = _bon[_bon['state_id'].isin(['Go', 'NoGo', 'CatchGo',
-                                             'CatchNoGo', 'Tone'])]
+        _tones = _bon[_bon['state_id'].isin(SOUND_PLAYED_STATES)]
         _sound_ws_indices = (_tones['Wavesurfer'].dropna()
                              .astype(float).values.tolist())
         _bon_qc = _bon.copy()
@@ -1752,7 +1900,11 @@ for _, _cell_row in dataset_cells_sec3.iterrows():
         _bon_pd = normalize_bonsai_dataframe(_bonsai)
         _bon_pd['state_id'] = _bon_pd['state_id'].replace(
             {'CatchGo': 'CatchTrial', 'CatchNoGo': 'CatchTrial'})
-        _tones = _bon_pd[_bon_pd['state_id'].isin(['Go', 'NoGo', 'CatchTrial', 'Tone'])]
+        # CATCH TRIALS ARE EXCLUDED from the tone list (config.SOUND_PLAYED_STATES):
+        # no sound plays on a catch trial, so it must NOT anchor a tone-exclusion
+        # window — movements there are spontaneous and must be KEPT. The QC overlay
+        # still shows catch bars (it reads `behavior_df`/state_id, not this list).
+        _tones = _bon_pd[_bon_pd['state_id'].isin(SOUND_PLAYED_STATES)]
         _sound_ws_indices = _tones['Wavesurfer'].dropna().astype(float).values.tolist()
         # True per-tone CAMERA frames (video-aligned) for the tone-aligned pupil
         # slice. cam0_index is on the camera clock the pupil trace uses; the
@@ -1802,11 +1954,40 @@ for _, _cell_row in dataset_cells_sec3.iterrows():
         print(f"  - {_label}: no cam0 video resolved "
               f"(Video_name={'set' if _vname is not None else 'missing'}); "
               f"QC will use 3-panel layout")
+
+    # The QC overlay collapsed CatchGo/CatchNoGo -> CatchTrial in `_bon_pd`.
+    # Outcome grouping needs the CANONICAL stimulus states, so re-normalize a
+    # clean copy from the raw record.
+    _bon_clean = None
+    if _sweep_row['Bonsai_StateTransitions'] is not None:
+        _bon_clean = normalize_bonsai_dataframe(
+            _sweep_row['Bonsai_StateTransitions'][0])
+
+    # Camera<->WaveSurfer offset for THIS sweep, from the (cam0_index, Wavesurfer)
+    # tone pairs: ws = (ws_fs/cam_fs)*cam0_index + offset. cam0_index is aligned to
+    # the video; the WaveSurfer clock is offset by seconds. Used so movement
+    # camera frames map to the CORRECT WaveSurfer sample for Vm slicing (and the
+    # tone-exclusion). 0 if cam0_index is unavailable (old data -> naive mapping).
+    # Computed BEFORE runner.analyze so the QC preview can map the kept onsets
+    # back onto the camera-native movement panels.
+    _cam_ws_offset = 0.0
+    if _bon_clean is not None and 'cam0_index' in _bon_clean.columns:
+        _ratio = ws_fs / CAM0_FS
+        _pair = _bon_clean.dropna(subset=['Wavesurfer', 'cam0_index'])
+        _pw = _pair['Wavesurfer'].to_numpy(float)
+        _pc = _pair['cam0_index'].to_numpy(float)
+        _valid = _pc > 0
+        if _valid.sum() >= 1:
+            _cam_ws_offset = float(np.median(_pw[_valid] - _ratio * _pc[_valid]))
+    print(f"    [align] {_label}: cam<->ws offset = {_cam_ws_offset:.0f} ws "
+          f"(~{_cam_ws_offset/ws_fs:.2f}s)")
+
     _res = runner.analyze(
         _df_dlc, _sound_ws_indices,
         behavior_df=_behavior_df, cell_id=_label,
         video_path=_cam0_video,
         tone_cam_frames=_sound_cam_frames,
+        onset_offset=_cam_ws_offset,     # QC: place kept onsets on the cam axis
     )
     dlc_results[(_mouse, _cell)] = _res
     print(f"  - {_label}: pupil_spont={len(_res['pupil_spont_ws_indices'])}  "
@@ -1825,29 +2006,9 @@ for _, _cell_row in dataset_cells_sec3.iterrows():
     }
 
     # The QC overlay collapsed CatchGo/CatchNoGo -> CatchTrial in `_bon_pd`
-    # (line ~635). Outcome grouping needs the CANONICAL stimulus states, so
-    # re-normalize a clean copy from the raw record.
-    _bon_clean = None
-    if _sweep_row['Bonsai_StateTransitions'] is not None:
-        _bon_clean = normalize_bonsai_dataframe(
-            _sweep_row['Bonsai_StateTransitions'][0])
-
-    # Camera<->WaveSurfer offset for THIS sweep, from the (cam0_index, Wavesurfer)
-    # tone pairs: ws = (ws_fs/cam_fs)*cam0_index + offset. cam0_index is aligned to
-    # the video; the WaveSurfer clock is offset by seconds. Used so movement
-    # camera frames map to the CORRECT WaveSurfer sample for Vm slicing (and the
-    # tone-exclusion). 0 if cam0_index is unavailable (old data -> naive mapping).
-    _cam_ws_offset = 0.0
-    if _bon_clean is not None and 'cam0_index' in _bon_clean.columns:
-        _ratio = ws_fs / CAM0_FS
-        _pair = _bon_clean.dropna(subset=['Wavesurfer', 'cam0_index'])
-        _pw = _pair['Wavesurfer'].to_numpy(float)
-        _pc = _pair['cam0_index'].to_numpy(float)
-        _valid = _pc > 0
-        if _valid.sum() >= 1:
-            _cam_ws_offset = float(np.median(_pw[_valid] - _ratio * _pc[_valid]))
-    print(f"    [align] {_label}: cam<->ws offset = {_cam_ws_offset:.0f} ws "
-          f"(~{_cam_ws_offset/ws_fs:.2f}s)")
+    # (line ~635). Outcome grouping needs the CANONICAL stimulus states; the clean
+    # copy + the cam<->ws offset are now computed ABOVE (before runner.analyze, so
+    # the QC preview can place the kept onsets on the camera axis).
 
     # ---- (A) tone-aligned movement, split by outcome (3 signals) ----
     _pupil_df = _res['pupil_df']
@@ -2663,36 +2824,44 @@ if ANALYSIS_TYPE == 'whitenoise':
     _WN_STIM_COLORS = {'80dB': '#e8524f', '70dB': '#f4a24e',
                        '60dB': '#f2e84f', '50dB': '#7fbf7b'}
     _wn_types = cell_types_final if cell_types_final else ['ALL']
+    # Split by CELL TYPE x BEHAVIOR GROUP, exactly like GoNoGo Section 2.
     for _wn_ct in _wn_types:
-        _ct_filter = None if _wn_ct == 'ALL' else _wn_ct
-        _wn_dir = os.path.join(analysis_folder, 'Whitenoise_dB', str(_wn_ct))
-        os.makedirs(_wn_dir, exist_ok=True)
-        _wn_tr, _wn_cm, _wn_seen, _wn_n = _build_passive_dataset(
-            'Whitenoise', extract_whitenoise_epochs, WHITENOISE_LABELS,
-            cell_type=_ct_filter)
-        print(f"Whitenoise {_wn_ct}: {_wn_n} cell(s)")
-        if _wn_n == 0:
-            continue
-        # GROUP panels: unit = cell (grey = per-cell means, band = across-cell SEM)
-        plot_passive_level_panels(
-            _wn_cm, WHITENOISE_LABELS, fs=ws_fs,
-            baseline_sec=passive_baseline_sec, record_sec=passive_record_sec,
-            stim_dur_sec=passive_stim_dur_sec, xlim=passive_xlim,
-            ylim=passive_ylim, unit='cell', stim_colors=_WN_STIM_COLORS,
-            title=f'White noise ({_wn_ct}) — ΔVm by level (mean±SEM across cells)',
-            save_dir=_wn_dir,
-            save_name_base=f'Whitenoise_{_wn_ct}_dVm_by_dB_group_n{_wn_n}',
-            preview=preview_figures, **SAVE_KW)
-        plot_passive_level_heatmaps(
-            _wn_cm, WHITENOISE_LABELS, fs=ws_fs,
-            baseline_sec=passive_baseline_sec, record_sec=passive_record_sec,
-            xlim=passive_xlim, vmin=passive_heatmap_vlim[0],
-            vmax=passive_heatmap_vlim[1], sort_window=(0.0, passive_stim_dur_sec),
-            title=f'White noise ({_wn_ct}) — per-cell ΔVm heatmap by level',
-            save_dir=_wn_dir,
-            save_name_base=f'Whitenoise_{_wn_ct}_heatmap_by_dB_n{_wn_n}',
-            preview=preview_figures, **SAVE_KW)
-    print(f"✅ Whitenoise group figures under: "
+        for _wn_bg in ['Naive', 'Expert']:
+            _ct_filter = None if _wn_ct == 'ALL' else _wn_ct
+            _wn_dir = os.path.join(analysis_folder, 'Whitenoise_dB',
+                                   str(_wn_ct), _wn_bg)
+            _wn_tr, _wn_cm, _wn_seen, _wn_n = _build_passive_dataset(
+                'Whitenoise', extract_whitenoise_epochs, WHITENOISE_LABELS,
+                cell_type=_ct_filter, behavior_group=_wn_bg)
+            print(f"Whitenoise {_wn_ct} / {_wn_bg}: {_wn_n} cell(s)")
+            if _wn_n == 0:
+                continue
+            os.makedirs(_wn_dir, exist_ok=True)
+            # GROUP panels: unit = cell (band = across-cell SEM)
+            plot_passive_level_panels(
+                _wn_cm, WHITENOISE_LABELS, fs=ws_fs,
+                baseline_sec=passive_baseline_sec, record_sec=passive_record_sec,
+                stim_dur_sec=passive_stim_dur_sec, xlim=passive_xlim,
+                ylim=passive_ylim, unit='cell', stim_colors=_WN_STIM_COLORS,
+                title=f'White noise ({_wn_ct}, {_wn_bg}) — ΔVm by level '
+                      f'(mean±SEM across cells)',
+                save_dir=_wn_dir,
+                save_name_base=(f'Whitenoise_{_wn_ct}_{_wn_bg}_'
+                                f'dVm_by_dB_group_n{_wn_n}'),
+                preview=preview_figures, **SAVE_KW)
+            plot_passive_level_heatmaps(
+                _wn_cm, WHITENOISE_LABELS, fs=ws_fs,
+                baseline_sec=passive_baseline_sec, record_sec=passive_record_sec,
+                xlim=passive_xlim, vmin=passive_heatmap_vlim[0],
+                vmax=passive_heatmap_vlim[1],
+                sort_window=(0.0, passive_stim_dur_sec),
+                title=f'White noise ({_wn_ct}, {_wn_bg}) — per-cell ΔVm heatmap '
+                      f'by level',
+                save_dir=_wn_dir,
+                save_name_base=(f'Whitenoise_{_wn_ct}_{_wn_bg}_'
+                                f'heatmap_by_dB_n{_wn_n}'),
+                preview=preview_figures, **SAVE_KW)
+    print(f"✅ Whitenoise group figures (cell type x behavior group) under: "
           f"{os.path.join(analysis_folder, 'Whitenoise_dB')}")
 else:
     print("Whitenoise group section skipped (ANALYSIS_TYPE != 'whitenoise').")
@@ -2710,36 +2879,54 @@ if ANALYSIS_TYPE == 'chords':
         '#e8524f', '#f4a24e', '#f2e84f', '#7fbf7b',
         '#5b8ff0', '#7a5bd6', '#f07be0', '#f050c8']))
     _ch_types = cell_types_final if cell_types_final else ['ALL']
+    # Split by CELL TYPE x BEHAVIOR GROUP, and — Chords only — sub-split the
+    # EXPERT group by the mouse's Go tone (5.6 kHz vs 11 kHz). Naive stays whole:
+    # the Go tone only carries meaning once the mouse has learned it.
+    # (subgroup_label, behavior_group, go_tone)
+    _CH_SUBGROUPS = ([('Naive', 'Naive', None)]
+                     + [(f'Expert_{_tone_tag(_t)}', 'Expert', _t)
+                        for _t in GO_TONE_LABELS])
     for _ch_ct in _ch_types:
-        _ct_filter = None if _ch_ct == 'ALL' else _ch_ct
-        _ch_dir = os.path.join(analysis_folder, 'Chords_bands', str(_ch_ct))
-        os.makedirs(_ch_dir, exist_ok=True)
-        _ch_tr, _ch_cm, _ch_seen, _ch_n = _build_passive_dataset(
-            'Chords', extract_chord_epochs, CHORD_LABELS, cell_type=_ct_filter)
-        print(f"Chords {_ch_ct}: {_ch_n} cell(s)")
-        if _ch_n == 0:
-            continue
-        plot_passive_level_panels(
-            _ch_cm, CHORD_LABELS, fs=ws_fs,
-            baseline_sec=passive_baseline_sec, record_sec=passive_record_sec,
-            stim_dur_sec=passive_stim_dur_sec, xlim=passive_xlim,
-            ylim=passive_ylim, unit='cell', stim_colors=_CH_STIM_COLORS, ncols=4,
-            title=f'Chords ({_ch_ct}) — ΔVm by band (mean±SEM across cells)',
-            save_dir=_ch_dir,
-            save_name_base=f'Chords_{_ch_ct}_dVm_by_band_group_n{_ch_n}',
-            preview=preview_figures, **SAVE_KW)
-        plot_passive_level_heatmaps(
-            _ch_cm, CHORD_LABELS, fs=ws_fs,
-            baseline_sec=passive_baseline_sec, record_sec=passive_record_sec,
-            xlim=passive_xlim, vmin=passive_heatmap_vlim[0],
-            vmax=passive_heatmap_vlim[1], sort_window=(0.0, passive_stim_dur_sec),
-            ncols=4,
-            title=f'Chords ({_ch_ct}) — per-cell ΔVm heatmap by band',
-            save_dir=_ch_dir,
-            save_name_base=f'Chords_{_ch_ct}_heatmap_by_band_n{_ch_n}',
-            preview=preview_figures, **SAVE_KW)
-    print(f"✅ Chords group figures under: "
-          f"{os.path.join(analysis_folder, 'Chords_bands')}")
+        for _ch_bg, _ch_grp, _ch_tone in _CH_SUBGROUPS:
+            # Path/filename tag stays _ch_bg ('Expert_5p6kHz'); titles read nicer.
+            _ch_disp = _group_display(_ch_bg)
+            _ct_filter = None if _ch_ct == 'ALL' else _ch_ct
+            _ch_dir = os.path.join(analysis_folder, 'Chords_bands',
+                                   str(_ch_ct), _ch_bg)
+            _ch_tr, _ch_cm, _ch_seen, _ch_n = _build_passive_dataset(
+                'Chords', extract_chord_epochs, CHORD_LABELS,
+                cell_type=_ct_filter, behavior_group=_ch_grp,
+                go_tone=_ch_tone)
+            print(f"Chords {_ch_ct} / {_ch_bg}: {_ch_n} cell(s)")
+            if _ch_n == 0:
+                continue
+            os.makedirs(_ch_dir, exist_ok=True)
+            plot_passive_level_panels(
+                _ch_cm, CHORD_LABELS, fs=ws_fs,
+                baseline_sec=passive_baseline_sec, record_sec=passive_record_sec,
+                stim_dur_sec=passive_stim_dur_sec, xlim=passive_xlim,
+                ylim=passive_ylim, unit='cell', stim_colors=_CH_STIM_COLORS,
+                ncols=4,
+                title=f'Chords ({_ch_ct}, {_ch_disp}) — ΔVm by band '
+                      f'(mean±SEM across cells)',
+                save_dir=_ch_dir,
+                save_name_base=(f'Chords_{_ch_ct}_{_ch_bg}_'
+                                f'dVm_by_band_group_n{_ch_n}'),
+                preview=preview_figures, **SAVE_KW)
+            plot_passive_level_heatmaps(
+                _ch_cm, CHORD_LABELS, fs=ws_fs,
+                baseline_sec=passive_baseline_sec, record_sec=passive_record_sec,
+                xlim=passive_xlim, vmin=passive_heatmap_vlim[0],
+                vmax=passive_heatmap_vlim[1],
+                sort_window=(0.0, passive_stim_dur_sec), ncols=4,
+                title=f'Chords ({_ch_ct}, {_ch_disp}) — per-cell ΔVm heatmap '
+                      f'by band',
+                save_dir=_ch_dir,
+                save_name_base=(f'Chords_{_ch_ct}_{_ch_bg}_'
+                                f'heatmap_by_band_n{_ch_n}'),
+                preview=preview_figures, **SAVE_KW)
+    print(f"✅ Chords group figures (cell type x behavior group; Expert split by "
+          f"Go tone) under: {os.path.join(analysis_folder, 'Chords_bands')}")
 else:
     print("Chords group section skipped (ANALYSIS_TYPE != 'chords').")
 
@@ -2797,7 +2984,8 @@ if ANALYSIS_TYPE == 'chords':
                                    mov_ylim=ch_movement_z_ylim,
                                    vm_ylim=ch_vm_onset_ylim,
                                    mov_xlim=ch_movement_z_xlim,
-                                   vm_xlim=ch_vm_onset_xlim)
+                                   vm_xlim=ch_vm_onset_xlim,
+                                   split_expert_by_go_tone=True)
 else:
     print("Chords movement section skipped (ANALYSIS_TYPE != 'chords').")
 
