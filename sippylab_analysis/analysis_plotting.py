@@ -25,6 +25,48 @@ from sippylab_analysis.analysis_helpers import (
 )
 
 
+def plot_vm_with_stimulus(vm_traces, stimulus_traces, fs, stimulus_ylabel,
+                          title, stimulus_color='#2b6cb0', time_start_s=0.0,
+                          save_dir=None, save_name_base=None, preview=False,
+                          **save_kwargs):
+    """Plot synchronized black Vm traces above current or optical stimulus.
+
+    ``time_start_s`` preserves the absolute time axis when a continuous trace is
+    cropped to a requested interval. Overlay-style callers retain the default 0.
+    """
+    pairs = []
+    for vm, stimulus in zip(vm_traces, stimulus_traces):
+        vm = np.asarray(vm, dtype=float).ravel()
+        stimulus = np.asarray(stimulus, dtype=float).ravel()
+        n = min(len(vm), len(stimulus))
+        if n:
+            pairs.append((vm[:n], stimulus[:n]))
+    if not pairs:
+        return None
+
+    fig, (ax_vm, ax_stim) = plt.subplots(
+        2, 1, figsize=(8, 6), sharex=True,
+        gridspec_kw={'height_ratios': [4, 1]}, constrained_layout=True)
+    alpha = 0.85 if len(pairs) == 1 else 0.45
+    for vm, stimulus in pairs:
+        time_s = (float(time_start_s)
+                  + np.arange(len(vm), dtype=float) / float(fs))
+        ax_vm.plot(time_s, vm, color='black', linewidth=1.0, alpha=alpha)
+        ax_stim.plot(time_s, stimulus, color=stimulus_color,
+                     linewidth=1.0, alpha=alpha)
+
+    ax_vm.set_ylabel('Vm (mV)', fontweight='bold')
+    ax_vm.set_title(title, fontweight='bold')
+    ax_stim.set_xlabel('Time (s)', fontweight='bold')
+    ax_stim.set_ylabel(stimulus_ylabel, fontweight='bold')
+    sns.despine(ax=ax_vm)
+    sns.despine(ax=ax_stim)
+    save_figure_multi(fig, save_dir, save_name_base, **save_kwargs)
+    if preview:
+        plt.show(block=True)
+    return fig
+
+
 def _integer_cell_ticks(n_cells, max_ticks=12):
     """Integer y-tick positions (1..n_cells) for the per-cell heatmaps.
 

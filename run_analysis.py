@@ -30,7 +30,9 @@ from sippylab_analysis.ephys_processing import find_ap_peaks
 from sippylab_analysis.behavior_alignment import extract_trial_epochs, Datanormalizer
 from sippylab_analysis.plotting import classify_expertise
 from sippylab_analysis.analysis_helpers import (
-    safe_array_list, save_figure_multi,
+    safe_array_list, paired_trace_segments, parse_numeric_range,
+    current_step_pA, randomized_qc_subset,
+    save_figure_multi,
     detect_lick_events, get_first_lick_index,
     first_lick_probability_psth, firing_rate_psth,
     spontaneous_lick_onsets, firstlick_aligned_vm,
@@ -56,6 +58,7 @@ from sippylab_analysis.analysis_plotting import (
     plot_analysis_pipeline,          # pipeline-documentation flowchart
     plot_passive_level_panels,       # Whitenoise/Chords ΔVm-by-level panels
     plot_passive_level_heatmaps,     # Whitenoise/Chords per-cell heatmaps
+    plot_vm_with_stimulus,           # representative intrinsic / Optopatch
 )
 
 
@@ -339,7 +342,8 @@ def _build_passive_dataset(sweep_type, extract_fn, level_labels,
 def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
                                onset_z=None, mov_ylim=None, vm_ylim=None,
                                mov_xlim=(-0.2, 0.5), vm_xlim=(-0.2, 0.5),
-                               split_expert_by_go_tone=False):
+                               split_expert_by_go_tone=False,
+                               qc_sample_spec='5'):
     """Passive movement analysis (DLC) for Whitenoise / Chords sweeps.
 
     ``onset_z`` — spontaneous movement-onset z threshold (Family B). Defaults to
@@ -368,6 +372,11 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
     stays a single group (the Go tone only matters once the mouse has learned it).
     Expert cells with no derivable Go tone are skipped and named in the log.
 
+    ``qc_sample_spec`` is a nonnegative count or ``ALL``. Eligible cells with a
+    matching DLC file are shuffled, and only that randomized subset is previewed;
+    movement analysis still runs for every eligible cell. The calling cells keep
+    the literal ``input()`` prompts used by both terminal and GUI execution.
+
     ``level_id_map``: {Sound ID -> level label} for this sweep type
     (config.DB_MAP or config.CHORD_MAP). ``savedir``: output folder.
     """
@@ -375,7 +384,8 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
     from sippylab_analysis import (DLCQCRunner, signal_epochs_by_outcome,
                                    vm_around_onsets, spontaneous_movement_events,
                                    directional_pupil_onsets, analyze_dlc_sweep,
-                                   pick_cam0_video, filter_onsets_clean_baseline)
+                                   pick_cam0_video, filter_onsets_clean_baseline,
+                                   estimate_cam_ws_offset)
     from sippylab_analysis.ephys_processing import remove_aps_and_interpolate
     _video_cols = [c for c in final_master_dataset.columns if 'video' in c.lower()]
 
@@ -413,12 +423,23 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
         return None, (f"only other-sweep files found "
                       f"({[os.path.basename(x) for x in allc]})")
 
+    _qc_candidates = []
+    for _, _qc_row in _pdata.dropna(
+            subset=['Mouse_ID', 'Cell_counter']).drop_duplicates(
+                ['Mouse_ID', 'Cell_counter']).iterrows():
+        _qc_key = (str(_qc_row['Mouse_ID']), int(_qc_row['Cell_counter']))
+        if _find_h5(*_qc_key)[0]:
+            _qc_candidates.append(_qc_key)
+    _qc_selected_order = randomized_qc_subset(
+        _qc_candidates, qc_sample_spec)
+    _qc_selected = set(_qc_selected_order)
+    print(f"  [{sweep_type} QC] randomized preview selection: "
+          + (", ".join(f"{m} cell {c}" for m, c in _qc_selected_order)
+             if _qc_selected_order else "none"))
+
     _n_found = _n_ok = 0
 
-    # Ask-once QC gate (same as Section 3.1): asks "Preview cell N?" once per cell;
-    # YES shows the 3-panel pupil/face/whisker QC (with stimulus overlays), NO
-    # silences further asks for the session. Analysis runs regardless. None if
-    # pyqtgraph is unavailable (headless).
+    # Analysis runs for every eligible cell; only the randomized subset previews.
     _qc = DLCQCRunner() if DLCQCRunner is not None else None
 
     # Per-signal, per-level tone-aligned movement pooled to one MEAN trace/cell.
@@ -467,6 +488,18 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
             if 'Sound' not in _bon.columns:
                 print(f"      skip: no 'Sound' column in Bonsai")
                 continue
+            # The movement trace is on the camera clock but tone exclusion and
+            # Vm slicing are on the WaveSurfer clock. Recover THIS passive
+            # sweep's origin shift from its timestamp-aligned metadata; never
+            # substitute zero, which moves events by seconds on real data.
+            try:
+                _cam_ws_offset = estimate_cam_ws_offset(
+                    _bon, cam_fs=CAM0_FS, ws_fs=ws_fs)
+            except ValueError as _e:
+                print(f"      skip: cannot align camera to WaveSurfer ({_e})")
+                continue
+            print(f"      [align] cam<->ws offset = {_cam_ws_offset:.0f} ws "
+                  f"(~{_cam_ws_offset/ws_fs:.2f}s)")
             _ctype = str(_sw.get('Cell_type', '')).strip()
             # Behavior group (Expert / Naive) from the cell's Group metadata, the
             # same rule GoNoGo uses. 'Other' can't be plotted in either group, so
@@ -495,8 +528,13 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
             if 'cam0_index' in _ev.columns:
                 _valid = _ev['Sound'].map(
                     lambda s: level_id_map.get(int(s)) is not None)
-                _sound_cam = (_ev.loc[_valid, 'cam0_index']
-                              .dropna().astype(float).values.tolist())
+                _stim = _ev.loc[_valid]
+                _ratio = ws_fs / CAM0_FS
+                _sound_cam = [
+                    (float(_r['cam0_index'])
+                     if pd.notna(_r['cam0_index'])
+                     else (float(_r['Wavesurfer']) - _cam_ws_offset) / _ratio)
+                    for _, _r in _stim.iterrows()]
             # Behavior overlay for the QC (include cam0_index so events align to
             # the camera clock, mirroring Section 3.1). Drop non-trial rows.
             _drop_states = {'Lick', 'ManualReward', 'ITIProlonged',
@@ -530,20 +568,20 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
             try:
                 _df_dlc = pd.read_hdf(_h5)
                 if _qc is not None:
-                    # Analyze, then ask-once QC (Preview cell N?); NO silences asks.
-                    # Same call shape as Section 3.1 -> video + tracking + overlays
-                    # + the DETECTED MOVEMENT ONSETS marked on each panel.
-                    # onset_offset=0.0 matches this helper's own onset detection
-                    # below (spontaneous_movement_events(..., offset=0.0)); using a
-                    # different offset here would misplace the 'kept' markers.
+                    # Analyze every cell, but preview only the randomized QC
+                    # sample. Same Section 3.1 layout: video + tracking + overlays
+                    # + detected movement onsets marked on each panel.
                     _res = _qc.analyze(_df_dlc, _sound_ws,
                                        behavior_df=_beh_df,
                                        cell_id=f"{_m} cell {int(_c)} ({sweep_type})",
                                        video_path=_cam0_video,
                                        tone_cam_frames=_sound_cam,
-                                       onset_offset=0.0)
+                                       offset=_cam_ws_offset,
+                                       preview=(str(_m), int(_c)) in _qc_selected)
                 else:
-                    _res = analyze_dlc_sweep(_df_dlc, _sound_ws)
+                    _res = analyze_dlc_sweep(
+                        _df_dlc, _sound_ws, tone_cam_frames=_sound_cam,
+                        offset=_cam_ws_offset)
             except Exception as _e:
                 print(f"  [{sweep_type} movement] {_m} c{_c}: DLC failed ({_e})")
                 continue
@@ -554,16 +592,18 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
                 if _mdf is None or _col not in _mdf.columns:
                     continue
                 _trace = _mdf[_col].to_numpy(dtype=float)
-                # camera-clock trace; place each stimulus via its cam0 frame if
-                # present, else naive ws->cam. Slice ±window in CAMERA frames.
+                # Camera-clock trace: prefer each event's aligned cam0 frame. If
+                # one row lacks it, invert the sweep's measured offset; never use
+                # the zero-origin ws/ratio conversion. Slice ±window in frames.
                 _by_level = {lbl: [] for lbl in level_labels}
                 _cam = (_ev['cam0_index'].astype(float).tolist()
                         if 'cam0_index' in _ev.columns else None)
                 for _i, (_w, _lbl) in enumerate(zip(_ev_ws, _ev_lbl)):
                     if _lbl is None:
                         continue
-                    _f = (_cam[_i] if _cam is not None
-                          else _w / (ws_fs / CAM0_FS))
+                    _cam_i = _cam[_i] if _cam is not None else np.nan
+                    _f = (_cam_i if np.isfinite(_cam_i) else
+                          (_w - _cam_ws_offset) / (ws_fs / CAM0_FS))
                     _f0 = int(_f - _mov_baseline * CAM0_FS)
                     _f1 = int(_f + _mov_record * CAM0_FS) + 1
                     if _f0 < 0 or _f1 > len(_trace):
@@ -590,13 +630,13 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
             try:
                 _pdir = directional_pupil_onsets(
                     _res['pupil_df'], _sound_ws, threshold=_onset_z,
-                    cam_fs=CAM0_FS, ws_fs=ws_fs, offset=0.0)
+                    cam_fs=CAM0_FS, ws_fs=ws_fs, offset=_cam_ws_offset)
                 _, _, _wh = spontaneous_movement_events(
                     _df_dlc, 'Whisker_1', _sound_ws, threshold=_onset_z,
-                    cam_fs=CAM0_FS, ws_fs=ws_fs, offset=0.0)
+                    cam_fs=CAM0_FS, ws_fs=ws_fs, offset=_cam_ws_offset)
                 _, _, _fa = spontaneous_movement_events(
                     _df_dlc, 'face_2', _sound_ws, threshold=_onset_z,
-                    cam_fs=CAM0_FS, ws_fs=ws_fs, offset=0.0)
+                    cam_fs=CAM0_FS, ws_fs=ws_fs, offset=_cam_ws_offset)
             except Exception as _e:
                 print(f"  [{sweep_type} movement] {_m} c{_c}: onset detect "
                       f"failed ({_e})")
@@ -1590,10 +1630,38 @@ SPONTLICK_TONE_POST_SEC = 2.0
 # Naive / Expert colors matching the reference figure (green = Naive, blue = Expert).
 _EXPERTISE_COLORS = {'Naive': '#2ca02c', 'Expert': '#1f77b4'}
 
-# Ask-once QC gate for the spontaneous-lick detection (parallel to the Section
-# 3.1 DLCQCRunner). Asks "QC spontaneous licks for cell N?" — YES shows the lick
-# trace with detected events + excluded tone windows; NO proceeds and silences
-# further asks for the session. None if PyQt/pyqtgraph is unavailable (headless).
+# Terminal and GUI use this same literal prompt. A QC sample is one unique
+# mouse/cell with GoNoGo Vm + lick traces. Analysis still runs for every eligible
+# cell; this randomized selection controls only which preview windows open.
+_spont_lick_qc_spec = input(
+    "Spontaneous-lick QC samples to preview (number or ALL; default 5): "
+).strip() or "5"
+_spont_lick_qc_candidates = []
+for _, _qc_row in dataset_cells_filtered.dropna(
+        subset=['Mouse_ID', 'Cell_counter']).drop_duplicates(
+            ['Mouse_ID', 'Cell_counter']).iterrows():
+    _qc_mouse = str(_qc_row['Mouse_ID'])
+    _qc_cell = int(_qc_row['Cell_counter'])
+    _qc_sweeps = final_master_dataset[
+        (final_master_dataset['Mouse_ID'].astype(str) == _qc_mouse) &
+        (final_master_dataset['Cell_counter'] == _qc_cell) &
+        (final_master_dataset['Sweep_type'] == _SL_SWEEP)
+    ]
+    if (_qc_sweeps.empty
+            or _qc_sweeps.iloc[0].get('Sweep_ws_Vm') is None
+            or _qc_sweeps.iloc[0].get('Sweep_ws_licks') is None):
+        continue
+    _spont_lick_qc_candidates.append((_qc_mouse, _qc_cell))
+_spont_lick_qc_selected_order = randomized_qc_subset(
+    _spont_lick_qc_candidates, _spont_lick_qc_spec)
+_spont_lick_qc_selected = set(_spont_lick_qc_selected_order)
+print("[Spontaneous-lick QC] randomized preview selection: "
+      + (", ".join(f"{m} cell {c}"
+                   for m, c in _spont_lick_qc_selected_order)
+         if _spont_lick_qc_selected_order else "none"))
+
+# Explicit preview gate for the randomized sample. None only when the optional
+# PyQt/pyqtgraph QC dependency is unavailable.
 _spont_lick_qc = LickQCRunner() if LickQCRunner is not None else None
 
 
@@ -1657,9 +1725,8 @@ for _, _cell_row in dataset_cells_filtered.iterrows():
         tone_pre_sec=SPONTLICK_TONE_PRE_SEC,
         tone_post_sec=SPONTLICK_TONE_POST_SEC, bout_gap_sec=0.5)
 
-    # Optional per-cell QC: preview the lick trace with the detected spontaneous
-    # licks marked (+ excluded tone windows). Asks once; NO proceeds to analysis
-    # and silences further asks. Uses the SAME tone-exclusion window as detection.
+    # Optional per-cell QC: only the randomized sample previews. The SAME
+    # tone-exclusion window used for detection is shaded in the preview.
     if _spont_lick_qc is not None:
         _spont_lick_qc.maybe_preview(
             np.asarray(_lick_raw, dtype=float), _spont_lick_idx,
@@ -1668,7 +1735,8 @@ for _, _cell_row in dataset_cells_filtered.iterrows():
             tone_post_sec=SPONTLICK_TONE_POST_SEC,
             threshold=lick_threshold, behavior_df=_bon_qc,
             vm_trace=_vm_clean,
-            cell_id=f"{_mouse} cell {_cell}")
+            cell_id=f"{_mouse} cell {_cell}",
+            preview=(_mouse, _cell) in _spont_lick_qc_selected)
 
     _spont_eps = vm_around_onsets(
         _vm_clean, _spont_lick_idx, baseline_sec=baseline_sec,
@@ -1746,7 +1814,8 @@ from sippylab_analysis import (DLCQCRunner, pick_cam0_video,
                                spontaneous_pupil_events, spontaneous_movement_events,
                                directional_pupil_onsets, filter_events_near_licks,
                                filter_onsets_clean_baseline,
-                               first_lick_times_by_outcome)
+                               first_lick_times_by_outcome,
+                               estimate_cam_ws_offset)
 from sippylab_analysis.ephys_processing import remove_aps_and_interpolate
 from sippylab_analysis.io_utils import decode_data
 
@@ -1816,8 +1885,24 @@ def _find_dlc_h5(mouse, cell, sweep_type=DLC_TARGET_SWEEP, root=DLC_GOODTRACK_RO
     return legacy[0] if legacy else None
 
 
+_gonogo_qc_spec = input(
+    "GoNoGo QC samples to preview (number or ALL; default 5): ").strip() or "5"
+_gonogo_qc_candidates = []
+for _, _qc_row in dataset_cells_sec3.dropna(
+        subset=['Mouse_ID', 'Cell_counter']).drop_duplicates(
+            ['Mouse_ID', 'Cell_counter']).iterrows():
+    _qc_key = (str(_qc_row['Mouse_ID']), int(_qc_row['Cell_counter']))
+    if _find_dlc_h5(*_qc_key):
+        _gonogo_qc_candidates.append(_qc_key)
+_gonogo_qc_selected_order = randomized_qc_subset(
+    _gonogo_qc_candidates, _gonogo_qc_spec)
+_gonogo_qc_selected = set(_gonogo_qc_selected_order)
+print("[GoNoGo QC] randomized preview selection: "
+      + (", ".join(f"{m} cell {c}" for m, c in _gonogo_qc_selected_order)
+         if _gonogo_qc_selected else "none"))
+
 dlc_results = {}                          # (mouse, cell) -> analyze_dlc_sweep dict
-runner = DLCQCRunner()                    # asks-once-then-quiet per session
+runner = DLCQCRunner()                    # sampling controls preview explicitly
 
 # Section 3.1 movement datasets, built per cell alongside the QC pass:
 #   tone_mov_rows  -> dataset_tone_mov  : tone-aligned movement, split by outcome
@@ -1906,14 +1991,9 @@ for _, _cell_row in dataset_cells_sec3.iterrows():
         # still shows catch bars (it reads `behavior_df`/state_id, not this list).
         _tones = _bon_pd[_bon_pd['state_id'].isin(SOUND_PLAYED_STATES)]
         _sound_ws_indices = _tones['Wavesurfer'].dropna().astype(float).values.tolist()
-        # True per-tone CAMERA frames (video-aligned) for the tone-aligned pupil
-        # slice. cam0_index is on the camera clock the pupil trace uses; the
-        # WaveSurfer clock is offset by seconds, so slicing at ws/ratio would be
-        # ~seconds off. None -> analyzer falls back to the naive ws conversion.
-        _sound_cam_frames = None
-        if 'cam0_index' in _tones.columns:
-            _sound_cam_frames = (_tones['cam0_index'].dropna()
-                                 .astype(float).values.tolist())
+        # True per-tone CAMERA frames are finalized after the sweep offset is
+        # estimated below. Direct cam0_index values are preferred; any missing
+        # event frame is reconstructed by inverting that measured offset.
         # State transitions for the QC overlay. Drop the explicit `Lick` rows
         # the newer Python acquisition (maotinghsu/gonogo_task) writes at every
         # detected lick, plus the long-standing non-trial rows, so the overlay
@@ -1964,30 +2044,38 @@ for _, _cell_row in dataset_cells_sec3.iterrows():
             _sweep_row['Bonsai_StateTransitions'][0])
 
     # Camera<->WaveSurfer offset for THIS sweep, from the (cam0_index, Wavesurfer)
-    # tone pairs: ws = (ws_fs/cam_fs)*cam0_index + offset. cam0_index is aligned to
+    # paired rows: ws = (ws_fs/cam_fs)*cam0_index + offset. cam0_index is aligned to
     # the video; the WaveSurfer clock is offset by seconds. Used so movement
     # camera frames map to the CORRECT WaveSurfer sample for Vm slicing (and the
-    # tone-exclusion). 0 if cam0_index is unavailable (old data -> naive mapping).
+    # tone-exclusion). Missing alignment is a skip condition, not a zero fallback.
     # Computed BEFORE runner.analyze so the QC preview can map the kept onsets
     # back onto the camera-native movement panels.
-    _cam_ws_offset = 0.0
-    if _bon_clean is not None and 'cam0_index' in _bon_clean.columns:
-        _ratio = ws_fs / CAM0_FS
-        _pair = _bon_clean.dropna(subset=['Wavesurfer', 'cam0_index'])
-        _pw = _pair['Wavesurfer'].to_numpy(float)
-        _pc = _pair['cam0_index'].to_numpy(float)
-        _valid = _pc > 0
-        if _valid.sum() >= 1:
-            _cam_ws_offset = float(np.median(_pw[_valid] - _ratio * _pc[_valid]))
+    try:
+        if _bon_clean is None:
+            raise ValueError("no Bonsai_StateTransitions")
+        _cam_ws_offset = estimate_cam_ws_offset(
+            _bon_clean, cam_fs=CAM0_FS, ws_fs=ws_fs)
+    except ValueError as _e:
+        print(f"  - {_label}: cannot align camera to WaveSurfer ({_e}), skip")
+        continue
     print(f"    [align] {_label}: cam<->ws offset = {_cam_ws_offset:.0f} ws "
           f"(~{_cam_ws_offset/ws_fs:.2f}s)")
+
+    _ratio = ws_fs / CAM0_FS
+    _tone_rows = _tones.dropna(subset=['Wavesurfer'])
+    _sound_cam_frames = [
+        (float(_r['cam0_index'])
+         if 'cam0_index' in _tone_rows.columns and pd.notna(_r['cam0_index'])
+         else (float(_r['Wavesurfer']) - _cam_ws_offset) / _ratio)
+        for _, _r in _tone_rows.iterrows()]
 
     _res = runner.analyze(
         _df_dlc, _sound_ws_indices,
         behavior_df=_behavior_df, cell_id=_label,
         video_path=_cam0_video,
         tone_cam_frames=_sound_cam_frames,
-        onset_offset=_cam_ws_offset,     # QC: place kept onsets on the cam axis
+        offset=_cam_ws_offset,  # same mapping for exclusion, WS indices, and QC
+        preview=(_mouse, _cell) in _gonogo_qc_selected,
     )
     dlc_results[(_mouse, _cell)] = _res
     print(f"  - {_label}: pupil_spont={len(_res['pupil_spont_ws_indices'])}  "
@@ -2698,7 +2786,9 @@ rep_mouse = 'MTH084'   # <-- Mouse_ID of the representative cell
 rep_cell  = 4          # <-- Cell_counter of the representative cell
 rep_ctype = 'D1'       # <-- label used only in titles / filenames
 
-rep_savedir = savedir if 'savedir' in dir() else base_savedir
+rep_savedir = os.path.join(intr_savedir, 'Representative')
+if save_figures:
+    os.makedirs(rep_savedir, exist_ok=True)
 
 if is_excluded(rep_mouse, rep_cell):
     print(f"Representative cell {rep_mouse}_{rep_cell} is on the exclusion "
@@ -2733,7 +2823,7 @@ else:
         else:
             currents_pA = c_arr * FI_CURRENT_SCALE
             rates_hz    = rate_arr * FI_RATE_SCALE
-            rep_color   = CELLTYPE_COLOR.get(rep_ctype, 'black')
+            rep_color   = 'black'
 
             fig, ax = plt.subplots(figsize=(5, 5), constrained_layout=True)
             ax.plot(currents_pA, rates_hz, 'o-', color=rep_color,
@@ -2744,72 +2834,177 @@ else:
             ax.set_title(f"{rep_mouse}_{rep_cell}_{rep_ctype} — F-I curve",
                          fontweight='bold')
             sns.despine(ax=ax)
-            plt.tight_layout()
-            svg_filename = (f"{rep_mouse}_Cell{rep_cell}_{rep_ctype}_"
-                            f"representative_FIcurve.svg")
-            svg_path = os.path.join(rep_savedir, svg_filename)
-            plt.savefig(svg_path, format='svg', transparent=True)
-            print(f"Saved figure as: {svg_filename}")
-            plt.show()
+            save_base = (f"{rep_mouse}_Cell{rep_cell}_{rep_ctype}_"
+                         "representative_FIcurve")
+            save_figure_multi(fig, rep_savedir, save_base, **SAVE_KW)
+            if save_figures:
+                print(f"Saved representative F-I figure: {save_base}")
+            if preview_figures:
+                plt.show(block=True)
+            plt.close(fig)
 
         # =========================================================
-        # PLOT 2 — Representative raw current-step Vm sweeps
+        # PLOT 2 — Representative continuous current-step recording
         # =========================================================
         if rep_char.empty:
             print(f"No raw Characterization sweeps for {rep_mouse}_{rep_cell}.")
         else:
-            char_row = rep_char.iloc[-1]
-            vm_raw  = char_row.get('Sweep_ws_Vm')
-            cur_raw = char_row.get('Sweep_ws_Currentinjection')
+            sweep_records = []
+            display_fs = int(ws_fs)
+            for _, _char_row in rep_char.iterrows():
+                _fs = _scalar(_char_row.get('Sweep_ws_sampling_rate'))
+                _fs = int(round(_fs)) if np.isfinite(_fs) else int(ws_fs)
+                display_fs = _fs
+                _row_pairs = paired_trace_segments(
+                    _char_row.get('Sweep_ws_Vm'),
+                    _char_row.get('Sweep_ws_Currentinjection'))
+                _width = int(round(2.0 * _fs))
+                for _vm, _cur in _row_pairs:
+                    for _start in range(0, len(_vm), _width):
+                        _vseg = _vm[_start:_start + _width]
+                        _cseg = _cur[_start:_start + _width]
+                        if len(_vseg) and len(_cseg):
+                            sweep_records.append(
+                                (_vseg, _cseg, current_step_pA(_cseg)))
 
-            vm_list = (safe_array_list(vm_raw)
-                       if not isinstance(vm_raw, list) else vm_raw) \
-                if vm_raw is not None else []
-            cur_list = (safe_array_list(cur_raw)
-                        if not isinstance(cur_raw, list) else cur_raw) \
-                if cur_raw is not None else []
-
-            if len(vm_list) == 0:
+            if len(sweep_records) == 0:
                 print(f"No Vm step traces stored for {rep_mouse}_{rep_cell}.")
             else:
-                fig, ax = plt.subplots(figsize=(8, 6))
-                n_sweeps = len(vm_list)
-                # Colour sweeps from cool (hyperpolarizing) -> warm (depolarizing)
-                cmap = plt.cm.viridis(np.linspace(0, 1, n_sweeps))
+                _available_currents = sorted({
+                    float(_step) for _vm, _cur, _step in sweep_records
+                    if np.isfinite(_step)})
+                print("Available current injections (pA): "
+                      + ", ".join(f"{v:g}" for v in _available_currents))
+                _range_text = input(
+                    "Current injection range to plot in pA "
+                    "(MIN:MAX, one value, or ALL): ").strip()
+                _current_range = parse_numeric_range(_range_text)
+                if _current_range is None:
+                    _selected_records = sweep_records
+                    _range_label = "ALL"
+                else:
+                    _lo, _hi = _current_range
+                    _selected_records = [
+                        rec for rec in sweep_records
+                        if np.isfinite(rec[2]) and _lo <= rec[2] <= _hi]
+                    _range_label = f"{_lo:g} to {_hi:g} pA"
 
-                for k, vm in enumerate(vm_list):
-                    vm = np.asarray(vm, dtype=float).ravel()
-                    if len(vm) == 0:
-                        continue
-                    time_x = np.arange(len(vm)) / ws_fs
-                    # Label with the injected step current when available
-                    if k < len(cur_list):
-                        cur = np.asarray(cur_list[k], dtype=float).ravel()
-                        inj_start = int(CHAR_BASELINE_SEC * ws_fs)
-                        step_pA = (np.mean(cur[inj_start:]) * 1e12
-                                   if len(cur) > inj_start else np.nan)
-                        lbl = (f'{step_pA:.0f} pA'
-                               if np.isfinite(step_pA) else None)
-                    else:
-                        lbl = None
-                    ax.plot(time_x, vm, color=cmap[k], linewidth=1.0,
-                            alpha=0.9, label=lbl)
+                if not _selected_records:
+                    print(f"No characterization sweeps fall in "
+                          f"{_range_label}; figure skipped.")
+                else:
+                    # Preserve acquisition order and draw ONE continuous line
+                    # rather than overlaying sweeps at the same time origin.
+                    n_sweeps = len(_selected_records)
+                    vm_continuous = np.concatenate(
+                        [p[0] for p in _selected_records])
+                    current_continuous = np.concatenate(
+                        [p[1] for p in _selected_records])
+                    _range_tag = (_range_label.replace(' ', '')
+                                  .replace('-', 'm').replace('.', 'p'))
+                    save_base = (f"{rep_mouse}_Cell{rep_cell}_{rep_ctype}_"
+                                 f"representative_VmSteps_{_range_tag}_"
+                                 f"continuous_n{n_sweeps}")
+                    fig = plot_vm_with_stimulus(
+                        [vm_continuous], [current_continuous],
+                        fs=display_fs, stimulus_ylabel='Current (pA)',
+                        title=(f"{rep_mouse}_{rep_cell}_{rep_ctype} — "
+                               f"Continuous current-step recording "
+                               f"({_range_label}; n={n_sweeps} sweeps)"),
+                        stimulus_color='black', save_dir=rep_savedir,
+                        save_name_base=save_base, preview=preview_figures,
+                        **SAVE_KW)
+                    if save_figures:
+                        print("Saved representative Vm/current figure: "
+                              f"{save_base}")
+                    plt.close(fig)
 
-                ax.set_xlabel('Time (s)', fontweight='bold')
-                ax.set_ylabel('Vm (mV)', fontweight='bold')
-                ax.set_title(
-                    f"{rep_mouse}_{rep_cell}_{rep_ctype} — "
-                    f"Current-step sweeps (n={n_sweeps})", fontweight='bold')
-                if n_sweeps <= 12:
-                    ax.legend(frameon=False, loc='upper right', fontsize=8)
-                sns.despine()
-                plt.tight_layout()
-                svg_filename = (f"{rep_mouse}_Cell{rep_cell}_{rep_ctype}_"
-                                f"representative_VmSteps_n{n_sweeps}.svg")
-                svg_path = os.path.join(rep_savedir, svg_filename)
-                plt.savefig(svg_path, format='svg', transparent=True)
-                print(f"Saved figure as: {svg_filename}")
-                plt.show()
+
+# =========================================================
+# SECTION 4.6 — REPRESENTATIVE OPTOGENETICS VM + LIGHT PULSES
+# Uses the same representative cell selected above.
+# =========================================================
+#%% SECTION 4.6 — Representative Optopatch cell
+if not is_excluded(rep_mouse, rep_cell):
+    rep_opto = final_master_dataset.loc[
+        (final_master_dataset['Sweep_type'] == 'Optopatch') &
+        (final_master_dataset['Mouse_ID'].astype(str) == str(rep_mouse)) &
+        (pd.to_numeric(final_master_dataset['Cell_counter'], errors='coerce')
+         == int(rep_cell))
+    ].reset_index(drop=True)
+
+    opto_records = []
+    opto_fs = int(ws_fs)
+    for _, opto_row in rep_opto.iterrows():
+        _fs = _scalar(opto_row.get('Sweep_ws_sampling_rate'))
+        if np.isfinite(_fs):
+            opto_fs = int(round(_fs))
+        _metadata_sweep = _scalar(opto_row.get('Sweep_counter'))
+        _row_pairs = paired_trace_segments(
+            opto_row.get('Sweep_ws_Vm'),
+            opto_row.get('Sweep_ws_Optical_stimulation'))
+        for _vm, _light in _row_pairs:
+            opto_records.append({
+                'plot_sweep': len(opto_records) + 1,
+                'metadata_sweep': (_metadata_sweep
+                                   if np.isfinite(_metadata_sweep) else None),
+                'vm': _vm,
+                'light': _light,
+            })
+
+    if not opto_records:
+        print(f"No Optopatch traces for {rep_mouse}_{rep_cell}.")
+    else:
+        # Treat all records as one continuous acquisition in stored order, then
+        # select by elapsed time rather than by record/sweep number.
+        _opto_vm_continuous = np.concatenate([r['vm'] for r in opto_records])
+        _opto_light_continuous = np.concatenate(
+            [r['light'] for r in opto_records])
+        _opto_n = min(len(_opto_vm_continuous),
+                      len(_opto_light_continuous))
+        _opto_vm_continuous = _opto_vm_continuous[:_opto_n]
+        _opto_light_continuous = _opto_light_continuous[:_opto_n]
+        _opto_duration_s = _opto_n / float(opto_fs)
+        print(f"Available continuous Optopatch time: "
+              f"0:{_opto_duration_s:.6g} s "
+              f"({len(opto_records)} stored record(s))")
+        _time_text = input(
+            "Optopatch time range to plot in seconds "
+            "(START:END or ALL; default ALL): ").strip() or "ALL"
+        _time_range = parse_numeric_range(_time_text)
+        if _time_range is None:
+            _time_start_s, _time_stop_s = 0.0, _opto_duration_s
+            _time_tag = "ALL"
+        else:
+            _requested_start, _requested_stop = _time_range
+            _time_start_s = max(0.0, float(_requested_start))
+            _time_stop_s = min(_opto_duration_s, float(_requested_stop))
+            _time_tag = (f"{_time_start_s:g}to{_time_stop_s:g}s"
+                         .replace('-', 'm').replace('.', 'p'))
+
+        _time_start_i = max(0, int(np.floor(_time_start_s * opto_fs)))
+        _time_stop_i = min(_opto_n, int(np.ceil(_time_stop_s * opto_fs)))
+        if _time_stop_i <= _time_start_i:
+            print(f"Optopatch time range {_time_text!r} has no samples within "
+                  f"0:{_opto_duration_s:.6g} s; figure skipped.")
+        else:
+            _plot_start_s = _time_start_i / float(opto_fs)
+            _plot_stop_s = _time_stop_i / float(opto_fs)
+            save_base = (f"{rep_mouse}_Cell{rep_cell}_{rep_ctype}_"
+                         f"representative_Optopatch_time{_time_tag}")
+            fig = plot_vm_with_stimulus(
+                [_opto_vm_continuous[_time_start_i:_time_stop_i]],
+                [_opto_light_continuous[_time_start_i:_time_stop_i]],
+                fs=opto_fs, time_start_s=_plot_start_s,
+                stimulus_ylabel='Optical stim. (V)',
+                title=(f"{rep_mouse}_{rep_cell}_{rep_ctype} — "
+                       f"Optogenetic response "
+                       f"({_plot_start_s:g}–{_plot_stop_s:g} s)"),
+                stimulus_color='#2b6cb0', save_dir=rep_savedir,
+                save_name_base=save_base, preview=preview_figures, **SAVE_KW)
+            if save_figures:
+                print(f"Saved representative optogenetics figure: {save_base}")
+            plt.close(fig)
 
 
 # =========================================================
@@ -2945,6 +3140,9 @@ wn_vm_onset_ylim = (-4, 10)      # Family B (ΔVm@onset) y-limits
 wn_vm_onset_xlim = (-0.2, 0.5)   # Family B x-limits (s)
 print(f"[WN movement] ANALYSIS_TYPE = {ANALYSIS_TYPE!r}")
 if ANALYSIS_TYPE == 'whitenoise':
+    _wn_qc_spec = input(
+        "Whitenoise QC samples to preview (number or ALL; default 5): "
+    ).strip() or "5"
     if '_passive_movement_analysis' not in dir():
         print("[WN movement] ERROR: run Steps 1-3 first "
               "(the movement helper is defined in the settings step).")
@@ -2956,7 +3154,8 @@ if ANALYSIS_TYPE == 'whitenoise':
                                    mov_ylim=wn_movement_z_ylim,
                                    vm_ylim=wn_vm_onset_ylim,
                                    mov_xlim=wn_movement_z_xlim,
-                                   vm_xlim=wn_vm_onset_xlim)
+                                   vm_xlim=wn_vm_onset_xlim,
+                                   qc_sample_spec=_wn_qc_spec)
 else:
     print("Whitenoise movement section skipped (ANALYSIS_TYPE != 'whitenoise').")
 
@@ -2973,6 +3172,9 @@ ch_vm_onset_ylim = (-4, 10)      # Family B (ΔVm@onset) y-limits
 ch_vm_onset_xlim = (-0.2, 0.5)   # Family B x-limits (s)
 print(f"[Chords movement] ANALYSIS_TYPE = {ANALYSIS_TYPE!r}")
 if ANALYSIS_TYPE == 'chords':
+    _ch_qc_spec = input(
+        "Chords QC samples to preview (number or ALL; default 5): "
+    ).strip() or "5"
     if '_passive_movement_analysis' not in dir():
         print("[Chords movement] ERROR: run Steps 1-3 first "
               "(the movement helper is defined in the settings step).")
@@ -2985,7 +3187,8 @@ if ANALYSIS_TYPE == 'chords':
                                    vm_ylim=ch_vm_onset_ylim,
                                    mov_xlim=ch_movement_z_xlim,
                                    vm_xlim=ch_vm_onset_xlim,
-                                   split_expert_by_go_tone=True)
+                                   split_expert_by_go_tone=True,
+                                   qc_sample_spec=_ch_qc_spec)
 else:
     print("Chords movement section skipped (ANALYSIS_TYPE != 'chords').")
 

@@ -19,13 +19,13 @@ Used for in-vivo Go/NoGo electrophysiology + behavior + tracking analysis
   pull in PyQt5/pyqtgraph at import; missing them breaks `import sippylab_analysis`.
 - Windows; Python 3.x; key deps: `pandas`, `numpy`, `scipy`, `h5py`,
   `matplotlib`, `PyQt5`, `pyqtgraph`. Optional: vendored `pywavesurfer`.
-- Repo root: `C:\ClaudeWorkspace\Individual Folders\Mao-Ting\Code\sippylab_pkg`
+- Repo root: `C:\CodexWorkspace\sippylab_pkg`
   (contains `setup.py`, `run_analysis.py`, the package, and `run_intermediate_structure.py`).
 
 ## Install (editable)
 ```bash
 conda activate ephys_behavior_analysis
-cd "C:\ClaudeWorkspace\Individual Folders\Mao-Ting\Code\sippylab_pkg"
+cd "C:\CodexWorkspace\sippylab_pkg"
 pip install -e .
 ```
 Then `import sippylab_analysis as sla` from anywhere.
@@ -146,6 +146,24 @@ Behavior events from `behavior_df` are drawn on every panel:
 
 ## Lessons learned (do not relearn these the hard way)
 
+### GUI plotting uses Agg plus embedded Qt previews
+`run_gui.py` intentionally forces Matplotlib's non-interactive `Agg` backend so
+figures are not duplicated in native Matplotlib windows. During each cell run,
+`MatplotlibPreviewPatch` intercepts analysis-level `plt.show(...)` calls and
+renders requested previews inside interactive `QtFigureDialog` windows; normal
+SVG/PNG saving still runs through `save_figure_multi(...)` before the preview.
+Preview dialogs must be parented to the active GUI window and explicitly
+raised/activated on Windows. They are persistent **non-modal** windows: never
+call `QDialog.exec_()` for analysis previews, because it was observed to return
+`result=1` immediately without displaying. Instead show one non-modal dialog and
+wait in a dedicated `QEventLoop`; closing it or clicking Next quits the loop, so
+the next figure appears sequentially. Retain the active dialog in
+`_QT_FIGURE_WINDOWS`. Its action buttons must not be Qt defaults.
+Do not call `plt.show()` after `run_cell()` returns: the preview patch is no
+longer active at that point, so `Agg` can only issue a non-interactive-canvas
+warning. Every new analysis must be runnable from the GUI, honor its Save and
+Preview settings, and run/report its associated statistics from the GUI step.
+
 ### Movement-onset QC: pass CAMERA FRAMES, never WaveSurfer samples (2026-07-09)
 `qc_preview_dlc_sweep(..., onset_frames=...)` marks the detected movement onsets on
 the pupil/face/whisker panels so you can check they are labeled correctly (Step 8 =
@@ -157,14 +175,22 @@ DLC tracking overlay.
   `*_spont_ws_indices` (WaveSurfer, post-exclusion) — mixing them silently shifts
   every marker by the per-sweep clock offset (seconds).
 - Use `ws_indices_to_cam_frames(ws, offset=...)` to map the KEPT onsets back, with
-  the **same `offset`** the analysis used (`DLCQCRunner.analyze(..., onset_offset=)`).
-  Section 3.1 passes its `_cam_ws_offset`; the passive helper passes `0.0` because
-  its own detection uses `offset=0.0`.
+  the **same `offset`** the analysis used (`DLCQCRunner.analyze(..., offset=)`).
+  Both Section 3.1 and the passive helper estimate their sweep's offset from
+  paired `Wavesurfer`/`cam0_index` metadata and pass it through every stage.
 - `onset_frames_from_result(res, offset=…)` builds the dict; pupil is split into
   Dilation/Constriction via `directional_pupil_onsets` (the magnitude detector in
   `analyze_dlc_sweep` does not preserve direction).
 - **`DLCQCRunner.analyze` runs the analysis BEFORE the preview** — previewing first
   would have no onsets to mark. Don't "restore" the old order.
+- Pass the per-sweep offset as `offset=` to `DLCQCRunner.analyze`; the runner
+  threads that one value through tone exclusion, returned WaveSurfer indices,
+  and QC marker mapping. Before the 2026-07-10 fix, `onset_offset=` affected only
+  the marker mapping while `analyze_dlc_sweep` silently excluded with offset 0.
+- Passive Whitenoise/Chords movement uses the same rule as GoNoGo: estimate the
+  offset from that sweep's paired `Wavesurfer`/`cam0_index` metadata and thread it
+  through analysis, QC, tone exclusion, returned WS indices, and Vm slicing.
+  Missing paired alignment is a skip/error condition, never an `offset=0` fallback.
 - Kept onsets render filled; rejected ones hollow (they sit inside a shaded window).
 
 ### Representative figures: raw trials + mean, NO SEM band (2026-07-09)
@@ -173,6 +199,31 @@ DLC tracking overlay.
 - `unit='trial'` (REPRESENTATIVE) → that cell's raw trials + their mean, **no SEM**.
   One cell's trial-to-trial spread is not a population estimate, so a SEM band there
   is misleading.
+
+The representative **intrinsic current-step** figure follows a different raw
+acquisition convention: concatenate characterization records in acquisition
+order and plot one continuous black Vm line with the matching continuous current
+injection beneath it. Do not overlay/reset individual 2 s sweeps to time zero.
+Section 4.5 prompts for a current range (`MIN:MAX`, one exact value, or `ALL`)
+and concatenates only qualifying sweeps. GUI Step 13 / Section 4.6 concatenates
+all Optopatch records in acquisition order, reports the available continuous
+duration, and prompts for a time range in seconds (`START:END` or `ALL`). The
+cropped Vm/light plot keeps the requested absolute time on its x-axis. These
+must remain literal `input()` prompts so terminal runs ask interactively and
+`run_gui.py` can expose the same values through `_INPUT_FORMS`.
+
+### Randomized QC preview sampling (2026-07-13)
+GoNoGo Step 6 spontaneous-lick QC, GoNoGo Section 3.1 DLC QC, and the passive
+Whitenoise/Chords movement steps prompt for how many QC samples to preview. A
+blank answer defaults to **5**; a nonnegative integer requests that many; `ALL`
+previews every eligible cell. Build candidates from unique cells with the data
+needed by that QC (Vm + lick traces for Step 6; matching DLC tracking for
+movement), shuffle the complete candidate list, and preview only the selected
+subset. The scientific analysis must still run for every eligible cell. Keep a
+literal `input()` in each QC cell for script mode and the shared
+`"qc samples to preview"` entry in GUI `_INPUT_FORMS`, so GUI users can type the
+same value. Print the randomized selection to the terminal/log for auditable QC
+bookkeeping within that run.
 
 ### Catch trials NEVER anchor a tone-exclusion window (2026-07-09)
 On a catch trial **no sound is played**. So a lick or movement occurring near a

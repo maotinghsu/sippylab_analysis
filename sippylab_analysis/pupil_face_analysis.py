@@ -249,12 +249,14 @@ def analyze_dlc_sweep(df_dlc, sound_ws_indices,
                       pupil_p_thresh=PUPIL_CLOSE_P,
                       pupil_min_open=PUPIL_MIN_OPEN_POINTS,
                       pupil_min_close_frames=PUPIL_CLOSE_MIN_FRAMES,
-                      tone_cam_frames=None):
+                      tone_cam_frames=None, offset=0.0):
     """One-shot analyzer: pupil + face_2 + Whisker_1 for one DLC sweep.
 
     Pass the loaded ``df_dlc`` and the sweep's ``sound_ws_indices`` (same list
-    ``run_analysis.py`` already builds from the Bonsai decode). Returns a dict
-    with everything below; pass-through to plotting/stats from there.
+    ``run_analysis.py`` already builds from the Bonsai decode). ``offset`` is
+    the per-sweep camera-to-WaveSurfer offset in WS samples; it must be used for
+    both tone exclusion and the returned WS onset indices. Returns a dict with
+    everything below; pass-through to plotting/stats from there.
 
     Returns dict with keys:
         pupil_df                  : per-frame diameter + eye_closed + change-Z
@@ -279,13 +281,15 @@ def analyze_dlc_sweep(df_dlc, sound_ws_indices,
         ws_fs=ws_fs, cam_fs=cam_fs, tone_cam_frames=tone_cam_frames)
 
     pupil_onsets, pupil_spont = spontaneous_pupil_events(
-        pupil_df, sound_ws_indices, cam_fs=cam_fs, ws_fs=ws_fs)
+        pupil_df, sound_ws_indices, cam_fs=cam_fs, ws_fs=ws_fs, offset=offset)
 
     face_df, face_onsets, face_spont = spontaneous_movement_events(
-        df_dlc, face_bodypart, sound_ws_indices, cam_fs=cam_fs, ws_fs=ws_fs)
+        df_dlc, face_bodypart, sound_ws_indices, cam_fs=cam_fs, ws_fs=ws_fs,
+        offset=offset)
 
     whisk_df, whisk_onsets, whisk_spont = spontaneous_movement_events(
-        df_dlc, whisker_bodypart, sound_ws_indices, cam_fs=cam_fs, ws_fs=ws_fs)
+        df_dlc, whisker_bodypart, sound_ws_indices, cam_fs=cam_fs, ws_fs=ws_fs,
+        offset=offset)
 
     return {
         'pupil_df': pupil_df,
@@ -299,6 +303,7 @@ def analyze_dlc_sweep(df_dlc, sound_ws_indices,
         'whisker_onset_frames': whisk_onsets,
         'whisker_spont_ws_indices': whisk_spont,
         'sound_ws_indices': list(sound_ws_indices or []),
+        'offset': float(offset),
     }
 
 

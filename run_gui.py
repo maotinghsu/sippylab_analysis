@@ -51,7 +51,7 @@ from PyQt5.QtWidgets import (
     QComboBox, QFileDialog, QInputDialog, QMessageBox, QGroupBox, QScrollArea,
     QSizePolicy, QDialog, QDialogButtonBox, QDockWidget,
 )
-from PyQt5.QtCore import Qt, QByteArray
+from PyQt5.QtCore import Qt, QByteArray, QTimer, QEventLoop
 from PyQt5.QtGui import QFont
 
 try:                                   # embedded preview plots (optional)
@@ -130,14 +130,16 @@ MERGE_CELLS = {
     #   imports/h5 (cell 0) + settings (cell 1) + SECTION 1 build (cell 2), each
     #   with its own Run button. SECTION 3.1 (cell 6) + SECTION 3.2 (cell 7) stay
     #   merged (GoNoGo Steps 7+8). The passive group + movement cells are merged
-    #   the same way (WN 12+14, Chords 13+15) so each passive mode has ONE
+    #   the same way (WN 13+15, Chords 14+16) so each passive mode has ONE
     #   "group + movement" tab like GoNoGo's 3.1+3.2, plus a separate
-    #   representative tab (16 / 17) — parallel to GoNoGo's Section 4.5.
+    #   representative tab (17 / 18). GoNoGo's intrinsic + Optopatch
+    #   representative cells (11+12) share one tab with separate Run buttons.
     "run_analysis.py": [
         [(0, "▶ Run cell"), (1, "▶ Run cell"), (2, "▶ Run cell")],
         [(6, "▶ Run cell"), (7, "▶ Run cell")],
-        [(12, "▶ Run group"), (14, "▶ Run movement")],   # Whitenoise
-        [(13, "▶ Run group"), (15, "▶ Run movement")],   # Chords
+        [(11, "▶ Run intrinsic"), (12, "▶ Run optogenetics")],
+        [(13, "▶ Run group"), (15, "▶ Run movement")],   # Whitenoise
+        [(14, "▶ Run group"), (16, "▶ Run movement")],   # Chords
     ],
 }
 
@@ -151,9 +153,10 @@ MERGE_CELLS = {
 #   0 imports/h5   1 settings   2 SECTION 1 (build; passive-aware) -> MERGED as
 #     "Steps 1-3", shown in EVERY mode.
 #   3 SEC2  4 SEC2.1  5 SEC2.2  6 SEC3.1  7 SEC3.2   (GoNoGo)
-#   8 SEC3(behav) 9 SEC4(intrinsic) 10 intrinsic-N/E 11 SEC4.5(rep intrinsic)
-#   12 WN group  13 Chords group  14 WN movement  15 Chords movement
-#   16 WN representative  17 Chords representative
+#   8 SEC3(behav) 9 SEC4(intrinsic) 10 intrinsic-N/E
+#   11 SEC4.5(rep intrinsic) 12 SEC4.6(rep Optopatch)
+#   13 WN group  14 Chords group  15 WN movement  16 Chords movement
+#   17 WN representative  18 Chords representative
 # `cells` = the full ordered cell list a mode shows (cells 0,1,2 are merged by
 # MERGE_CELLS into one tab). MERGE groups apply only when all their cells are in
 # the mode's list.
@@ -161,15 +164,15 @@ _STEPS_123 = [0, 1, 2]
 ANALYSIS_MODES = {
     "gonogo": {
         "label": "GoNoGo (behavioral)",
-        "cells": _STEPS_123 + [3, 4, 5, 6, 7, 8, 9, 10, 11],
+        "cells": _STEPS_123 + [3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
     },
     "whitenoise": {
         "label": "Whitenoise (passive)",
-        "cells": _STEPS_123 + [12, 14, 16],
+        "cells": _STEPS_123 + [13, 15, 17],
     },
     "chords": {
         "label": "Chords (passive)",
-        "cells": _STEPS_123 + [13, 15, 17],
+        "cells": _STEPS_123 + [14, 16, 18],
     },
 }
 ANALYSIS_MODE_ORDER = ["gonogo", "whitenoise", "chords"]
@@ -574,15 +577,14 @@ _QT_FIGURE_WINDOWS = []
 
 
 class QtFigureDialog(QDialog):
-    """Modal Qt dialog embedding a LIVE, interactive matplotlib figure.
+    """Sequential Qt window embedding a LIVE, interactive matplotlib figure.
 
     The actual matplotlib ``Figure`` is embedded via ``FigureCanvasQTAgg`` with a
     ``NavigationToolbar2QT``, so the preview is fully interactive — pan, zoom-to-
     rectangle, home/back/forward, and the toolbar's own save button — inside the
-    Qt dialog (no separate matplotlib backend window). Shown with ``exec_()`` so
-    it BLOCKS (responsively) until closed: figures preview one at a time and the
-    next only appears after the current is dismissed. "Next figure ▶" (and the
-    close box / Esc) advances; "Skip remaining" cancels previews for this run.
+    Qt dialog (no separate matplotlib backend window). A dedicated Qt event
+    loop keeps the main GUI responsive while pausing analysis until this window
+    closes. "Next figure ▶" advances; "Skip remaining" cancels later previews.
 
     The dialog does NOT own the figure: the caller keeps it alive during
     ``exec_()`` and the plotting code's ``plt.close(fig)`` frees it afterward, so
@@ -594,7 +596,11 @@ class QtFigureDialog(QDialog):
     def __init__(self, fig, title="Figure", parent=None):
         super().__init__(parent)
         self.setWindowTitle(title)
-        self.setModal(True)
+        self.setModal(False)
+        # On Windows an unowned modal dialog can open behind the main GUI. Keep
+        # previews above their owner so a running analysis never appears hung
+        # while waiting for an invisible dialog to close.
+        self.setWindowFlag(Qt.WindowStaysOnTopHint, True)
         from matplotlib.backends.backend_qt5agg import (
             FigureCanvasQTAgg, NavigationToolbar2QT)
         self._fig = fig
@@ -607,14 +613,27 @@ class QtFigureDialog(QDialog):
 
         row = QHBoxLayout()
         row.addStretch(1)
-        skip = QPushButton("Skip remaining")
-        skip.clicked.connect(self._skip)
-        row.addWidget(skip)
-        nxt = QPushButton("Next figure ▶")
-        nxt.setDefault(True)
-        nxt.clicked.connect(self.accept)
-        row.addWidget(nxt)
+        self._skip_button = QPushButton("Skip remaining")
+        self._skip_button.setAutoDefault(False)
+        self._skip_button.clicked.connect(self._skip)
+        row.addWidget(self._skip_button)
+        self._next_button = QPushButton("Next figure ▶")
+        # Never make this the dialog default: the key/mouse event that launched
+        # the analysis step can otherwise carry into the nested modal event loop
+        # and accept the preview before Windows paints it.
+        self._next_button.setAutoDefault(False)
+        self._next_button.setDefault(False)
+        self._next_button.clicked.connect(self._next)
+        row.addWidget(self._next_button)
         v.addLayout(row)
+
+        # Ignore accidental accept events during the opening transition. The
+        # buttons become available once the dialog has had time to paint.
+        self._can_close = False
+        self._skip_button.setEnabled(False)
+        self._next_button.setEnabled(False)
+        self._allow_accept = False
+        QTimer.singleShot(750, self._enable_actions)
 
         # Size to the figure's rendered size (bounded), plus toolbar/buttons.
         try:
@@ -635,10 +654,34 @@ class QtFigureDialog(QDialog):
             pass
 
     def _skip(self):
+        if not self._can_close:
+            return
         QtFigureDialog._skip_rest = True
-        self.accept()
+        self._allow_accept = True
+        self.done(QDialog.Accepted)
+
+    def _next(self):
+        if self._can_close:
+            self._allow_accept = True
+            self.done(QDialog.Accepted)
+
+    def _enable_actions(self):
+        self._can_close = True
+        self._skip_button.setEnabled(True)
+        self._next_button.setEnabled(True)
+        self._canvas.setFocus(Qt.OtherFocusReason)
+
+    def accept(self):
+        """Ignore generic Qt acceptance; only our explicit buttons may close."""
+        return
 
     def done(self, r):
+        # QDialog/default-button/key propagation can call accept()/done(1)
+        # without a visible user action. Never allow that path to close a
+        # preview. _next() and _skip() set the one-shot authorization first.
+        if r == QDialog.Accepted and not self._allow_accept:
+            return
+        self._allow_accept = False
         self._detach()
         super().done(r)
 
@@ -662,11 +705,10 @@ class MatplotlibPreviewPatch:
     doesn't display. For the duration of a cell run, when ``preview_figures`` is
     truthy this patch replaces ``plt.show`` so that instead of matplotlib drawing
     its own window, it embeds the LIVE figure in an interactive
-    :class:`QtFigureDialog` (pan/zoom toolbar) shown modally — one figure at a
-    time, blocking until closed. The dialog detaches the canvas on close, so the
-    plotting code's ``plt.close(fig)`` right after safely frees the figure (no
-    leak). Saving is untouched (it already ran in ``save_figure_multi`` before
-    ``plt.show``).
+    :class:`QtFigureDialog` (pan/zoom toolbar) shown one at a time. A local
+    :class:`QEventLoop` pauses the analysis while leaving the main GUI responsive;
+    closing the window or clicking Next releases that loop, then the next
+    analysis-level ``plt.show`` creates the next preview. Saving is untouched.
 
     When preview is off, ``plt.show`` is a harmless no-op (headless) and
     ``plt.close`` is normal.
@@ -692,15 +734,33 @@ class MatplotlibPreviewPatch:
                     return
                 title = (fig._suptitle.get_text() if fig._suptitle
                          else f"Figure {fig.number}")
-                # Embed the LIVE figure so the preview is interactive (pan/zoom).
-                dlg = QtFigureDialog(fig, title=title or "Figure")
+                # Own the preview by the active GUI window. An unparented modal
+                # QDialog can be placed behind the main window on Windows even
+                # though exec_() starts its event loop successfully.
+                parent = QApplication.activeWindow()
+                if parent is None:
+                    parent = next(
+                        (w for w in QApplication.topLevelWidgets()
+                         if isinstance(w, MainWindow) and w.isVisible()), None)
+                dlg = QtFigureDialog(fig, title=title or "Figure", parent=parent)
+                wait_loop = QEventLoop()
                 _QT_FIGURE_WINDOWS.append(dlg)
-                log(f"[preview] figure: {title!r} (interactive; close to continue)")
-                dlg.exec_()                  # BLOCK until closed -> sequential
-                try:
-                    _QT_FIGURE_WINDOWS.remove(dlg)
-                except ValueError:
-                    pass
+                def _finished(result, _dlg=dlg, _title=title):
+                    try:
+                        _QT_FIGURE_WINDOWS.remove(_dlg)
+                    except ValueError:
+                        pass
+                    log(f"[preview] closed: {_title!r} (result={result})")
+                    wait_loop.quit()
+                dlg.finished.connect(_finished)
+                dlg.show()
+                dlg.raise_()
+                dlg.activateWindow()
+                QApplication.processEvents()
+                log(f"[preview] shown: {title!r} "
+                    "(interactive; close or click Next for the next figure)")
+                if dlg.isVisible():
+                    wait_loop.exec_()
             except Exception as _e:          # never let preview break a run
                 log(f"[preview] Qt preview failed ({_e})")
 
@@ -1196,14 +1256,14 @@ _ANALYSIS_PARAM_OWNER = {
     "passive_stim_dur_sec": 1, "passive_xlim": 1, "passive_ylim": 1,
     "passive_heatmap_vlim": 1,
     "DLC_GOODTRACK_ROOT": 1,
-    # cell 14 = WN movement step; cell 15 = Chords movement step
-    "wn_movement_onset_z": 14, "wn_movement_z_ylim": 14, "wn_vm_onset_ylim": 14,
-    "wn_movement_z_xlim": 14, "wn_vm_onset_xlim": 14,
-    "ch_movement_onset_z": 15, "ch_movement_z_ylim": 15, "ch_vm_onset_ylim": 15,
-    "ch_movement_z_xlim": 15, "ch_vm_onset_xlim": 15,
-    # cell 16 = WN representative step; cell 17 = Chords representative step
-    "wn_rep_mouse": 16, "wn_rep_cell": 16, "wn_rep_ctype": 16,
-    "ch_rep_mouse": 17, "ch_rep_cell": 17, "ch_rep_ctype": 17,
+    # cell 15 = WN movement step; cell 16 = Chords movement step
+    "wn_movement_onset_z": 15, "wn_movement_z_ylim": 15, "wn_vm_onset_ylim": 15,
+    "wn_movement_z_xlim": 15, "wn_vm_onset_xlim": 15,
+    "ch_movement_onset_z": 16, "ch_movement_z_ylim": 16, "ch_vm_onset_ylim": 16,
+    "ch_movement_z_xlim": 16, "ch_vm_onset_xlim": 16,
+    # cell 17 = WN representative step; cell 18 = Chords representative step
+    "wn_rep_mouse": 17, "wn_rep_cell": 17, "wn_rep_ctype": 17,
+    "ch_rep_mouse": 18, "ch_rep_cell": 18, "ch_rep_ctype": 18,
     # cell 4 = SECTION 2.1
     "firstlick_xlim": 4, "FIRSTLICK_WINDOW": 4, "FIRSTLICK_EXCLUDE_PRE_SEC": 4,
     "FIRSTLICK_LICK_DEBOUNCE_SEC": 4, "vm_onset_ylim": 4,
@@ -1227,6 +1287,12 @@ _INPUT_FORMS = {
     "svg?": ("Save SVG?", "yesno", "NO"),
     "png?": ("Save PNG?", "yesno", "NO"),
     "preview figures": ("Preview figures?", "yesno", "NO"),
+    "qc samples to preview": (
+        "QC samples to preview (number or ALL)", "text", "5"),
+    "current injection range to plot": (
+        "Current injection range (pA; MIN:MAX or ALL)", "text", "ALL"),
+    "optopatch time range to plot": (
+        "Optopatch time range (seconds; START:END or ALL)", "text", "ALL"),
     "cell type(s) to analyze": ("Cell type(s) (e.g. D1,D2 or ALL)", "text", "ALL"),
     "bandpass filter the lfp": ("Bandpass filter LFP?", "yesno", "NO"),
     "low-cut frequency": ("LFP low-cut (Hz)", "text", "4"),
@@ -1579,10 +1645,10 @@ class CellTab(QWidget):
     def _wants_exclusion_dock(self):
         """Show the excluded-mice/cells dock on the analysis steps that build a
         dataset: GoNoGo Sections 2-3.2 (cells 3-7) and the passive Whitenoise/
-        Chords group + movement + representative cells (12-17). All of them call
+        Chords group + movement + representative cells (13-18). All of them call
         apply_exclusions(), so EXCLUDE_MICE/EXCLUDE_CELLS entered here take effect."""
         return (os.path.basename(self.runner.path) == "run_analysis.py"
-                and self.cell.index in (3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 17))
+                and self.cell.index in (3, 4, 5, 6, 7, 13, 14, 15, 16, 17, 18))
 
     def _is_section3_cell(self):
         """Section 3.1/3.2 cells (drive SECTION3_/SECTION32_EXCLUDE_MICE too)."""
@@ -1788,11 +1854,12 @@ class CellTab(QWidget):
         if ok:
             self._apply_params_to_ns()
             self._save_step_params()
-        # keep matplotlib windows interactive without blocking the GUI loop
-        try:
-            plt.show(block=False)
-        except Exception:
-            pass
+        # Matplotlib uses the non-interactive Agg backend in this process.
+        # Requested previews were already shown by MatplotlibPreviewPatch as
+        # embedded Qt dialogs during run_cell(); calling plt.show() here would
+        # only emit "FigureCanvasAgg is non-interactive" and cannot display
+        # anything. Let Qt process any pending repaint/status events instead.
+        QApplication.processEvents()
 
         if ok:
             self.status.setText("● ok")

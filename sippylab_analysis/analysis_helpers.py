@@ -8,6 +8,7 @@ reused and unit-tested independently of any figure code.
 """
 import ast
 import os
+import re
 import numpy as np
 from scipy.stats import mannwhitneyu, sem
 
@@ -126,6 +127,140 @@ def safe_array_list(x):
         elif x.ndim == 1 and len(x) > 0:
             return [x]
     return []
+
+
+def paired_trace_segments(vm_raw, stimulus_raw, segment_samples=None):
+    """Return synchronized 1-D Vm/stimulus segments from stored row arrays.
+
+    Master-dataset rows may hold one flat concatenated recording or a nested
+    list of sweeps. ``segment_samples`` splits flat recordings into acquisition
+    sweeps (used for the 2 s characterization protocol).
+    """
+    vm_nested = (isinstance(vm_raw, (list, tuple)) and len(vm_raw) > 0
+                 and isinstance(vm_raw[0], (list, tuple, np.ndarray)))
+    stim_nested = (isinstance(stimulus_raw, (list, tuple))
+                   and len(stimulus_raw) > 0
+                   and isinstance(stimulus_raw[0],
+                                  (list, tuple, np.ndarray)))
+    if vm_nested and stim_nested:
+        raw_pairs = zip(vm_raw, stimulus_raw)
+    else:
+        raw_pairs = [(vm_raw, stimulus_raw)]
+
+    pairs = []
+    for vm, stimulus in raw_pairs:
+        if vm is None or stimulus is None:
+            continue
+        vm = np.asarray(vm, dtype=float).ravel()
+        stimulus = np.asarray(stimulus, dtype=float).ravel()
+        n = min(len(vm), len(stimulus))
+        if n == 0:
+            continue
+        if segment_samples is None:
+            pairs.append((vm[:n], stimulus[:n]))
+            continue
+        width = int(segment_samples)
+        if width <= 0:
+            raise ValueError('segment_samples must be positive')
+        for start in range(0, n - width + 1, width):
+            pairs.append((vm[start:start + width],
+                          stimulus[start:start + width]))
+    return pairs
+
+
+def parse_numeric_range(text):
+    """Parse ``min:max``/``min,max``/``min to max``; ``ALL`` returns None."""
+    raw = '' if text is None else str(text).strip()
+    if not raw or raw.upper() in {'ALL', '*'}:
+        return None
+    raw = raw.replace('\N{MINUS SIGN}', '-').replace('\N{EN DASH}', '-')
+    parts = re.split(r'\s*(?::|,|\bto\b)\s*', raw,
+                     flags=re.IGNORECASE)
+    try:
+        values = [float(p) for p in parts if p != '']
+    except ValueError as exc:
+        raise ValueError(
+            f"invalid numeric range {text!r}; use MIN:MAX or ALL") from exc
+    if len(values) == 1:
+        return values[0], values[0]
+    if len(values) != 2:
+        raise ValueError(
+            f"invalid numeric range {text!r}; use MIN:MAX or ALL")
+    return min(values), max(values)
+
+
+def parse_integer_selection(text, available):
+    """Select available integer IDs using ``1,3-5`` syntax; ``ALL`` keeps all."""
+    available = [int(v) for v in available]
+    raw = '' if text is None else str(text).strip()
+    if not raw or raw.upper() in {'ALL', '*'}:
+        return list(available)
+    requested = set()
+    for token in re.split(r'[\s,]+', raw):
+        if not token:
+            continue
+        match = re.fullmatch(r'(\d+)\s*-\s*(\d+)', token)
+        if match:
+            start, stop = map(int, match.groups())
+            lo, hi = min(start, stop), max(start, stop)
+            requested.update(range(lo, hi + 1))
+        elif token.isdigit():
+            requested.add(int(token))
+        else:
+            raise ValueError(
+                f"invalid sweep selection {text!r}; use 1,3-5 or ALL")
+    if not requested:
+        raise ValueError(
+            f"invalid sweep selection {text!r}; use 1,3-5 or ALL")
+    missing = sorted(requested.difference(available))
+    if missing:
+        raise ValueError(
+            f"requested sweep(s) {missing} not available; available={available}")
+    return [value for value in available if value in requested]
+
+
+def current_step_pA(current_trace):
+    """Infer the injected step level in pA from a baseline-plus-step trace."""
+    current = np.asarray(current_trace, dtype=float).ravel()
+    finite = current[np.isfinite(current)]
+    if finite.size == 0:
+        return np.nan
+    active = finite[np.abs(finite) > 1e-15]
+    level = float(np.median(active)) if active.size else 0.0
+    # Historical rows store pA directly; tolerate SI-ampere rows as well.
+    return level * 1e12 if 0 < abs(level) < 1e-6 else level
+
+
+def parse_qc_sample_count(text, default=5):
+    """Parse a QC sample count; return ``None`` for ``ALL``."""
+    raw = '' if text is None else str(text).strip()
+    if not raw:
+        return int(default)
+    if raw.upper() in {'ALL', '*'}:
+        return None
+    try:
+        count = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"invalid QC sample count {text!r}; use a nonnegative integer or ALL"
+        ) from exc
+    if count < 0:
+        raise ValueError("QC sample count must be nonnegative or ALL")
+    return count
+
+
+def randomized_qc_subset(items, sample_count='5', default=5, rng=None):
+    """Shuffle all QC candidates and return the requested number (or all)."""
+    items = list(items)
+    if not items:
+        return []
+    count = parse_qc_sample_count(sample_count, default=default)
+    rng = np.random.default_rng() if rng is None else rng
+    order = rng.permutation(len(items))
+    shuffled = [items[int(i)] for i in order]
+    if count is None or count >= len(shuffled):
+        return shuffled
+    return shuffled[:count]
 
 
 def save_figure_multi(fig, save_dir, save_name_base,
