@@ -164,6 +164,12 @@ longer active at that point, so `Agg` can only issue a non-interactive-canvas
 warning. Every new analysis must be runnable from the GUI, honor its Save and
 Preview settings, and run/report its associated statistics from the GUI step.
 
+Every analysis figure must save through `save_figure_multi(...)`. The saver
+wraps axes titles/suptitles to the available panel width and exports both SVG and
+PNG with `bbox_inches='tight'` plus padding, preventing long titles or other
+outside-axis artists from being clipped. Any unavoidable legacy direct save must
+use the same tight bounding-box and padding convention.
+
 ### Movement-onset QC: pass CAMERA FRAMES, never WaveSurfer samples (2026-07-09)
 `qc_preview_dlc_sweep(..., onset_frames=...)` marks the detected movement onsets on
 the pupil/face/whisker panels so you can check they are labeled correctly (Step 8 =

@@ -9,6 +9,7 @@ reused and unit-tested independently of any figure code.
 import ast
 import os
 import re
+import textwrap
 import numpy as np
 from scipy.stats import mannwhitneyu, sem
 
@@ -263,20 +264,53 @@ def randomized_qc_subset(items, sample_count='5', default=5, rng=None):
     return shuffled[:count]
 
 
+def _wrap_figure_titles(fig, chars_per_inch=11, min_chars=24):
+    """Wrap axes/suptitles to their available width before figure export."""
+    fig_width = max(float(fig.get_figwidth()), 1.0)
+
+    def _wrapped(text, width):
+        if not text:
+            return text
+        return '\n'.join(
+            textwrap.fill(line, width=width, break_long_words=False,
+                          break_on_hyphens=False)
+            for line in str(text).splitlines())
+
+    for ax in fig.axes:
+        # Axes positions are fractions of the full figure width. Wrapping titles
+        # to each panel's width keeps long group/comparison labels inside panels.
+        width = max(min_chars, int(fig_width * ax.get_position().width
+                                   * chars_per_inch))
+        for loc in ('left', 'center', 'right'):
+            title = ax.get_title(loc=loc)
+            if title:
+                ax.set_title(_wrapped(title, width), loc=loc)
+
+    if fig._suptitle is not None:
+        width = max(min_chars, int(fig_width * chars_per_inch))
+        fig._suptitle.set_text(_wrapped(fig._suptitle.get_text(), width))
+
+
 def save_figure_multi(fig, save_dir, save_name_base,
                       save_figures=True, save_svg=True, save_png=True,
-                      png_dpi=300):
-    """Save a figure as SVG and/or PNG with sensible defaults."""
+                      png_dpi=300, title_pad_inches=0.2):
+    """Save SVG/PNG without clipping titles or other outside-axis artists."""
     if not save_figures or save_dir is None or save_name_base is None:
         return
+    _wrap_figure_titles(fig)
+    export_kw = {
+        'bbox_inches': 'tight',
+        'pad_inches': float(title_pad_inches),
+    }
     if save_svg:
         fig.savefig(os.path.join(save_dir, f"{save_name_base}.svg"),
-                    format='svg', transparent=True, dpi=png_dpi)   # <-- add dpi
+                    format='svg', transparent=True, dpi=png_dpi,
+                    **export_kw)
     if save_png:
         # White background (not transparent) so the saved PNG isn't see-through.
         fig.savefig(os.path.join(save_dir, f"{save_name_base}.png"),
                     format='png', dpi=png_dpi, transparent=False,
-                    facecolor='white', edgecolor='none')
+                    facecolor='white', edgecolor='none', **export_kw)
 
 
 # =========================================================

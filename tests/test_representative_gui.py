@@ -14,6 +14,7 @@ import sippylab_analysis.pupil_face_qc as pupil_face_qc
 from sippylab_analysis.analysis_helpers import (
     paired_trace_segments, parse_numeric_range, parse_integer_selection,
     current_step_pA, parse_qc_sample_count, randomized_qc_subset,
+    save_figure_multi,
 )
 from sippylab_analysis.analysis_plotting import plot_vm_with_stimulus
 
@@ -122,6 +123,29 @@ def test_representative_vm_plot_preserves_cropped_absolute_time():
                                np.arange(10) / 10 + 5.0)
     np.testing.assert_allclose(fig.axes[1].lines[0].get_xdata(),
                                np.arange(10) / 10 + 5.0)
+    plt.close(fig)
+
+
+def test_saved_figures_wrap_long_titles_and_use_padded_tight_bounds(
+        tmp_path, monkeypatch):
+    fig, ax = plt.subplots(figsize=(3, 2))
+    long_title = ('A deliberately long representative neuronal figure title '
+                  'that must remain inside the exported image')
+    ax.set_title(long_title)
+    calls = []
+
+    def record_save(path, **kwargs):
+        calls.append((path, kwargs))
+
+    monkeypatch.setattr(fig, 'savefig', record_save)
+    save_figure_multi(
+        fig, str(tmp_path), 'long_title', save_figures=True,
+        save_svg=True, save_png=True)
+
+    assert '\n' in ax.get_title()
+    assert len(calls) == 2
+    assert all(kwargs['bbox_inches'] == 'tight' for _, kwargs in calls)
+    assert all(kwargs['pad_inches'] == 0.2 for _, kwargs in calls)
     plt.close(fig)
 
 
