@@ -372,9 +372,12 @@ the real gain is `config.LFP_GAIN = 100` (`V*100000/10` == `V*1e6/100`).
   likelihood is preserved). The eye-closed detector here re-derives `eye_closed`
   from likelihood inside this package, so it's robust even if a caller passes
   a file from a different cleaning pipeline.
-- For tone-aligned epochs we leave `eye_closed` frames as NaN inside the
-  epoch — better than dropping the trial. `np.nanmean`/`nanstd` across trials
-  ignore blinks naturally.
+- For tone/stimulus-aligned epochs in **GoNoGo, Whitenoise, and Chords**, we
+  leave `eye_closed` frames as NaN inside the epoch — better than dropping the
+  whole trial. `np.nanmean`/`nanstd` across trials ignore blinks naturally. If
+  the complete pre-stimulus baseline is closed/NaN, that epoch is dropped
+  because it cannot be baseline-corrected. Apply this rule before passive
+  per-level trial/cell averaging as well as in GoNoGo outcome slicing.
 
 ### Bonsai compatibility
 - `align_gostate_behavior` handles **both** old (`Id/ElapsedTime/Trial`, `CatchTrial`)

@@ -592,6 +592,19 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
                 if _mdf is None or _col not in _mdf.columns:
                     continue
                 _trace = _mdf[_col].to_numpy(dtype=float)
+                # Match the GoNoGo tone-aligned pupil path: closed-eye samples
+                # are missing observations, not zero pupil change. Mask them
+                # before baseline subtraction so neither the baseline nor the
+                # across-trial/cell mean is biased toward zero. Whisker/face
+                # have no eye-closure mask and are left unchanged.
+                if _sig == 'Pupil' and 'eye_closed' in _mdf.columns:
+                    _closed = _mdf['eye_closed'].to_numpy(dtype=bool)
+                    if len(_closed) != len(_trace):
+                        raise ValueError(
+                            f"{sweep_type} pupil eye_closed length "
+                            f"{len(_closed)} != trace length {len(_trace)}")
+                    _trace = _trace.copy()
+                    _trace[_closed] = np.nan
                 # Camera-clock trace: prefer each event's aligned cam0 frame. If
                 # one row lacks it, invert the sweep's measured offset; never use
                 # the zero-origin ws/ratio conversion. Slice ±window in frames.
@@ -609,7 +622,12 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
                     if _f0 < 0 or _f1 > len(_trace):
                         continue
                     _seg = _trace[_f0:_f1]
-                    _base = np.nanmean(_seg[:int(_mov_baseline * CAM0_FS)])
+                    _base_seg = _seg[:int(_mov_baseline * CAM0_FS)]
+                    # Same as signal_epochs_by_outcome (GoNoGo): an epoch with
+                    # no open-eye baseline cannot be baseline-corrected.
+                    if not np.isfinite(_base_seg).any():
+                        continue
+                    _base = np.nanmean(_base_seg)
                     _by_level[_lbl].append(_seg - _base)
                 for _lbl in level_labels:
                     # min_trials: a cell contributes to a level only with enough

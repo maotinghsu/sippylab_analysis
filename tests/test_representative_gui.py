@@ -1,6 +1,8 @@
 import os
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
+from pathlib import Path
+
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
@@ -173,6 +175,19 @@ def test_gui_exposes_random_qc_sample_count_for_all_three_modes():
     assert 'Chords QC samples to preview' in cells[16].source
     assert run_gui._INPUT_FORMS['qc samples to preview'] == (
         'QC samples to preview (number or ALL)', 'text', '5')
+
+
+def test_passive_pupil_epochs_nan_mask_closed_eye_frames():
+    """Whitenoise/Chords must match GoNoGo blink handling before averaging."""
+    source = Path(run_gui.__file__).with_name(
+        'run_analysis.py').read_text(encoding='utf-8')
+    passive_start = source.index('def _passive_movement_analysis(')
+    passive_end = source.index('\n# =========================================================', passive_start)
+    passive_source = source[passive_start:passive_end]
+
+    assert "if _sig == 'Pupil' and 'eye_closed' in _mdf.columns" in passive_source
+    assert '_trace[_closed] = np.nan' in passive_source
+    assert 'if not np.isfinite(_base_seg).any()' in passive_source
 
 
 def test_matplotlib_preview_waits_for_explicit_next():
