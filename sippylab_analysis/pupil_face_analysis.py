@@ -543,9 +543,15 @@ def vm_around_onsets(vm_array, onset_ws_indices,
           * if None, fall back to subtracting each epoch's OWN whole-epoch mean.
 
     Returns a list of 1-D Vm arrays (length pre + post + 1), skipping any onset
-    whose window runs off either end of the recording.
+    whose window runs off either end of the recording. Missing HDF signals may
+    arrive as scalar NaN values; invalid/non-1-D traces return an empty list.
     """
-    vm = np.asarray(vm_array, dtype=float)
+    try:
+        vm = np.asarray(vm_array, dtype=float)
+    except (TypeError, ValueError):
+        return []
+    if vm.ndim != 1 or vm.size == 0 or not np.isfinite(vm).any():
+        return []
     pre = int(baseline_sec * ws_fs)
     post = int(record_sec * ws_fs)
     # Pre-event baseline window, expressed as sample offsets into each clip.

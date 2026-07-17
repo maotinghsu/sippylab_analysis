@@ -440,6 +440,7 @@ def process_and_append_sweeps(file_data, dataset, sweep_counter, cur_ini, sample
         'Group': metadata.get('Group'),
         'Date': metadata.get('Date'),
         'Brain_Region': metadata.get('Brain_Region'),
+        'Brain_Region_Schema': metadata.get('Brain_Region_Schema'),
         'Cell_counter': metadata.get('Cell_counter'),
         'Cell_type':metadata.get('Cell_type'),
         'Treatment': metadata.get('Treatment'),

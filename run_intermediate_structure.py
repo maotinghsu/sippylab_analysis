@@ -30,6 +30,9 @@ from sippylab_analysis.behavior_alignment import align_gostate_behavior
 from sippylab_analysis.interactive_preview import (intrinsic_plotting_preview,
                                                    intrinsic_qc_preview, Behavior_ephys_preview)
 from sippylab_analysis.bonsai_convert import convert_bonsai_session
+from sippylab_analysis.analysis_helpers import (
+    BRAIN_REGION_PAIR_SCHEMA, canonical_brain_region,
+    make_brain_region_pair, update_retained_lfp_region)
 # --- Tunable analysis parameters ---
 import argparse
 parser = argparse.ArgumentParser()
@@ -54,6 +57,18 @@ def _ws_order(path):
     cell = int(parts[1])
     sweep = int(os.path.splitext(parts[2])[0].split('-')[0])
     return (cell, sweep)
+
+
+def _prompt_brain_region(label, default=None):
+    """Ask for one required canonical brain-region value in script mode."""
+    default = canonical_brain_region(default)
+    default_text = f" (default {default})" if default else ""
+    while True:
+        raw = input(f"{label}{default_text}: ").strip()
+        region = canonical_brain_region(raw or default)
+        if region is not None:
+            return region
+        print("Brain region is required; please type a region name.")
 
 
 def check_camera_frame_rate(cam_df, expected_hz, label, tol_frac=0.05):
@@ -109,8 +124,12 @@ m_name = generalinfo['Mouse Name'][0]
 m_DOB = str(generalinfo['DOB'][0].date())
 m_strain = generalinfo['Strain'][0].split('x')
 m_genotype = generalinfo['Genotype'][0].split(';')
-brain_regions_list = generalinfo['Brain Region'].dropna().astype(str).to_list()
+brain_regions_list = [canonical_brain_region(x) for x in
+                      generalinfo['Brain Region'].dropna().astype(str).to_list()]
+brain_regions_list = [x for x in brain_regions_list if x is not None]
 brain_region = ", ".join(brain_regions_list)
+whole_region_default = brain_regions_list[0] if brain_regions_list else None
+lfp_region_default = brain_regions_list[1] if len(brain_regions_list) > 1 else None
 treatment = generalinfo['Treatment'][0]
 m_sex = generalinfo['Sex'][0]
 group = generalinfo['Group'][0]
@@ -118,7 +137,7 @@ group = generalinfo['Group'][0]
 admin = generalinfo['Administration'][0]
 dose = generalinfo['Dose (mg/kg)'][0]
 key_list = ['Mouse_ID','Mouse_DOB', 'Mouse_Strain','Mouse_Genotype','Mouse_sex','Group',
-            'Date','Brain_Region','Cell_counter','Cell_type','Treatment','Administration','Dose',
+            'Date','Brain_Region','Brain_Region_Schema','Cell_counter','Cell_type','Treatment','Administration','Dose',
             'Sweep_counter', 'Sweep_type', 'Sweep_ws_sampling_rate','Sweep_ws_Currentinjection','Sweep_ws_Optical_stimulation',
             'Sweep_ws_Vm', 'Sweep_ws_LFP','Sweep_ws_licks', 'Sweep_ws_Syringe','Rheobase_pA','AP_1_2_width_ms','Resting_Membrane_Potential_mV',
                           'Membrane_Resistance_MΩ','F-I_curve','AP_peak_mV','AP_threshold_mV','Amplitude_mV',
@@ -151,6 +170,7 @@ ans = []
 c_type = []
 h_value = []
 r_step = []   # NEW: chosen current step (pA) for membrane resistance per cell
+whole_regions = []  # one accepted Whole-cell region, aligned with accepted_keys
 for index, file_group in enumerate(list(grouped_files.keys())):
     filelist = grouped_files[file_group]
     if len(filelist) == 2:
@@ -166,7 +186,9 @@ for index, file_group in enumerate(list(grouped_files.keys())):
         file1data = wsdata_reader(file1, vm_to_mV=vm1)
         file2data = wsdata_reader(file2, vm_to_mV=vm2)
         data_merged = np.concatenate((file1data,file2data))
-        user_ans, cell_type, height_value = intrinsic_plotting_preview(data_merged, sample_rate)
+        user_ans, cell_type, height_value = intrinsic_plotting_preview(
+            data_merged, sample_rate, cell_id=len(c_type) + 1,
+            brain_region_default=whole_region_default)
         if user_ans == 'YES':
             c_type.append(cell_type)
             h_value.append(height_value)
@@ -181,6 +203,10 @@ for index, file_group in enumerate(list(grouped_files.keys())):
                 print("Invalid entry, defaulting to -200 pA.")
                 chosen_step = -200
             r_step.append(chosen_step)
+            stored_cell = len(c_type)
+            whole_regions.append(_prompt_brain_region(
+                f"Cell {stored_cell}: Whole-cell brain region",
+                whole_region_default))
             print(f'Cell {cell} will be included into dataset.')
         else:
             del grouped_files[file_group]
@@ -192,7 +218,9 @@ for index, file_group in enumerate(list(grouped_files.keys())):
         vm1 = ws_channel_factors(file1)['vm_to_mV']   # before header is dropped
         del file1['header']
         data_merged = wsdata_reader(file1, vm_to_mV=vm1)
-        user_ans, cell_type, height_value = intrinsic_plotting_preview(data_merged, sample_rate)
+        user_ans, cell_type, height_value = intrinsic_plotting_preview(
+            data_merged, sample_rate, cell_id=len(c_type) + 1,
+            brain_region_default=whole_region_default)
         if user_ans == 'YES':
             c_type.append(cell_type)
             h_value.append(height_value)
@@ -206,6 +234,10 @@ for index, file_group in enumerate(list(grouped_files.keys())):
                 print("Invalid entry, defaulting to -200 pA.")
                 chosen_step = -200
             r_step.append(chosen_step)
+            stored_cell = len(c_type)
+            whole_regions.append(_prompt_brain_region(
+                f"Cell {stored_cell}: Whole-cell brain region",
+                whole_region_default))
             print(f'Cell {cell} will be included into dataset.')
         else:
             del grouped_files[file_group]
@@ -219,7 +251,16 @@ accepted_keys = list(grouped_files.keys())
 # Sanity check: all four collectors must be the same length
 print(f"Pre-check complete: "
       f"{len(c_type)} cell_types, {len(h_value)} heights, "
-      f"{len(r_step)} r_steps, {len(accepted_keys)} accepted files")
+      f"{len(r_step)} r_steps, {len(whole_regions)} Whole-cell regions, "
+      f"{len(accepted_keys)} accepted files")
+if not (len(c_type) == len(h_value) == len(r_step) ==
+        len(whole_regions) == len(accepted_keys)):
+    raise RuntimeError("Pre-check collectors are out of sync; refusing to assign "
+                       "cell metadata")
+whole_region_by_cell = {
+    index + 1: whole_regions[index] for index in range(len(accepted_keys))}
+raw_cell_to_stored_cell = {
+    str(raw_id): index + 1 for index, raw_id in enumerate(accepted_keys)}
 
 #%% Read ws file - Characterization
 base_period = 0.5
@@ -251,7 +292,8 @@ for index, file_group in enumerate(accepted_keys):
             'Mouse_sex': m_sex,
             'Group': group,
             'Date': date,
-            'Brain_Region': [brain_regions_list[0]],
+            'Brain_Region': make_brain_region_pair(whole_regions[index], None),
+            'Brain_Region_Schema': BRAIN_REGION_PAIR_SCHEMA,
             'Cell_counter': cell,
             'Cell_type':c_type[index],
             'Treatment': treatment,
@@ -361,7 +403,8 @@ for index, file_group in enumerate(accepted_keys):
             'Mouse_sex': m_sex,
             'Group': group,
             'Date': date,
-            'Brain_Region': [brain_regions_list[0]],
+            'Brain_Region': make_brain_region_pair(whole_regions[index], None),
+            'Brain_Region_Schema': BRAIN_REGION_PAIR_SCHEMA,
             'Cell_counter': cell,
             'Cell_type':c_type[index],
             'Treatment': treatment,
@@ -508,7 +551,9 @@ for index, file_group in enumerate(accepted_keys):
             'Mouse_sex': m_sex,
             'Group': group,
             'Date': date,
-            'Brain_Region': [brain_regions_list[0]],
+            'Brain_Region': make_brain_region_pair(
+                whole_region_by_cell[cell], None),
+            'Brain_Region_Schema': BRAIN_REGION_PAIR_SCHEMA,
             'Cell_counter': cell,
             'Cell_type':cell_type,
             'Treatment': treatment,
@@ -528,6 +573,7 @@ for index, file_group in enumerate(accepted_keys):
             'Group': mouse_info.get('Group'),
             'Date': mouse_info.get('Date'),
             'Brain_Region': mouse_info.get('Brain_Region'),
+            'Brain_Region_Schema': mouse_info.get('Brain_Region_Schema'),
             'Cell_counter': mouse_info.get('Cell_counter'),
             'Cell_type':mouse_info.get('Cell_type'),
             'Treatment': mouse_info.get('Treatment'),
@@ -610,37 +656,43 @@ videos_by_folder = dict(sorted(videos_by_folder.items(),
                                key=lambda kv: _folder_timestamp(kv[0], kv[1])))
 
                 
-# check the cell order
+# Map each behavior filename's raw neuron ID to the SAME stored Cell_counter
+# assigned to its accepted Characterization record. Never renumber behavior
+# files independently: a rejected pre-check cell would shift every later cell.
 n_index = []
 for filename in ws_file_path:
-    order = os.path.basename(filename).split('_')[1]
-    n_index.append(int(order))
-n_list = sorted(list(set(n_index)))
-n = [str(i) for i in range(1, len(n_list) + 1)]
-replacement_map = dict(zip(n_list, n))
-
-updated_n_index = [replacement_map[item] for item in n_index]
-
-n_index = []
-for index in updated_n_index:
-    n_index.append(int(index))
-c_index = [0]
-current_counter = 0
-for i in range(1, len(n_index)):
-    # If the current number is different from the previous number, increment by 1
-    if n_index[i] != n_index[i-1]:
-        current_counter += 1
-        
-    # Append the current counter to the new list
-    c_index.append(current_counter)
+    raw_id = str(os.path.basename(filename).split('_')[1])
+    if raw_id not in raw_cell_to_stored_cell:
+        raise RuntimeError(
+            f"Behavior/Characterization cell-ID mismatch: raw cell {raw_id!r} "
+            "has no accepted pre-check region mapping")
+    n_index.append(int(raw_cell_to_stored_cell[raw_id]))
+c_index = [cell_id - 1 for cell_id in n_index]
    
 lfp_gain = 10
 ans = []
 keep = []
+lfp_region_by_cell = {}
+
+
+def _set_lfp_region_for_cell(cell_id, region):
+    """Cache an LFP-region edit and keep prior retained rows consistent."""
+    canonical, changed = update_retained_lfp_region(dataset, cell_id, region)
+    lfp_region_by_cell[int(cell_id)] = canonical
+    if changed:
+        print(f"Updated LFP brain region for cell {int(cell_id)} to "
+              f"{canonical} in {changed} previously retained sweep(s).")
+    return canonical
+
+
 print(f"Found {len(videos_by_folder)} folders containing videos.")
 if len(videos_by_folder) == 0:
     print("WARNING: No videos found! The processing loop is being skipped.")
 for i, folders in enumerate(videos_by_folder.keys()):
+    cell = int(n_index[i])
+    if cell not in whole_region_by_cell:
+        raise RuntimeError(
+            f"Cell {cell} has no accepted Characterization brain-region mapping")
     file = loadDataFile(filename=ws_file_path[i], format_string='double' )
     # Unit-aware Vm/LFP scaling, read BEFORE the header is dropped below. Older
     # recordings store Vm/LFP in volts; newer ones declare mV (with the amplifier
@@ -727,7 +779,10 @@ for i, folders in enumerate(videos_by_folder.keys()):
             cam0_corrected_time=cam0_corrected_time,
             cam1_corrected_time=cam1_corrected_time
         )
-    user_ans,start_ans, end_ans = Behavior_ephys_preview(ws_data, sample_rate, gostate_filtered, sweep_type)
+    user_ans,start_ans, end_ans = Behavior_ephys_preview(
+        ws_data, sample_rate, gostate_filtered, sweep_type,
+        cell_id=cell, lfp_region_default=lfp_region_default,
+        lfp_region_cached=lfp_region_by_cell.get(cell))
     trimmed_time = [start_ans, end_ans]
     if user_ans == 'NO':
         keep_ans = input("Remove other sweeps of this cell from the dataset? (YES/NO): ").strip().upper()
@@ -745,10 +800,17 @@ for i, folders in enumerate(videos_by_folder.keys()):
                 break
             else:
                 print("Invalid input. Please type YES or NO.")
+        if lfp_ans == 'YES':
+            if cell not in lfp_region_by_cell:
+                _set_lfp_region_for_cell(
+                    cell, _prompt_brain_region(
+                        f"Cell {cell}: LFP brain region", lfp_region_default))
+            lfp_region = lfp_region_by_cell[cell]
+        else:
+            lfp_region = None
         # -----------------------------------------
 
         gostate = {'Bonsai_StateTransitions':gostate_filtered.to_dict('list')}
-        cell = n_index[i]
         sweep_counter = 1 # Safety net: default sweep counter to 1 just in case!
     
         for j, c in enumerate(dataset['Cell_counter']):
@@ -766,7 +828,9 @@ for i, folders in enumerate(videos_by_folder.keys()):
             'Mouse_sex': m_sex,
             'Group': group,
             'Date': date,
-            'Brain_Region': brain_regions_list,
+            'Brain_Region': make_brain_region_pair(
+                whole_region_by_cell[cell], lfp_region),
+            'Brain_Region_Schema': BRAIN_REGION_PAIR_SCHEMA,
             'Cell_counter': cell,
             'Cell_type':celltype,
             'Treatment': treatment,
@@ -783,6 +847,7 @@ for i, folders in enumerate(videos_by_folder.keys()):
             'Group': mouse_info.get('Group'),
             'Date': mouse_info.get('Date'),
             'Brain_Region': mouse_info.get('Brain_Region'),
+            'Brain_Region_Schema': mouse_info.get('Brain_Region_Schema'),
             'Cell_counter': mouse_info.get('Cell_counter'),
             'Cell_type':mouse_info.get('Cell_type'),
             'Treatment': mouse_info.get('Treatment'),

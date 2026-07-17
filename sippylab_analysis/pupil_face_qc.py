@@ -291,6 +291,11 @@ def qc_preview_dlc_sweep(df_dlc, behavior_df=None, cam_fs=CAM0_FS, ws_fs=WS_FS,
         'Constriction': ('t',  (90,  160, 255)),   # down triangle — blue
         'Onset':        ('o',  (255, 160, 40)),    # circle       — orange
     }
+    _ONSET_LABEL = {
+        'Dilation':     'Pupil dilation',
+        'Constriction': 'Pupil constriction',
+        'Onset':        'Face/whisker onset',
+    }
 
     def _draw_onsets(p, name, signal):
         """Scatter the detected onsets for this panel at their own signal value.
@@ -341,14 +346,16 @@ def qc_preview_dlc_sweep(df_dlc, behavior_df=None, cam_fs=CAM0_FS, ws_fs=WS_FS,
             if _onsets:
                 for _et, (_sym, _rgb) in _ONSET_STYLE.items():
                     if any(_et in s for s in _onsets.values() if s):
+                        _label = _ONSET_LABEL[_et]
                         p.plot([], [], pen=None, symbol=_sym, symbolSize=10,
                                symbolBrush=pg.mkBrush(_rgb),
                                symbolPen=pg.mkPen('k', width=1),
-                               name=f'{_et} onset (kept)')
-                p.plot([], [], pen=None, symbol='o', symbolSize=10,
-                       symbolBrush=pg.mkBrush(None),
-                       symbolPen=pg.mkPen((200, 200, 200), width=2),
-                       name='onset rejected (in tone window)')
+                               name=f'{_label}: kept (filled)')
+                        p.plot([], [], pen=None, symbol=_sym, symbolSize=10,
+                               symbolBrush=pg.mkBrush(None),
+                               symbolPen=pg.mkPen(_rgb + (150,), width=2),
+                               name=(f'{_label}: rejected '
+                                     '(hollow; tone window)'))
         p.plot(time_s, signal[:n], pen=pg.mkPen(color, width=1))
         p.setLabel('left', 'Z-score')
         p.showGrid(x=True, y=True)
@@ -661,9 +668,11 @@ def onset_frames_from_result(res, df_dlc=None, cam_fs=CAM0_FS, ws_fs=WS_FS,
 
 
 class DLCQCRunner:
-    """Wraps :func:`analyze_dlc_sweep` with an ask-once preview gate.
+    """Run DLC analysis with either explicit or legacy ask-once QC previewing.
 
-    Behavior:
+    With ``preview=True`` or ``False`` on :meth:`analyze`, the caller explicitly
+    selects randomized QC samples without another question. With ``preview=None``
+    (the backward-compatible default), behavior remains:
 
     - First cell: ask **"Preview cell <id>?"**.
         - YES  → show :func:`qc_preview_dlc_sweep`, then analyze.
@@ -691,7 +700,7 @@ class DLCQCRunner:
 
     def analyze(self, df_dlc, sound_ws_indices, behavior_df=None, cell_id=None,
                 cam_fs=CAM0_FS, ws_fs=WS_FS, video_path=None,
-                offset=0.0, onset_offset=None, **analyze_kwargs):
+                offset=0.0, onset_offset=None, preview=None, **analyze_kwargs):
         """Run :func:`analyze_dlc_sweep`, then optionally preview it. Returns the dict.
 
         The analysis runs FIRST so the preview can mark the DETECTED MOVEMENT
@@ -704,6 +713,9 @@ class DLCQCRunner:
         same value is used for tone exclusion, returned WS onset indices, and
         mapping the kept markers back onto the camera-native QC panels.
         ``onset_offset`` is retained as a backward-compatible alias.
+        ``preview`` controls sampling-aware callers: ``True`` previews without
+        another per-cell question, ``False`` skips preview, and ``None`` keeps
+        the legacy ask-once behavior.
         """
         if onset_offset is not None:
             if offset != 0.0 and not np.isclose(offset, onset_offset):
@@ -712,23 +724,25 @@ class DLCQCRunner:
         res = analyze_dlc_sweep(
             df_dlc, sound_ws_indices, cam_fs=cam_fs, ws_fs=ws_fs,
             offset=offset, **analyze_kwargs)
-        if not self._skip_preview:
+        want_preview = bool(preview) if preview is not None else False
+        if preview is None and not self._skip_preview:
             label = f"cell {cell_id}" if cell_id is not None else "this cell"
             want_preview = _ask_yes_no(f"Preview DLC tracking for {label}?",
                                        default_yes=True, via_qt=self._ask_via_qt)
-            if want_preview:
-                qc_preview_dlc_sweep(
-                    df_dlc, behavior_df=behavior_df,
-                    cam_fs=cam_fs, ws_fs=ws_fs,
-                    title=f"DLC QC — {label}", video_path=video_path,
-                    onset_frames=onset_frames_from_result(
-                        res, df_dlc=df_dlc, cam_fs=cam_fs, ws_fs=ws_fs,
-                        offset=offset))
-            else:
+            if not want_preview:
                 # decline silences future asks for this session
                 self._skip_preview = True
                 print("   (preview disabled for the rest of this session; "
                       "call runner.reset() to re-enable)")
+        if want_preview:
+            label = f"cell {cell_id}" if cell_id is not None else "this cell"
+            qc_preview_dlc_sweep(
+                df_dlc, behavior_df=behavior_df,
+                cam_fs=cam_fs, ws_fs=ws_fs,
+                title=f"DLC QC — {label}", video_path=video_path,
+                onset_frames=onset_frames_from_result(
+                    res, df_dlc=df_dlc, cam_fs=cam_fs, ws_fs=ws_fs,
+                    offset=offset))
         return res
 
 
@@ -863,9 +877,11 @@ def qc_preview_spontaneous_licks(lick_trace, spont_lick_indices,
 
 
 class LickQCRunner:
-    """Ask-once preview gate for the Section 2.2 spontaneous-lick detection.
+    """QC preview gate for the Section 2.2 spontaneous-lick detection.
 
-    Mirrors :class:`DLCQCRunner`: on the first cell it asks
+    With ``preview=True`` or ``False`` on :meth:`maybe_preview`, the caller
+    explicitly controls randomized QC sampling without another question. With
+    ``preview=None`` (the backward-compatible default), on the first cell it asks
     **"QC spontaneous licks for cell <id>?"**.
       * YES → show :func:`qc_preview_spontaneous_licks` (blocks), then continue.
       * NO  → continue AND silence future asks for the rest of the session.
@@ -888,8 +904,18 @@ class LickQCRunner:
 
     def maybe_preview(self, lick_trace, spont_lick_indices,
                       sound_ws_indices=None, ws_fs=WS_FS, cell_id=None,
-                      behavior_df=None, **preview_kwargs):
-        """Ask (once) whether to QC this cell; if yes, show the lick preview."""
+                      behavior_df=None, preview=None, **preview_kwargs):
+        """Preview explicitly, or preserve the legacy ask-once behavior."""
+        if preview is not None:
+            if not preview:
+                return
+            label = f"cell {cell_id}" if cell_id is not None else "this cell"
+            qc_preview_spontaneous_licks(
+                lick_trace, spont_lick_indices,
+                sound_ws_indices=sound_ws_indices, ws_fs=ws_fs,
+                behavior_df=behavior_df,
+                title=f"Spontaneous-lick QC — {label}", **preview_kwargs)
+            return
         if self._skip_preview:
             return
         label = f"cell {cell_id}" if cell_id is not None else "this cell"

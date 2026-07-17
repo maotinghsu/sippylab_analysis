@@ -25,6 +25,48 @@ from sippylab_analysis.analysis_helpers import (
 )
 
 
+def plot_vm_with_stimulus(vm_traces, stimulus_traces, fs, stimulus_ylabel,
+                          title, stimulus_color='#2b6cb0', time_start_s=0.0,
+                          save_dir=None, save_name_base=None, preview=False,
+                          **save_kwargs):
+    """Plot synchronized black Vm traces above current or optical stimulus.
+
+    ``time_start_s`` preserves the absolute time axis when a continuous trace is
+    cropped to a requested interval. Overlay-style callers retain the default 0.
+    """
+    pairs = []
+    for vm, stimulus in zip(vm_traces, stimulus_traces):
+        vm = np.asarray(vm, dtype=float).ravel()
+        stimulus = np.asarray(stimulus, dtype=float).ravel()
+        n = min(len(vm), len(stimulus))
+        if n:
+            pairs.append((vm[:n], stimulus[:n]))
+    if not pairs:
+        return None
+
+    fig, (ax_vm, ax_stim) = plt.subplots(
+        2, 1, figsize=(8, 6), sharex=True,
+        gridspec_kw={'height_ratios': [4, 1]}, constrained_layout=True)
+    alpha = 0.85 if len(pairs) == 1 else 0.45
+    for vm, stimulus in pairs:
+        time_s = (float(time_start_s)
+                  + np.arange(len(vm), dtype=float) / float(fs))
+        ax_vm.plot(time_s, vm, color='black', linewidth=1.0, alpha=alpha)
+        ax_stim.plot(time_s, stimulus, color=stimulus_color,
+                     linewidth=1.0, alpha=alpha)
+
+    ax_vm.set_ylabel('Vm (mV)', fontweight='bold')
+    ax_vm.set_title(title, fontweight='bold')
+    ax_stim.set_xlabel('Time (s)', fontweight='bold')
+    ax_stim.set_ylabel(stimulus_ylabel, fontweight='bold')
+    sns.despine(ax=ax_vm)
+    sns.despine(ax=ax_stim)
+    save_figure_multi(fig, save_dir, save_name_base, **save_kwargs)
+    if preview:
+        plt.show(block=True)
+    return fig
+
+
 def _integer_cell_ticks(n_cells, max_ticks=12):
     """Integer y-tick positions (1..n_cells) for the per-cell heatmaps.
 
@@ -47,6 +89,7 @@ def plot_trace_compare_panel(traces_a, traces_b, cell_means_a, cell_means_b,
                              baseline_sec=1.0, recording_sec=2.0,
                              xlim=(-0.2, 1.0), ylim=None,
                              ylabel='Signal',
+                             timebin_test='Mann-Whitney',
                              pval_bin_ms=10, pval_clip=(0.001, 1.0),
                              tone_times_a=None, tone_times_b=None,
                              tone_hist_bin_ms=20, tone_hist_label='Tone',
@@ -55,7 +98,7 @@ def plot_trace_compare_panel(traces_a, traces_b, cell_means_a, cell_means_b,
                              save_dir=None, save_name_base=None,
                              save_figures=True, save_svg=True, save_png=True,
                              png_dpi=300, preview=True):
-    """Two-group mean±SEM trace + per-bin Mann-Whitney p-value strip.
+    """Two-group mean±SEM trace + selectable per-bin p-value strip.
 
     This is :func:`plot_vm_ap_lick_panel` reduced to its signal-agnostic core —
     NO AP firing-rate panel and NO lick PSTH (so it works for pupil / whisker /
@@ -130,10 +173,44 @@ def plot_trace_compare_panel(traces_a, traces_b, cell_means_a, cell_means_b,
     ax_sig.legend(frameon=False, loc='upper right')
     ax_sig.tick_params(labelbottom=False)
 
-    # Per-bin Mann-Whitney p-value heatmap strip (cell-level means)
-    bin_centers_s, pvals = per_bin_mannwhitney(
-        cell_means_a, cell_means_b, fs=fs,
-        bin_ms=pval_bin_ms, baseline_sec=baseline_sec)
+    # Per-bin p-value heatmap strip. Wilcoxon callers must pass cell/mouse means
+    # in exact paired identity order; the selected-comparison preparation layer
+    # enforces that invariant before plotting.
+    if timebin_test == 'Mann-Whitney':
+        bin_centers_s, pvals = per_bin_mannwhitney(
+            cell_means_a, cell_means_b, fs=fs,
+            bin_ms=pval_bin_ms, baseline_sec=baseline_sec)
+    elif timebin_test == 'Wilcoxon':
+        a = safe_array_list(cell_means_a)
+        b = safe_array_list(cell_means_b)
+        if not a or not b or len(a) != len(b):
+            bin_centers_s, pvals = None, None
+        else:
+            arr_a, arr_b = np.vstack(a), np.vstack(b)
+            n_samples = min(arr_a.shape[1], arr_b.shape[1])
+            bin_size = max(1, int((pval_bin_ms / 1000.0) * fs))
+            n_bins = n_samples // bin_size
+            pvals = np.full(n_bins, np.nan)
+            for i in range(n_bins):
+                start, stop = i * bin_size, (i + 1) * bin_size
+                va = np.nanmean(arr_a[:, start:stop], axis=1)
+                vb = np.nanmean(arr_b[:, start:stop], axis=1)
+                keep = np.isfinite(va) & np.isfinite(vb)
+                va, vb = va[keep], vb[keep]
+                if len(va) >= 2:
+                    try:
+                        pvals[i] = (1.0 if np.allclose(va, vb) else
+                                    wilcoxon(va, vb, alternative='two-sided').pvalue)
+                    except ValueError:
+                        pvals[i] = np.nan
+            bin_centers_s = (
+                np.arange(n_bins) * bin_size + bin_size / 2.0
+            ) / fs - baseline_sec
+    elif timebin_test == 'None':
+        bin_centers_s, pvals = None, None
+    else:
+        raise ValueError(
+            "timebin_test must be 'Mann-Whitney', 'Wilcoxon', or 'None'")
     if pvals is not None and len(pvals) > 0:
         from matplotlib.colors import LogNorm
         from matplotlib.ticker import FixedLocator, FixedFormatter
@@ -236,46 +313,52 @@ def plot_vm_ap_lick_panel(df_a, df_b,
                           vm_xlim=(-0.2, 1.0), vm_ylim=(-5, 10),
                           lick_ylim=(0, 0.2), ap_ylim=None,
                           lick_threshold=0.1, min_ili_sec=0.1,
+                          signal_prefix='Vm', signal_ylabel='ΔVm (mV)',
+                          sample_unit='cell', include_ap=True,
                           # stats / colorbar
                           pval_bin_ms=10, pval_clip=(0.001, 1.0),
                           # save / preview
                           save_dir=None, save_name_base=None,
                           save_figures=True, save_svg=True, save_png=True,
                           png_dpi=300, preview=True):
-    """Top: mean Vm +/- SEM for both groups, with per-bin Mann-Whitney
-    p-value heatmap directly beneath. Optional middle: first-lick PSTH.
-    Bottom: AP firing-rate PSTH."""
+    """Signal mean/SEM + per-bin stats, optional lick and AP panels.
+
+    Whole-cell defaults preserve the historical Vm/AP layout. LFP callers pass
+    ``signal_prefix='LFP'`` and ``include_ap=False`` so animal-level LFP never
+    enters the spike detector.
+    """
     bin_centers_s, pvals = None, None
 
     # Per-cell mean traces
     cell_means_a = []
-    for trials in df_a[f'Vm_{outcome_a}_all']:
+    for trials in df_a[f'{signal_prefix}_{outcome_a}_all']:
         ts = safe_array_list(trials)
         if ts:
             cell_means_a.append(np.mean(np.vstack(ts), axis=0))
     cell_means_b = []
-    for trials in df_b[f'Vm_{outcome_b}_all']:
+    for trials in df_b[f'{signal_prefix}_{outcome_b}_all']:
         ts = safe_array_list(trials)
         if ts:
             cell_means_b.append(np.mean(np.vstack(ts), axis=0))
 
     n_lick = 1 if lick_panel else 0
-    height_ratios = [4, 0.4] + ([1.5] if lick_panel else []) + [1.5]
+    height_ratios = ([4, 0.4] + ([1.5] if lick_panel else [])
+                     + ([1.5] if include_ap else []))
     fig = plt.figure(figsize=(8, 9 if lick_panel else 7),
                      constrained_layout=True)
     fig.set_constrained_layout_pads(w_pad=0.04, h_pad=0.04,
                                      wspace=0.02, hspace=0.03)
 
-    gs = fig.add_gridspec(nrows=2 + n_lick + 1, ncols=1,
+    gs = fig.add_gridspec(nrows=2 + n_lick + int(include_ap), ncols=1,
                           height_ratios=height_ratios)
     ax_vm = fig.add_subplot(gs[0])
     ax_pval = fig.add_subplot(gs[1], sharex=ax_vm)
     if lick_panel:
         ax_lick = fig.add_subplot(gs[2], sharex=ax_vm)
-        ax_ap = fig.add_subplot(gs[3], sharex=ax_vm)
+        ax_ap = fig.add_subplot(gs[3], sharex=ax_vm) if include_ap else None
     else:
         ax_lick = None
-        ax_ap = fig.add_subplot(gs[2], sharex=ax_vm)
+        ax_ap = fig.add_subplot(gs[2], sharex=ax_vm) if include_ap else None
 
     # Top: mean +/- SEM ACROSS CELLS (the cell is the statistical unit, matching
     # the per-bin Mann-Whitney below). Use the per-cell mean traces, NOT the raw
@@ -291,9 +374,11 @@ def plot_vm_ap_lick_panel(df_a, df_b,
                 ax_vm.fill_between(time_x, vm_mean - vm_sem, vm_mean + vm_sem,
                                    color=color, alpha=0.2)
     ax_vm.axvline(0, color='orange', linewidth=2)
-    ax_vm.set_ylabel('ΔVm (mV)', fontweight='bold')
+    ax_vm.set_ylabel(signal_ylabel, fontweight='bold')
     ax_vm.set_title(title, fontweight='bold')
-    ax_vm.set_xlim(*vm_xlim); ax_vm.set_ylim(*vm_ylim)
+    ax_vm.set_xlim(*vm_xlim)
+    if vm_ylim is not None:
+        ax_vm.set_ylim(*vm_ylim)
     ax_vm.legend(frameon=False, loc='upper right')
     ax_vm.tick_params(labelbottom=False)
 
@@ -354,24 +439,30 @@ def plot_vm_ap_lick_panel(df_a, df_b,
         ax_lick.legend(frameon=False, loc='upper right')
         ax_lick.tick_params(labelbottom=False)
 
-    # AP PSTH
-    for df, oc, color, label in [(df_a, outcome_a, color_a, label_a),
-                                  (df_b, outcome_b, color_b, label_b)]:
-        vm_trials = []
-        for _, r in df.iterrows():
-            vm_trials.extend(safe_array_list(r[f'Vm_{oc}_all']))
-        ct = df['Cell_type'].dropna().iloc[0] if len(df) else 'MSN'
-        ap_t, ap_r, _ = firing_rate_psth(vm_trials, ct, fs=ws_fs,
-                                          bin_ms=50, baseline_sec=baseline_sec)
-        if ap_t is not None:
-            width = np.mean(np.diff(ap_t)) if len(ap_t) > 1 else 0.05
-            ax_ap.bar(ap_t, ap_r, width=width, color=color, alpha=0.9, label=label)
-    ax_ap.axvline(0, color='orange', linewidth=2)
-    ax_ap.set_ylabel('AP (Hz)', fontweight='bold')
-    ax_ap.set_xlabel('Time from Tone (s)', fontweight='bold')
-    if ap_ylim is not None:
-        ax_ap.set_ylim(*ap_ylim)
-    ax_ap.legend(frameon=False, loc='upper right')
+    # AP PSTH (whole-cell only).
+    if include_ap and ax_ap is not None:
+        for df, oc, color, label in [(df_a, outcome_a, color_a, label_a),
+                                      (df_b, outcome_b, color_b, label_b)]:
+            vm_trials = []
+            for _, r in df.iterrows():
+                vm_trials.extend(safe_array_list(r[f'{signal_prefix}_{oc}_all']))
+            ct = df['Cell_type'].dropna().iloc[0] if len(df) else 'MSN'
+            ap_t, ap_r, _ = firing_rate_psth(vm_trials, ct, fs=ws_fs,
+                                              bin_ms=50, baseline_sec=baseline_sec)
+            if ap_t is not None:
+                width = np.mean(np.diff(ap_t)) if len(ap_t) > 1 else 0.05
+                ax_ap.bar(ap_t, ap_r, width=width, color=color, alpha=0.9,
+                          label=label)
+        ax_ap.axvline(0, color='orange', linewidth=2)
+        ax_ap.set_ylabel('AP (Hz)', fontweight='bold')
+        if ap_ylim is not None:
+            ax_ap.set_ylim(*ap_ylim)
+        ax_ap.legend(frameon=False, loc='upper right')
+
+    bottom_ax = ax_ap if ax_ap is not None else \
+        (ax_lick if ax_lick is not None else ax_pval)
+    bottom_ax.set_xlabel('Time from Tone (s)', fontweight='bold')
+    bottom_ax.tick_params(labelbottom=True)
 
     sns.despine()
     save_figure_multi(fig, save_dir, save_name_base,
@@ -652,9 +743,12 @@ def run_behavioral_characterization(
     restrict_to : list[str] | None
         None -> use every cell type. A list -> keep only those cell types.
     min_trials : int | None
-        If given, qualify cells independently for each metric: Go trials for hit
-        rate, NoGo trials for false-alarm rate, both for d', and Hit trials for
-        response time. None disables the minimum-trial filter.
+        If given, keep only cells that reached at least this many trials in at
+        least one trial type (n_Go_total for Hit rate, n_NoGo_total for FA
+        rate). This makes the reported n / filename tag reflect cells that
+        actually qualified for behavioral characterization. None disables the
+        extra filter and relies on the per-column NaN handling baked in during
+        dataset building.
     behavior_level : {'cell', 'mouse'}
         'cell'  -> one open circle per recorded cell (matches this pipeline).
         'mouse' -> collapse to one row per mouse via groupby('Mouse_ID').mean()
@@ -684,6 +778,15 @@ def run_behavioral_characterization(
         df_behavior = df_behavior[
             df_behavior['Cell_type'].isin(restrict_to)].copy()
 
+    # Keep only cells that reached `min_trials` in at least one trial type
+    # (Go for Hit rate, NoGo for FA rate). Done before any mouse collapse so it
+    # acts on per-cell trial counts.
+    if (min_trials is not None
+            and {'n_Go_total', 'n_NoGo_total'} <= set(df_behavior.columns)):
+        keep = ((df_behavior['n_Go_total'].fillna(0)  >= min_trials) |
+                (df_behavior['n_NoGo_total'].fillna(0) >= min_trials))
+        df_behavior = df_behavior[keep].copy()
+
     if behavior_level == 'mouse':
         agg_cols = ['Hit_rate', 'FA_rate', 'dprime', 'response_time_s',
                     'n_Go_total', 'n_NoGo_total']
@@ -695,69 +798,44 @@ def run_behavioral_characterization(
                   **{c: 'first' for c in keep_first if c in df_behavior.columns}})
         )
 
+    naive_df  = df_behavior.loc[df_behavior['Behavior_Category'] == 'Naive'].copy()
+    expert_df = df_behavior.loc[df_behavior['Behavior_Category'] == 'Expert'].copy()
+    n_naive   = len(naive_df)
+    n_expert  = len(expert_df)
+
     scope = "AllCellTypes" if restrict_to is None else "_".join(restrict_to)
     trials_sfx = "" if min_trials is None else f"_min{min_trials}"
     level_sfx = "" if behavior_level == 'cell' else f"_{behavior_level}level"
-    behavior_tag = f"{scope}{trials_sfx}{level_sfx}"
+    behavior_tag = f"{scope}_Nai{n_naive}_Exp{n_expert}{trials_sfx}{level_sfx}"
 
-    print(f"\n{'='*60}\nBehavioral characterization ({behavior_tag})\n{'='*60}")
+    print(f"\n{'='*60}\nBehavioral characterization ({behavior_tag})")
+    print(f"Naive cells: {n_naive}  |  Expert cells: {n_expert}\n{'='*60}")
 
     # (column, title, ylabel, ylim, hline, filename-base)
     panels = [
-        ('Hit_rate', 'Hit rate', 'P(Lick)', (-0.02, 1.05), None, 'Hit',
-         ('n_Go_total',)),
-        ('FA_rate', 'False alarm rate', 'P(Lick)', (-0.02, 1.05), None, 'FA',
-         ('n_NoGo_total',)),
-        ('dprime', "d' (discriminability)", "d'", None, 0, 'dprime',
-         ('n_Go_total', 'n_NoGo_total')),
-        ('response_time_s', 'Response time (Hit trials)', 'Time from tone (s)',
-         None, None, 'RT', ('Hit_trial',)),
+        ('Hit_rate',        'Hit rate',                   'P(Lick)',            (-0.02, 1.05), None, 'Hit'),
+        ('FA_rate',         'False alarm rate',           'P(Lick)',            (-0.02, 1.05), None, 'FA'),
+        ('dprime',          "d' (discriminability)",      "d'",                 None,          0,    'dprime'),
+        ('response_time_s', 'Response time (Hit trials)', 'Time from tone (s)', None,          None, 'RT'),
     ]
-    qualification_cols = []
-    for col, ttl, ylab, ylim_, hline_, fbase, count_cols in panels:
-        if min_trials is None:
-            qualified = pd.Series(True, index=df_behavior.index)
-        else:
-            qualified = pd.Series(True, index=df_behavior.index)
-            for count_col in count_cols:
-                counts = (pd.to_numeric(df_behavior[count_col], errors='coerce')
-                          .fillna(0) if count_col in df_behavior.columns
-                          else pd.Series(0, index=df_behavior.index))
-                qualified &= counts >= int(min_trials)
-        qcol = f'qualified_{col}'
-        df_behavior[qcol] = qualified.astype(bool)
-        qualification_cols.append(qcol)
-        panel_df = df_behavior.loc[qualified].copy()
-        naive_df = panel_df.loc[
-            panel_df['Behavior_Category'] == 'Naive'].copy()
-        expert_df = panel_df.loc[
-            panel_df['Behavior_Category'] == 'Expert'].copy()
-        n_naive, n_expert = len(naive_df), len(expert_df)
-        n_qualified = len(panel_df)
-        print(f"{ttl}: qualified Naive={n_naive}, Expert={n_expert}")
-        if n_qualified == 0:
-            print(f"  no cells reach min_trials={min_trials}; figure skipped")
-            continue
+    for col, ttl, ylab, ylim_, hline_, fbase in panels:
         behavior_metric_plot(
             df_naive=naive_df, df_expert=expert_df, col=col,
             title=ttl, ylabel=ylab,
             color_naive=color_naive, color_expert=color_expert,
             ylim=ylim_, hline=hline_,
             save_dir=behavior_savedir,
-            save_name_base=(f'{fbase}_{behavior_tag}_Nai{n_naive}_Exp{n_expert}_'
-                            f'QualifiedCells{n_qualified}'),
+            save_name_base=f'{fbase}_{behavior_tag}',
             preview=preview, **save_kw,
         )
 
     # ---- Save behavioral summary table ----
     behavior_cols = [c for c in ['Mouse_ID', 'Cell_counter', 'Cell_type',
                                  'Behavior_Category', 'n_Go_total', 'n_NoGo_total',
-                                 'Hit_rate', 'FA_rate', 'dprime', 'response_time_s',
-                                 *qualification_cols]
+                                 'Hit_rate', 'FA_rate', 'dprime', 'response_time_s']
                      if c in df_behavior.columns]
     behavior_csv = os.path.join(behavior_savedir,
-                                f'behavioral_metrics_{behavior_tag}_'
-                                f'QualifiedCells{int(df_behavior[qualification_cols].any(axis=1).sum())}.csv')
+                                f'behavioral_metrics_{behavior_tag}.csv')
     df_behavior[behavior_cols].to_csv(behavior_csv, index=False)
     print(f"\u2705 Saved behavioral table: {behavior_csv}")
 
@@ -766,14 +844,11 @@ def run_behavioral_characterization(
         for ctype in df_behavior['Cell_type'].dropna().unique():
             ctype_dir = os.path.join(behavior_savedir, ctype)
             os.makedirs(ctype_dir, exist_ok=True)
-            for col, ttl, ylab, ylim_, hline_, _, _count_cols in panels:
-                panel_df = df_behavior.loc[df_behavior[f'qualified_{col}']]
-                nai = panel_df[(panel_df['Cell_type'] == ctype) &
-                               (panel_df['Behavior_Category'] == 'Naive')]
-                exp = panel_df[(panel_df['Cell_type'] == ctype) &
-                               (panel_df['Behavior_Category'] == 'Expert')]
-                if len(nai) == 0 and len(exp) == 0:
-                    continue
+            nai = naive_df[naive_df['Cell_type'] == ctype]
+            exp = expert_df[expert_df['Cell_type'] == ctype]
+            if len(nai) == 0 and len(exp) == 0:
+                continue
+            for col, ttl, ylab, ylim_, hline_, _ in panels:
                 behavior_metric_plot(
                     df_naive=nai, df_expert=exp, col=col,
                     title=f'{ctype}: {ttl}', ylabel=ylab,
@@ -781,7 +856,7 @@ def run_behavioral_characterization(
                     ylim=ylim_, hline=hline_,
                     save_dir=ctype_dir,
                     save_name_base=f'{ctype}_{ttl.replace(" ", "_")}_'
-                                   f'QualifiedNai{len(nai)}_Exp{len(exp)}',
+                                   f'Nai_{len(nai)}_Exp_{len(exp)}',
                     preview=preview, **save_kw,
                 )
 
@@ -1086,6 +1161,8 @@ def plot_celltype_heatmaps(df, ctype,
                            vm_xlim=(-0.2, 1.0),
                            cmap='jet', vmin=-10, vmax=15,
                            min_trials=5,
+                           signal_prefix='Vm', signal_label='ΔVm (mV)',
+                           row_unit='Cell',
                            save_dir=None, save_name_base=None,
                            save_figures=True, save_svg=True, save_png=True,
                            png_dpi=300, preview=True):
@@ -1107,7 +1184,7 @@ def plot_celltype_heatmaps(df, ctype,
     any_data = False
     last_mesh = None
     for ax, (disp_label, oc_key) in zip(axes, outcomes):
-        col = f'Vm_{oc_key}_all'
+        col = f'{signal_prefix}_{oc_key}_all'
         trial_col = f'{oc_key}_trial'
 
         cell_means = []
@@ -1161,9 +1238,10 @@ def plot_celltype_heatmaps(df, ctype,
         _yt = _integer_cell_ticks(n_cells)
         ax.set_yticks(_yt)
         ax.set_yticklabels([str(int(v)) for v in _yt])
-        ax.set_title(f'{disp_label}\n(n={n_cells} cells)', fontweight='bold')
+        ax.set_title(f'{disp_label}\n(n={n_cells} {row_unit.lower()}s)',
+                     fontweight='bold')
         ax.set_xlabel('Time from Tone (s)', fontweight='bold')
-        ax.set_ylabel('Cell #' if ax is axes[0] else '', fontweight='bold')
+        ax.set_ylabel(f'{row_unit} #' if ax is axes[0] else '', fontweight='bold')
 
     if not any_data:
         print(f"No heatmap data for {ctype}")
@@ -1173,11 +1251,12 @@ def plot_celltype_heatmaps(df, ctype,
     if last_mesh is not None:
         cb = fig.colorbar(last_mesh, ax=axes, location='right',
                           fraction=0.025, pad=0.02)
-        cb.set_label('ΔVm (mV)', fontweight='bold')
+        cb.set_label(signal_label, fontweight='bold')
 
     # Only the suptitle changes to include the group label:
-    suptitle = (f'{ctype} ({group_label}): per-cell Vm heatmaps'
-                if group_label else f'{ctype}: per-cell Vm heatmaps')
+    suptitle = (f'{ctype} ({group_label}): per-{row_unit.lower()} '
+                f'{signal_prefix} heatmaps' if group_label else
+                f'{ctype}: per-{row_unit.lower()} {signal_prefix} heatmaps')
     fig.suptitle(suptitle, fontweight='bold', fontsize=14)
     save_figure_multi(fig, save_dir, save_name_base,
                       save_figures, save_svg, save_png, png_dpi)
@@ -1192,6 +1271,8 @@ def plot_paired_outcome_heatmaps(df, ctype, pair,
                                  vm_xlim=(-0.2, 1.0),
                                  cmap='bwr', vmin=-15, vmax=15,
                                  min_trials=5,
+                                 signal_prefix='Vm', signal_label='ΔVm (mV)',
+                                 row_unit='Cell',
                                  save_dir=None, save_name_base=None,
                                  save_figures=True, save_svg=True, save_png=True,
                                  png_dpi=300, preview=True):
@@ -1216,7 +1297,8 @@ def plot_paired_outcome_heatmaps(df, ctype, pair,
     cell qualifies in both outcomes.
     """
     (disp_a, key_a), (disp_b, key_b) = pair
-    col_a, col_b = f'Vm_{key_a}_all', f'Vm_{key_b}_all'
+    col_a, col_b = (f'{signal_prefix}_{key_a}_all',
+                    f'{signal_prefix}_{key_b}_all')
     tcol_a, tcol_b = f'{key_a}_trial', f'{key_b}_trial'
 
     # Shared cell set: >= min_trials in BOTH outcomes AND non-empty traces in both.
@@ -1274,18 +1356,20 @@ def plot_paired_outcome_heatmaps(df, ctype, pair,
         _yt = _integer_cell_ticks(n_cells)
         ax.set_yticks(_yt)
         ax.set_yticklabels([str(int(v)) for v in _yt])
-        ax.set_title(f'{disp}\n(n={n_cells} cells)', fontweight='bold')
+        ax.set_title(f'{disp}\n(n={n_cells} {row_unit.lower()}s)',
+                     fontweight='bold')
         ax.set_xlabel('Time from Tone (s)', fontweight='bold')
-        ax.set_ylabel('Cell #' if ax is axes[0] else '', fontweight='bold')
+        ax.set_ylabel(f'{row_unit} #' if ax is axes[0] else '', fontweight='bold')
 
     if last_mesh is not None:
         cb = fig.colorbar(last_mesh, ax=axes, location='right',
                           fraction=0.025, pad=0.02)
-        cb.set_label('ΔVm (mV)', fontweight='bold')
+        cb.set_label(signal_label, fontweight='bold')
 
     suptitle = (f'{ctype} ({group_label}): {disp_a} vs {disp_b} '
-                f'(same cell per row)' if group_label
-                else f'{ctype}: {disp_a} vs {disp_b} (same cell per row)')
+                f'(same {row_unit.lower()} per row)' if group_label
+                else f'{ctype}: {disp_a} vs {disp_b} '
+                     f'(same {row_unit.lower()} per row)')
     fig.suptitle(suptitle, fontweight='bold', fontsize=14)
     save_figure_multi(fig, save_dir, save_name_base,
                       save_figures, save_svg, save_png, png_dpi)
@@ -1302,21 +1386,25 @@ def plot_two_panel_heatmap(means_a, means_b, label_a, label_b,
                            cbar_label='Signal',
                            cmap='bwr', vmin=-2, vmax=2,
                            sort_window=(0.0, 1.0), baseline_window=(-0.2, 0.0),
+                           row_ids_a=None, row_ids_b=None,
+                           paired_rows=False, return_order=False,
                            save_dir=None, save_name_base=None,
                            save_figures=True, save_svg=True, save_png=True,
                            png_dpi=300, preview=True):
-    """Two side-by-side per-unit heatmaps, EACH sorted independently.
+    """Two side-by-side per-unit heatmaps with optional paired row ordering.
 
     Generic companion to :func:`plot_paired_outcome_heatmaps` for pre-pooled
     inputs (Section 3.2): the caller passes a list of per-unit MEAN traces for
     each panel (``means_a`` / ``means_b`` — one 1-D array per mouse or per cell),
-    already filtered. Each panel is sorted by its OWN post-event change (mean over
+    already filtered. By default each panel is sorted by its OWN post-event change (mean over
     ``sort_window`` minus mean over ``baseline_window``), so the two panels can
     have different row counts and there is no row correspondence between them
     (used when the two panels are different units — e.g. D1 vs D2 cells, or
     all-mice-per-outcome). ``row_unit`` labels the y-axis ("Cell" / "Mouse").
 
-    Returns (n_a, n_b) — the number of rows drawn in each panel.
+    With ``paired_rows=True``, exact shared ``row_ids_*`` are required and the
+    Group-A response order is applied to both panels. Returns ``(n_a, n_b)`` by
+    default; ``return_order=True`` returns the ordered IDs, matrices, and time.
     """
     def _mat(means):
         arrs = safe_array_list(means)
@@ -1332,13 +1420,44 @@ def plot_two_panel_heatmap(means_a, means_b, label_a, label_b,
     base_mask = (time_x >= baseline_window[0]) & (time_x < baseline_window[1])
     post_mask = (time_x >= sort_window[0]) & (time_x <= sort_window[1])
 
-    def _sorted(mat):
+    ids_a = ([str(value) for value in row_ids_a]
+             if row_ids_a is not None else None)
+    ids_b = ([str(value) for value in row_ids_b]
+             if row_ids_b is not None else None)
+    if ids_a is not None and mat_a is not None and len(ids_a) != len(mat_a):
+        raise ValueError('row_ids_a must match the number of Group A rows')
+    if ids_b is not None and mat_b is not None and len(ids_b) != len(mat_b):
+        raise ValueError('row_ids_b must match the number of Group B rows')
+
+    def _sort_order(mat):
         if mat is None:
-            return None
+            return np.array([], dtype=int)
         change = np.nanmean(mat[:, post_mask], axis=1) - \
             np.nanmean(mat[:, base_mask], axis=1)
-        return mat[np.argsort(change)[::-1]]     # descending
-    mat_a, mat_b = _sorted(mat_a), _sorted(mat_b)
+        return np.argsort(change)[::-1]
+
+    order_a = _sort_order(mat_a)
+    if paired_rows:
+        if mat_a is None or mat_b is None or ids_a is None or ids_b is None:
+            raise ValueError('paired heatmaps require both matrices and row IDs')
+        if len(set(ids_a)) != len(ids_a) or len(set(ids_b)) != len(ids_b):
+            raise ValueError('paired heatmap row IDs must be unique')
+        if set(ids_a) != set(ids_b):
+            raise ValueError('paired heatmaps require the same row identities')
+        b_by_id = {sample_id: i for i, sample_id in enumerate(ids_b)}
+        ordered_ids = [ids_a[i] for i in order_a]
+        order_b = np.asarray([b_by_id[sample_id] for sample_id in ordered_ids],
+                             dtype=int)
+    else:
+        order_b = _sort_order(mat_b)
+    if mat_a is not None:
+        mat_a = mat_a[order_a]
+        if ids_a is not None:
+            ids_a = [ids_a[i] for i in order_a]
+    if mat_b is not None:
+        mat_b = mat_b[order_b]
+        if ids_b is not None:
+            ids_b = [ids_b[i] for i in order_b]
 
     dt = (time_x[1] - time_x[0]) if len(time_x) > 1 else 1.0
     x_edges = np.concatenate([time_x - dt / 2.0, [time_x[-1] + dt / 2.0]])
@@ -1383,6 +1502,13 @@ def plot_two_panel_heatmap(means_a, means_b, label_a, label_b,
     plt.close(fig)
     n_a = 0 if mat_a is None else mat_a.shape[0]
     n_b = 0 if mat_b is None else mat_b.shape[0]
+    if return_order:
+        return {
+            'n_a': n_a, 'n_b': n_b,
+            'row_ids_a': ids_a, 'row_ids_b': ids_b,
+            'matrix_a': mat_a, 'matrix_b': mat_b,
+            'time_s': time_x,
+        }
     return n_a, n_b
 
 
@@ -1585,8 +1711,8 @@ def plot_passive_level_panels(level_traces, level_labels,
             # REPRESENTATIVE figure (unit='trial'): one cell's raw trials + their
             # mean, with NO SEM band (a single cell's trial-to-trial spread is not
             # a population estimate, so a SEM band there is misleading).
-            if unit == 'cell':
-                se = sem(mat, axis=0, nan_policy='omit')   # σ/√N across cells
+            if unit in ('cell', 'animal') and mat.shape[0] > 1:
+                se = sem(mat, axis=0, nan_policy='omit')
                 ax.fill_between(time_x, mean - se, mean + se,
                                 facecolor='0.7', edgecolor='none',
                                 alpha=0.9, lw=0, zorder=5)
@@ -1627,12 +1753,13 @@ def plot_passive_level_heatmaps(level_cell_means, level_labels,
                                 fs=20000, baseline_sec=0.2, record_sec=0.3,
                                 xlim=None, cmap='bwr', vmin=-15, vmax=15,
                                 title='', cbar_label='ΔVm (mV)',
+                                row_unit='cell',
                                 sort_window=(0.0, 0.1),
                                 baseline_window=(-0.2, 0.0),
                                 ncols=4, save_dir=None, save_name_base=None,
                                 save_figures=True, save_svg=True, save_png=True,
                                 png_dpi=300, preview=True):
-    """Per-cell Vm heatmap, one panel per stimulus level (levels as panels).
+    """Per-sample signal heatmap, one panel per stimulus level.
 
     Companion to :func:`plot_passive_level_panels`. Each panel is a per-cell mean
     ΔVm heatmap for one level: one row per cell, sorted (within the panel) by
@@ -1668,7 +1795,7 @@ def plot_passive_level_heatmaps(level_cell_means, level_labels,
         means = _baseline_subtract_trials(level_cell_means.get(label, []),
                                           time_x, baseline_window)
         if not means:
-            ax.set_title(f'{label}\n(no cells)', fontweight='bold')
+            ax.set_title(f'{label}\n(no {row_unit}s)', fontweight='bold')
             ax.set_yticks([])
             ax.set_xlabel('Time (s)', fontweight='bold')
             continue
@@ -1691,10 +1818,11 @@ def plot_passive_level_heatmaps(level_cell_means, level_labels,
         _yt = _integer_cell_ticks(n_cells)
         ax.set_yticks(_yt)
         ax.set_yticklabels([str(int(v)) for v in _yt])
-        ax.set_title(f'{label}\n(n={n_cells} cells)', fontweight='bold')
+        ax.set_title(f'{label}\n(n={n_cells} {row_unit}s)', fontweight='bold')
         ax.set_xlabel('Time (s)', fontweight='bold')
-        ax.set_ylabel('Cell #' if ax in (axes[r][0] for r in range(nrows))
-                      else '', fontweight='bold')
+        ax.set_ylabel(f'{row_unit.capitalize()} #'
+                      if ax in (axes[r][0] for r in range(nrows)) else '',
+                      fontweight='bold')
 
     for ax in axes_flat[n:]:
         ax.axis('off')

@@ -200,20 +200,20 @@ def estimate_cam_ws_offset(aligned_events, cam_fs=CAM0_FS, ws_fs=WS_FS):
     """Estimate a sweep's camera-to-WaveSurfer offset from aligned events.
 
     ``aligned_events`` must contain the metadata columns ``Wavesurfer`` and
-    ``cam0_index``. For every usable paired row, the clocks obey
+    ``cam0_index``.  For every usable paired row, the clocks obey
 
     ``Wavesurfer = cam0_index * (ws_fs / cam_fs) + offset``.
 
     The median residual is used because ``cam0_index`` is an integer camera
     frame selected from timestamps and individual rows can therefore differ by
-    a fraction of a frame. Rows clipped to camera frame zero are excluded: zero
+    a fraction of a frame.  Rows clipped to camera frame zero are excluded: zero
     is also the alignment sentinel at the start of a sweep and cannot establish
     the clock origin reliably.
 
     Raises
     ------
     ValueError
-        If the required columns or a usable aligned pair are missing. Callers
+        If the required columns or a usable aligned pair are missing.  Callers
         must not silently replace this with zero when mapping camera events to
         WaveSurfer for tone exclusion or Vm slicing.
     """

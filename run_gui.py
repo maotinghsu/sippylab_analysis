@@ -51,7 +51,7 @@ from PyQt5.QtWidgets import (
     QComboBox, QFileDialog, QInputDialog, QMessageBox, QGroupBox, QScrollArea,
     QSizePolicy, QDialog, QDialogButtonBox, QDockWidget,
 )
-from PyQt5.QtCore import Qt, QByteArray
+from PyQt5.QtCore import Qt, QByteArray, QTimer, QEventLoop
 from PyQt5.QtGui import QFont
 
 try:                                   # embedded preview plots (optional)
@@ -129,15 +129,18 @@ MERGE_CELLS = {
     # Analysis: Steps 1-3 merged into one tab —
     #   imports/h5 (cell 0) + settings (cell 1) + SECTION 1 build (cell 2), each
     #   with its own Run button. SECTION 3.1 (cell 6) + SECTION 3.2 (cell 7) stay
-    #   merged (GoNoGo Steps 7+8). The passive group + movement cells are merged
-    #   the same way (WN 12+14, Chords 13+15) so each passive mode has ONE
+    #   merged (displayed GoNoGo Steps 8+9 after the representative-step move).
+    #   The passive group + movement cells are merged
+    #   the same way (WN 13+15, Chords 14+16) so each passive mode has ONE
     #   "group + movement" tab like GoNoGo's 3.1+3.2, plus a separate
-    #   representative tab (16 / 17) — parallel to GoNoGo's Section 4.5.
+    #   representative tab (17 / 18). GoNoGo's intrinsic + Optopatch
+    #   representative cells (11+12) share one tab with separate Run buttons.
     "run_analysis.py": [
         [(0, "▶ Run cell"), (1, "▶ Run cell"), (2, "▶ Run cell")],
         [(6, "▶ Run cell"), (7, "▶ Run cell")],
-        [(12, "▶ Run group"), (14, "▶ Run movement")],   # Whitenoise
-        [(13, "▶ Run group"), (15, "▶ Run movement")],   # Chords
+        [(11, "▶ Run intrinsic"), (12, "▶ Run optogenetics")],
+        [(13, "▶ Run group"), (15, "▶ Run movement")],   # Whitenoise
+        [(14, "▶ Run group"), (16, "▶ Run movement")],   # Chords
     ],
 }
 
@@ -151,9 +154,11 @@ MERGE_CELLS = {
 #   0 imports/h5   1 settings   2 SECTION 1 (build; passive-aware) -> MERGED as
 #     "Steps 1-3", shown in EVERY mode.
 #   3 SEC2  4 SEC2.1  5 SEC2.2  6 SEC3.1  7 SEC3.2   (GoNoGo)
-#   8 SEC3(behav) 9 SEC4(intrinsic) 10 intrinsic-N/E 11 SEC4.5(rep intrinsic)
-#   12 WN group  13 Chords group  14 WN movement  15 Chords movement
-#   16 WN representative  17 Chords representative
+#   8 SEC3(behav) 9 SEC4(intrinsic) 10 intrinsic-N/E
+#   11 SEC4.5(rep intrinsic) 12 SEC4.6(rep Optopatch)
+#   13 WN group  14 Chords group  15 WN movement  16 Chords movement
+#   17 WN representative  18 Chords representative
+#   19 GoNoGo representative sample
 # `cells` = the full ordered cell list a mode shows (cells 0,1,2 are merged by
 # MERGE_CELLS into one tab). MERGE groups apply only when all their cells are in
 # the mode's list.
@@ -161,15 +166,22 @@ _STEPS_123 = [0, 1, 2]
 ANALYSIS_MODES = {
     "gonogo": {
         "label": "GoNoGo (behavioral)",
-        "cells": _STEPS_123 + [3, 4, 5, 6, 7, 8, 9, 10, 11],
+        "cells": _STEPS_123 + [3, 19, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        # Source-cell identities stay stable; only the visible Go/No-Go order
+        # changes. This avoids breaking parameter ownership and dependencies.
+        "display_steps": {
+            0: 1, 1: 2, 2: 3, 3: 4, 19: 5,
+            4: 6, 5: 7, 6: 8, 7: 9,
+            8: 10, 9: 11, 10: 12, 11: 13, 12: 14,
+        },
     },
     "whitenoise": {
         "label": "Whitenoise (passive)",
-        "cells": _STEPS_123 + [12, 14, 16],
+        "cells": _STEPS_123 + [13, 15, 17],
     },
     "chords": {
         "label": "Chords (passive)",
-        "cells": _STEPS_123 + [13, 15, 17],
+        "cells": _STEPS_123 + [14, 16, 18],
     },
 }
 ANALYSIS_MODE_ORDER = ["gonogo", "whitenoise", "chords"]
@@ -318,12 +330,10 @@ def parse_cells(path):
 class GuiInput:
     """Callable that replaces ``input`` inside a running cell.
 
-    Resolution order for each prompt:
-      1. ``dynamic`` — a prompt-substring -> zero-arg callable, evaluated at call
-         time (used for per-cell answers produced during the run, e.g. the R
-         current step collected in the intrinsic preview dialog);
-      2. ``answers`` — a prompt-substring -> canned string (from the tab form);
-      3. a live Qt text prompt (in-loop / preview-driven prompts still work).
+    Prompt matches use the most-specific (longest) substring.  Dynamic answers
+    win ties, so per-cell answers produced during a run keep their intended
+    priority while a generic dynamic handler cannot swallow a more-specific
+    form answer.  A live Qt text prompt is used when nothing matches.
     Every prompt+answer is logged.
     """
 
@@ -349,18 +359,33 @@ class GuiInput:
 
     def __call__(self, prompt=""):
         key = self._norm(prompt)
-        # 1. Dynamic answerers (per-cell values produced during the run).
-        for pat, fn in self.dynamic.items():
-            if pat and pat in key:
-                val = str(fn())
-                self._log(f"[input] {prompt!r} -> {val!r} (auto)")
-                return val
-        # 2. Exact-substring match against the pre-answers (form fields).
-        for pat, val in self.answers.items():
-            if pat and (pat in key or key in pat):
-                self._log(f"[input] {prompt!r} -> {val!r} (form)")
-                return val
-        # 3. Fall back to a live dialog.
+        dynamic_matches = [
+            (len(pat), pat, fn)
+            for pat, fn in self.dynamic.items()
+            if pat and pat in key
+        ]
+        answer_matches = [
+            (len(pat), pat, val)
+            for pat, val in self.answers.items()
+            if pat and (pat in key or key in pat)
+        ]
+        best_dynamic = max(dynamic_matches, default=None, key=lambda item: item[0])
+        best_answer = max(answer_matches, default=None, key=lambda item: item[0])
+
+        # A longer form pattern is more specific than a generic dynamic one.
+        # Dynamic handlers retain priority on equal-length matches.
+        if best_answer is not None and (
+            best_dynamic is None or best_answer[0] > best_dynamic[0]
+        ):
+            val = best_answer[2]
+            self._log(f"[input] {prompt!r} -> {val!r} (form)")
+            return val
+        if best_dynamic is not None:
+            val = str(best_dynamic[2]())
+            self._log(f"[input] {prompt!r} -> {val!r} (auto)")
+            return val
+
+        # Fall back to a live dialog.
         text, ok = QInputDialog.getText(None, "Input requested", str(prompt))
         val = text if ok else ""
         self._log(f"[input] {prompt!r} -> {val!r} (dialog)")
@@ -574,15 +599,14 @@ _QT_FIGURE_WINDOWS = []
 
 
 class QtFigureDialog(QDialog):
-    """Modal Qt dialog embedding a LIVE, interactive matplotlib figure.
+    """Sequential Qt window embedding a LIVE, interactive matplotlib figure.
 
     The actual matplotlib ``Figure`` is embedded via ``FigureCanvasQTAgg`` with a
     ``NavigationToolbar2QT``, so the preview is fully interactive — pan, zoom-to-
     rectangle, home/back/forward, and the toolbar's own save button — inside the
-    Qt dialog (no separate matplotlib backend window). Shown with ``exec_()`` so
-    it BLOCKS (responsively) until closed: figures preview one at a time and the
-    next only appears after the current is dismissed. "Next figure ▶" (and the
-    close box / Esc) advances; "Skip remaining" cancels previews for this run.
+    Qt dialog (no separate matplotlib backend window). A dedicated Qt event
+    loop keeps the main GUI responsive while pausing analysis until this window
+    closes. "Next figure ▶" advances; "Skip remaining" cancels later previews.
 
     The dialog does NOT own the figure: the caller keeps it alive during
     ``exec_()`` and the plotting code's ``plt.close(fig)`` frees it afterward, so
@@ -594,7 +618,11 @@ class QtFigureDialog(QDialog):
     def __init__(self, fig, title="Figure", parent=None):
         super().__init__(parent)
         self.setWindowTitle(title)
-        self.setModal(True)
+        self.setModal(False)
+        # On Windows an unowned modal dialog can open behind the main GUI. Keep
+        # previews above their owner so a running analysis never appears hung
+        # while waiting for an invisible dialog to close.
+        self.setWindowFlag(Qt.WindowStaysOnTopHint, True)
         from matplotlib.backends.backend_qt5agg import (
             FigureCanvasQTAgg, NavigationToolbar2QT)
         self._fig = fig
@@ -607,14 +635,27 @@ class QtFigureDialog(QDialog):
 
         row = QHBoxLayout()
         row.addStretch(1)
-        skip = QPushButton("Skip remaining")
-        skip.clicked.connect(self._skip)
-        row.addWidget(skip)
-        nxt = QPushButton("Next figure ▶")
-        nxt.setDefault(True)
-        nxt.clicked.connect(self.accept)
-        row.addWidget(nxt)
+        self._skip_button = QPushButton("Skip remaining")
+        self._skip_button.setAutoDefault(False)
+        self._skip_button.clicked.connect(self._skip)
+        row.addWidget(self._skip_button)
+        self._next_button = QPushButton("Next figure ▶")
+        # Never make this the dialog default: the key/mouse event that launched
+        # the analysis step can otherwise carry into the nested modal event loop
+        # and accept the preview before Windows paints it.
+        self._next_button.setAutoDefault(False)
+        self._next_button.setDefault(False)
+        self._next_button.clicked.connect(self._next)
+        row.addWidget(self._next_button)
         v.addLayout(row)
+
+        # Ignore accidental accept events during the opening transition. The
+        # buttons become available once the dialog has had time to paint.
+        self._can_close = False
+        self._skip_button.setEnabled(False)
+        self._next_button.setEnabled(False)
+        self._allow_accept = False
+        QTimer.singleShot(750, self._enable_actions)
 
         # Size to the figure's rendered size (bounded), plus toolbar/buttons.
         try:
@@ -635,10 +676,34 @@ class QtFigureDialog(QDialog):
             pass
 
     def _skip(self):
+        if not self._can_close:
+            return
         QtFigureDialog._skip_rest = True
-        self.accept()
+        self._allow_accept = True
+        self.done(QDialog.Accepted)
+
+    def _next(self):
+        if self._can_close:
+            self._allow_accept = True
+            self.done(QDialog.Accepted)
+
+    def _enable_actions(self):
+        self._can_close = True
+        self._skip_button.setEnabled(True)
+        self._next_button.setEnabled(True)
+        self._canvas.setFocus(Qt.OtherFocusReason)
+
+    def accept(self):
+        """Ignore generic Qt acceptance; only our explicit buttons may close."""
+        return
 
     def done(self, r):
+        # QDialog/default-button/key propagation can call accept()/done(1)
+        # without a visible user action. Never allow that path to close a
+        # preview. _next() and _skip() set the one-shot authorization first.
+        if r == QDialog.Accepted and not self._allow_accept:
+            return
+        self._allow_accept = False
         self._detach()
         super().done(r)
 
@@ -662,11 +727,10 @@ class MatplotlibPreviewPatch:
     doesn't display. For the duration of a cell run, when ``preview_figures`` is
     truthy this patch replaces ``plt.show`` so that instead of matplotlib drawing
     its own window, it embeds the LIVE figure in an interactive
-    :class:`QtFigureDialog` (pan/zoom toolbar) shown modally — one figure at a
-    time, blocking until closed. The dialog detaches the canvas on close, so the
-    plotting code's ``plt.close(fig)`` right after safely frees the figure (no
-    leak). Saving is untouched (it already ran in ``save_figure_multi`` before
-    ``plt.show``).
+    :class:`QtFigureDialog` (pan/zoom toolbar) shown one at a time. A local
+    :class:`QEventLoop` pauses the analysis while leaving the main GUI responsive;
+    closing the window or clicking Next releases that loop, then the next
+    analysis-level ``plt.show`` creates the next preview. Saving is untouched.
 
     When preview is off, ``plt.show`` is a harmless no-op (headless) and
     ``plt.close`` is normal.
@@ -692,15 +756,33 @@ class MatplotlibPreviewPatch:
                     return
                 title = (fig._suptitle.get_text() if fig._suptitle
                          else f"Figure {fig.number}")
-                # Embed the LIVE figure so the preview is interactive (pan/zoom).
-                dlg = QtFigureDialog(fig, title=title or "Figure")
+                # Own the preview by the active GUI window. An unparented modal
+                # QDialog can be placed behind the main window on Windows even
+                # though exec_() starts its event loop successfully.
+                parent = QApplication.activeWindow()
+                if parent is None:
+                    parent = next(
+                        (w for w in QApplication.topLevelWidgets()
+                         if isinstance(w, MainWindow) and w.isVisible()), None)
+                dlg = QtFigureDialog(fig, title=title or "Figure", parent=parent)
+                wait_loop = QEventLoop()
                 _QT_FIGURE_WINDOWS.append(dlg)
-                log(f"[preview] figure: {title!r} (interactive; close to continue)")
-                dlg.exec_()                  # BLOCK until closed -> sequential
-                try:
-                    _QT_FIGURE_WINDOWS.remove(dlg)
-                except ValueError:
-                    pass
+                def _finished(result, _dlg=dlg, _title=title):
+                    try:
+                        _QT_FIGURE_WINDOWS.remove(_dlg)
+                    except ValueError:
+                        pass
+                    log(f"[preview] closed: {_title!r} (result={result})")
+                    wait_loop.quit()
+                dlg.finished.connect(_finished)
+                dlg.show()
+                dlg.raise_()
+                dlg.activateWindow()
+                QApplication.processEvents()
+                log(f"[preview] shown: {title!r} "
+                    "(interactive; close or click Next for the next figure)")
+                if dlg.isVisible():
+                    wait_loop.exec_()
             except Exception as _e:          # never let preview break a run
                 log(f"[preview] Qt preview failed ({_e})")
 
@@ -722,18 +804,20 @@ class IntrinsicPreviewDialog(QDialog):
     GUI. The package version calls ``pg.exec()`` — a BLOCKING nested Qt loop —
     which deadlocks the already-running GUI (the "Not Responding" freeze). This
     dialog instead renders the trace inline and gathers all the per-cell answers
-    (Include? / neuron type / height / R current step) in a single form, driven
+    (Include? / neuron type / height / R current step / Whole-cell region) in a
+    single form, driven
     by ``QDialog.exec_()`` (a proper modal loop that keeps the main window
     responsive). One dialog per cell in the pre-check loop.
 
     Collected values map back to the package's call sites:
       * returns ``(user_ans, cell_type, height)`` exactly like the original;
-      * stashes the R current step (pA) so the verbatim ``input('...which
-        current step...')`` that follows is answered per cell (see
+      * stashes the R current step and canonical Whole-cell region so the two
+        verbatim ``input(...)`` calls that follow are answered per cell (see
         ``install_intrinsic_preview``).
     """
 
-    def __init__(self, data, sample_rate, cell_no, default_step=-200, parent=None):
+    def __init__(self, data, sample_rate, cell_no, default_step=-200,
+                 brain_region_default=None, parent=None):
         super().__init__(parent)
         self.setWindowTitle(f"Cell {cell_no} — intrinsic preview")
         self.setModal(True)
@@ -769,6 +853,12 @@ class IntrinsicPreviewDialog(QDialog):
         self.step = QLineEdit(str(default_step))
         self.step.setPlaceholderText(str(default_step))
         grid.addWidget(self.step, 3, 1)
+        grid.addWidget(QLabel("Whole-cell brain region"), 4, 0)
+        self.brain_region = QLineEdit(
+            "" if brain_region_default is None else str(brain_region_default))
+        self.brain_region.setPlaceholderText(
+            "Required (RSP and RSC are stored as RSC)")
+        grid.addWidget(self.brain_region, 4, 1)
         v.addWidget(form)
 
         # Grey out type/height/step when "Include" is unchecked.
@@ -777,18 +867,27 @@ class IntrinsicPreviewDialog(QDialog):
 
         bb = QDialogButtonBox()
         bb.addButton("Next cell ▶", QDialogButtonBox.AcceptRole)
-        bb.accepted.connect(self.accept)
+        bb.accepted.connect(self._accept_if_valid)
         v.addWidget(bb)
 
     def _sync_enabled(self, on):
         self.ctype.setEnabled(on)
         self.height.setEnabled(on)
         self.step.setEnabled(on)
+        self.brain_region.setEnabled(on)
+
+    def _accept_if_valid(self):
+        if self.include.isChecked() and not self.brain_region.text().strip():
+            QMessageBox.warning(
+                self, "Brain region required",
+                "Enter the Whole-cell brain region for this accepted cell.")
+            return
+        self.accept()
 
     def values(self):
-        """Return ((user_ans, cell_type, height), r_step)."""
+        """Return ((user_ans, cell_type, height), r_step, whole_region)."""
         if not self.include.isChecked():
-            return ("NO", None, None), self.result_step
+            return ("NO", None, None), self.result_step, None
         ctype = self.ctype.text().strip().upper() or "MSN"
         try:
             height = float(self.height.text().strip())
@@ -799,7 +898,9 @@ class IntrinsicPreviewDialog(QDialog):
                 else self.result_step
         except ValueError:
             step = self.result_step
-        return ("YES", ctype, height), step
+        from sippylab_analysis.analysis_helpers import canonical_brain_region
+        region = canonical_brain_region(self.brain_region.text())
+        return ("YES", ctype, height), step, region
 
 
 def install_intrinsic_preview(ns, gui_input, parent=None):
@@ -807,20 +908,23 @@ def install_intrinsic_preview(ns, gui_input, parent=None):
 
     The replacement shows :class:`IntrinsicPreviewDialog` (embedded trace + one
     combined form) instead of the package's blocking ``pg.exec()`` popup, and
-    queues each cell's R current step so the verbatim ``input('...which current
-    step...')`` that runs right after is answered per cell. ``gui_input`` is the
+    queues each cell's R current step and Whole-cell region so the verbatim
+    ``input(...)`` calls that run right after are answered per cell. ``gui_input`` is the
     session :class:`GuiInput` shim; we register a dynamic answerer on it.
     """
-    state = {"cell_no": 0, "steps": []}   # steps: FIFO of chosen R-steps (pA)
+    state = {"cell_no": 0, "steps": [], "regions": []}
 
-    def _preview(data, sample_rate):
+    def _preview(data, sample_rate, *, cell_id=None, brain_region_default=None):
         state["cell_no"] += 1
-        dlg = IntrinsicPreviewDialog(data, sample_rate, state["cell_no"],
-                                     default_step=-200, parent=parent)
+        displayed_cell = cell_id if cell_id is not None else state["cell_no"]
+        dlg = IntrinsicPreviewDialog(
+            data, sample_rate, displayed_cell, default_step=-200,
+            brain_region_default=brain_region_default, parent=parent)
         dlg.exec_()                       # responsive modal loop (no freeze)
-        (ans, ctype, height), step = dlg.values()
+        (ans, ctype, height), step, region = dlg.values()
         if ans == "YES":
             state["steps"].append(step)   # consumed by the input() shim below
+            state["regions"].append(region)
         return ans, ctype, height
 
     ns["intrinsic_plotting_preview"] = _preview
@@ -828,6 +932,9 @@ def install_intrinsic_preview(ns, gui_input, parent=None):
     gui_input.set_dynamic("which current step",
                           lambda: str(state["steps"].pop(0))
                           if state["steps"] else "-200")
+    gui_input.set_dynamic("whole-cell brain region",
+                          lambda: state["regions"].pop(0)
+                          if state["regions"] else "")
 
 
 # Overlay colors for behavior tone/trial bars (RGBA), matching the package.
@@ -852,16 +959,21 @@ class BehaviorPreviewDialog(QDialog):
       * Include this sweep?            -> maps to the package's ``user_ans``;
       * Onset / Offset (s)             -> the trim window (``start_ans``/``end_ans``);
       * Remove other sweeps of cell?   -> the follow-up ``input()`` on reject;
-      * Keep LFP data?                 -> the follow-up ``input()`` on accept.
+      * Keep LFP data?                 -> the follow-up ``input()`` on accept;
+      * LFP brain region               -> cached per cell but always editable;
+                                          corrections update all retained rows.
 
-    ``values()`` returns ``((user_ans, onset, offset), remove_other, keep_lfp)``.
+    ``values()`` also returns the canonical LFP region.
     Driven by ``QDialog.exec_()`` (responsive modal loop) — no freeze.
     """
 
     def __init__(self, data, sample_rate, pulse_frame, sweep_type,
-                 sweep_no, parent=None):
+                 sweep_no, *, cell_id=None, lfp_region_default=None,
+                 lfp_region_cached=None, parent=None):
         super().__init__(parent)
-        self.setWindowTitle(f"Sweep {sweep_no} — behavior preview ({sweep_type})")
+        cell_label = f"Cell {cell_id}, " if cell_id is not None else ""
+        self.setWindowTitle(
+            f"{cell_label}Sweep {sweep_no} — behavior preview ({sweep_type})")
         self.setModal(True)
         self.resize(1000, 780)
         self._tmax = 0.0
@@ -919,18 +1031,31 @@ class BehaviorPreviewDialog(QDialog):
         grid.addWidget(QLabel("Keep LFP data for this sweep?"), 3, 0)
         self.keep_lfp = QComboBox(); self.keep_lfp.addItems(["YES", "NO"])
         grid.addWidget(self.keep_lfp, 3, 1)
-        grid.addWidget(QLabel("If excluded: remove other sweeps of this cell?"), 4, 0)
+        grid.addWidget(QLabel("LFP brain region"), 4, 0)
+        self.lfp_region = QLineEdit(
+            "" if lfp_region_cached is None and lfp_region_default is None
+            else str(lfp_region_cached if lfp_region_cached is not None
+                     else lfp_region_default))
+        self.lfp_region.setPlaceholderText(
+            "Required when LFP is kept (RSP is stored as RSC)")
+        if lfp_region_cached is not None:
+            self.lfp_region.setToolTip(
+                "Cached for this cell. Edit it to correct all retained LFP "
+                "sweeps for the cell.")
+        grid.addWidget(self.lfp_region, 4, 1)
+        grid.addWidget(QLabel("If excluded: remove other sweeps of this cell?"), 5, 0)
         self.remove_other = QComboBox(); self.remove_other.addItems(["NO", "YES"])
-        grid.addWidget(self.remove_other, 4, 1)
+        grid.addWidget(self.remove_other, 5, 1)
         v.addWidget(form)
 
         # Enable the include-only fields vs the exclude-only field.
         self.include.toggled.connect(self._sync_enabled)
+        self.keep_lfp.currentTextChanged.connect(self._sync_lfp_region)
         self._sync_enabled(self.include.isChecked())
 
         bb = QDialogButtonBox()
         bb.addButton("Next sweep ▶", QDialogButtonBox.AcceptRole)
-        bb.accepted.connect(self.accept)
+        bb.accepted.connect(self._accept_if_valid)
         v.addWidget(bb)
 
     def _sync_enabled(self, on):
@@ -938,11 +1063,27 @@ class BehaviorPreviewDialog(QDialog):
         self.offset.setEnabled(on)
         self.keep_lfp.setEnabled(on)
         self.remove_other.setEnabled(not on)
+        self._sync_lfp_region()
+
+    def _sync_lfp_region(self, *_args):
+        self.lfp_region.setEnabled(
+            self.include.isChecked() and self.keep_lfp.currentText() == "YES")
+
+    def _accept_if_valid(self):
+        if (self.include.isChecked()
+                and self.keep_lfp.currentText() == "YES"
+                and not self.lfp_region.text().strip()):
+            QMessageBox.warning(
+                self, "LFP brain region required",
+                "Enter the LFP brain region, or choose NO for Keep LFP data.")
+            return
+        self.accept()
 
     def values(self):
-        """Return ((user_ans, onset, offset), remove_other, keep_lfp)."""
+        """Return preview answers plus the canonical LFP region."""
         if not self.include.isChecked():
-            return ("NO", None, None), self.remove_other.currentText(), "YES"
+            return (("NO", None, None), self.remove_other.currentText(),
+                    "YES", None)
         try:
             onset = float(self.onset.text().strip() or 0.0)
         except ValueError:
@@ -954,7 +1095,11 @@ class BehaviorPreviewDialog(QDialog):
             offset = self._tmax
         if self._tmax and offset > self._tmax:     # clamp like the package does
             offset = self._tmax
-        return ("YES", onset, offset), "NO", self.keep_lfp.currentText()
+        from sippylab_analysis.analysis_helpers import canonical_brain_region
+        region = (canonical_brain_region(self.lfp_region.text())
+                  if self.keep_lfp.currentText() == "YES" else None)
+        return (("YES", onset, offset), "NO", self.keep_lfp.currentText(),
+                region)
 
 
 def install_behavior_preview(ns, gui_input, parent=None):
@@ -962,23 +1107,52 @@ def install_behavior_preview(ns, gui_input, parent=None):
 
     Shows :class:`BehaviorPreviewDialog` (embedded trace + one combined form)
     instead of the package's blocking ``pg.exec()`` popup, and QUEUES the two
-    per-sweep follow-up answers so the verbatim ``input()`` calls that run after
+    per-sweep follow-up answers and first retained LFP region so the verbatim
+    ``input()`` calls that run after
     each preview ("Remove other sweeps of this cell?" and "Keep LFP data for this
-    sweep?") are answered per sweep. Returns the package's
+    sweep?") are answered per sweep. An edited cached LFP region is applied to
+    the script's per-cell cache and its prior retained rows before execution
+    continues. Returns the package's
     ``(user_ans, start_ans, end_ans)`` 3-tuple.
     """
-    state = {"sweep_no": 0, "remove": [], "keep_lfp": []}
+    state = {"sweep_no": 0, "remove": [], "keep_lfp": [],
+             "lfp_regions": [], "lfp_by_cell": {}}
 
-    def _preview(data, sample_rate, pulse_frame, sweep_type):
+    def _preview(data, sample_rate, pulse_frame, sweep_type, *, cell_id=None,
+                 lfp_region_default=None, lfp_region_cached=None):
         state["sweep_no"] += 1
+        cache_key = int(cell_id) if cell_id is not None else None
+        cached = (state["lfp_by_cell"].get(cache_key)
+                  if cache_key is not None else None)
+        if cached is None:
+            cached = lfp_region_cached
         dlg = BehaviorPreviewDialog(data, sample_rate, pulse_frame, sweep_type,
-                                    state["sweep_no"], parent=parent)
+                                    state["sweep_no"], cell_id=cell_id,
+                                    lfp_region_default=lfp_region_default,
+                                    lfp_region_cached=cached, parent=parent)
         dlg.exec_()
-        (ans, onset, offset), remove_other, keep_lfp = dlg.values()
+        ((ans, onset, offset), remove_other, keep_lfp,
+         lfp_region) = dlg.values()
         if ans == "NO":
             state["remove"].append(remove_other)     # -> "Remove other sweeps?"
         else:
             state["keep_lfp"].append(keep_lfp)       # -> "Keep LFP data?"
+            if keep_lfp == "YES":
+                if cache_key is not None:
+                    state["lfp_by_cell"][cache_key] = lfp_region
+                applied_directly = False
+                setter = ns.get("_set_lfp_region_for_cell")
+                if cache_key is not None and callable(setter):
+                    setter(cache_key, lfp_region)
+                    applied_directly = True
+                elif cache_key is not None and isinstance(
+                        ns.get("lfp_region_by_cell"), dict):
+                    ns["lfp_region_by_cell"][cache_key] = lfp_region
+                    applied_directly = True
+                # Backward-compatible fallback for an older intermediate
+                # script that still asks for the first region after preview.
+                if not applied_directly and cached is None:
+                    state["lfp_regions"].append(lfp_region)
         return ans, onset, offset
 
     ns["Behavior_ephys_preview"] = _preview
@@ -988,6 +1162,9 @@ def install_behavior_preview(ns, gui_input, parent=None):
     gui_input.set_dynamic("keep lfp data",
                           lambda: state["keep_lfp"].pop(0)
                           if state["keep_lfp"] else "YES")
+    gui_input.set_dynamic("lfp brain region",
+                          lambda: state["lfp_regions"].pop(0)
+                          if state["lfp_regions"] else "")
 
 
 class ScriptRunner:
@@ -1142,79 +1319,196 @@ class ScriptRunner:
 #
 # Owner cells (verified against run_analysis.py assignment lines):
 #   cell 1 (Step 2, settings block, L89-102): all global params
-#   cell 4 (Step 5, SECTION 2.1, L798-804): firstlick_* + FIRSTLICK_* + vm_onset_ylim
-#   cell 5 (Step 6, SECTION 2.2, L944-951): spont_lick_xlim + SPONTLICK_*
-#   cell 6 (Step 7, SECTION 3.1, L1114): MOVEMENT_ONSET_Z
-#   cell 7 (Step 8, SECTION 3.2, L1514-1523): pupil_xlim/vm_onset_xlim/movement_z_*
+#   cell 4 (display Step 6): firstlick_* + FIRSTLICK_*
+#   cell 5 (display Step 7): spont_lick_* + SPONTLICK_*
+#   cell 6 (display Step 8): MOVEMENT_ONSET_Z + movement QC/data construction
+#   cell 7 (display Step 9): movement_* comparison/axis parameters
 _ANALYSIS_PARAM_KIND = {
     # global / sampling (settings block)
     "ws_fs": "int", "baseline": "float", "recording": "float",
     "baseline_sec": "float", "recording_sec": "float",
     "lick_threshold": "float", "min_ili_sec": "float",
     "min_trials_per_cell": "int",
-    "vm_xlim": "tuple", "vm_ylim": "tuple", "lick_ylim": "tuple",
-    "heatmap_vlim": "tuple",
+    # Section 2 manual comparison.
+    "comparison_signal": "choice:Whole-cell|LFP",
+    "comparison_lfp_region": "dynamic_lfp_region",
+    "comparison_group_a_cell_type": "dynamic_cell_type",
+    "comparison_group_a_behavior": "choice:Naive|Expert",
+    "comparison_group_a_outcome": "choice:Hit|Miss|False Alarm|Correct Rejection|Catch Hit|Catch Miss",
+    "comparison_group_b_cell_type": "dynamic_cell_type",
+    "comparison_group_b_behavior": "choice:Naive|Expert",
+    "comparison_group_b_outcome": "choice:Hit|Miss|False Alarm|Correct Rejection|Catch Hit|Catch Miss",
+    "comparison_timebin_test": "choice:Mann-Whitney|Wilcoxon|None",
+    "comparison_metric_test": "choice:Mann-Whitney|Wilcoxon|None",
+    "comparison_xlim": "tuple", "comparison_vm_ylim": "tuple_or_none",
+    "comparison_lfp_ylim": "tuple_or_none",
+    "comparison_vm_heatmap_vlim": "tuple_or_none",
+    "comparison_lfp_heatmap_vlim": "tuple_or_none",
+    "comparison_lick_ylim": "tuple_or_none",
+    "comparison_ap_ylim": "tuple_or_none", "comparison_min_trials": "int",
+    "comparison_baseline_window": "tuple", "comparison_delta_window": "tuple",
+    "comparison_slope_window": "tuple", "comparison_auc_window": "tuple",
+    "comparison_bin_ms": "int", "comparison_event_bin_ms": "int",
     # passive Whitenoise / Chords (settings block)
     "passive_baseline_sec": "float", "passive_record_sec": "float",
     "passive_stim_dur_sec": "float", "passive_xlim": "tuple",
     "passive_ylim": "tuple", "passive_heatmap_vlim": "tuple",
+    "passive_lfp_ylim": "tuple_or_none",
+    "passive_lfp_heatmap_vlim": "tuple_or_none",
     # DLC root (settings block)
     "DLC_GOODTRACK_ROOT": "text",
     # passive representative cell selectors — editable ON their own rep steps
     "wn_rep_mouse": "text", "wn_rep_cell": "int", "wn_rep_ctype": "text",
     "ch_rep_mouse": "text", "ch_rep_cell": "int", "ch_rep_ctype": "text",
+    # Separate Go/No-Go representative sample.
+    "gonogo_rep_signal": "choice:Whole-cell|LFP",
+    "gonogo_rep_lfp_region": "dynamic_lfp_region",
+    "gonogo_rep_mouse": "dynamic_mouse", "gonogo_rep_cell": "int",
+    "gonogo_rep_xlim": "tuple", "gonogo_rep_vm_ylim": "tuple_or_none",
+    "gonogo_rep_lfp_ylim": "tuple_or_none",
     # passive movement params — editable ON the movement steps (like §3.2)
     "wn_movement_onset_z": "float", "ch_movement_onset_z": "float",
     "wn_movement_z_ylim": "tuple", "wn_vm_onset_ylim": "tuple",
+    "wn_lfp_onset_ylim": "tuple_or_none",
     "ch_movement_z_ylim": "tuple", "ch_vm_onset_ylim": "tuple",
+    "ch_lfp_onset_ylim": "tuple_or_none",
     "wn_movement_z_xlim": "tuple", "wn_vm_onset_xlim": "tuple",
     "ch_movement_z_xlim": "tuple", "ch_vm_onset_xlim": "tuple",
     # Section 4.5 representative intrinsic cell (GoNoGo)
     "rep_mouse": "text", "rep_cell": "int", "rep_ctype": "text",
-    # Section 2.1 (first-lick)
+    # Section 2.1 (first-lick selected comparison)
+    "firstlick_signal": "choice:Whole-cell|LFP",
+    "firstlick_lfp_region": "dynamic_lfp_region",
+    "firstlick_group_a_cell_type": "dynamic_cell_type",
+    "firstlick_group_a_behavior": "choice:Naive|Expert",
+    "firstlick_group_a_outcome": "choice:Hit|False Alarm",
+    "firstlick_group_b_cell_type": "dynamic_cell_type",
+    "firstlick_group_b_behavior": "choice:Naive|Expert",
+    "firstlick_group_b_outcome": "choice:Hit|False Alarm",
+    "firstlick_timebin_test": "choice:Mann-Whitney|Wilcoxon|None",
+    "firstlick_min_trials": "int", "firstlick_bin_ms": "int",
+    "firstlick_event_bin_ms": "int",
     "firstlick_xlim": "tuple", "FIRSTLICK_WINDOW": "tuple",
     "FIRSTLICK_EXCLUDE_PRE_SEC": "float", "FIRSTLICK_LICK_DEBOUNCE_SEC": "float",
-    "vm_onset_ylim": "tuple",
-    # Section 2.2 (spontaneous lick)
+    "firstlick_vm_ylim": "tuple", "firstlick_lfp_ylim": "tuple_or_none",
+    "firstlick_vm_heatmap_vlim": "tuple_or_none",
+    "firstlick_lfp_heatmap_vlim": "tuple_or_none",
+    # Section 2.2 (spontaneous lick selected comparison)
+    "spont_lick_signal": "choice:Whole-cell|LFP",
+    "spont_lick_lfp_region": "dynamic_lfp_region",
+    "spont_lick_group_a_cell_type": "dynamic_cell_type",
+    "spont_lick_group_a_behavior": "choice:Naive|Expert",
+    "spont_lick_group_b_cell_type": "dynamic_cell_type",
+    "spont_lick_group_b_behavior": "choice:Naive|Expert",
+    "spont_lick_timebin_test": "choice:Mann-Whitney|Wilcoxon|None",
+    "spont_lick_min_trials": "int", "spont_lick_bin_ms": "int",
     "spont_lick_xlim": "tuple", "SPONTLICK_BASELINE_WIN": "tuple",
     "SPONTLICK_TONE_PRE_SEC": "float", "SPONTLICK_TONE_POST_SEC": "float",
+    "spont_lick_vm_ylim": "tuple", "spont_lick_lfp_ylim": "tuple_or_none",
+    "spont_lick_vm_heatmap_vlim": "tuple_or_none",
+    "spont_lick_lfp_heatmap_vlim": "tuple_or_none",
     # Section 3.1 (movement datasets)
     "MOVEMENT_ONSET_Z": "float",
-    # Section 3.2 (movement viz)
+    # Section 3.2 (one selected movement comparison)
+    "movement_family": "choice:Tone-aligned movement|Signal at movement onset",
+    "movement_signal": "choice:Whole-cell|LFP",
+    "movement_lfp_region": "dynamic_lfp_region",
+    "movement_tone_signal": "choice:Pupil|Whisker|Face",
+    "movement_onset_event": (
+        "choice:PupilDilation|PupilConstriction|Whisker|WhiskerNoLick|"
+        "WhiskerWithLick|Face|FaceNoLick|FaceWithLick"),
+    "movement_group_a_cell_type": "dynamic_cell_type",
+    "movement_group_a_behavior": "choice:Naive|Expert",
+    "movement_group_a_outcome": "choice:Hit|Miss|False Alarm|Correct Rejection|Catch Hit|Catch Miss",
+    "movement_group_b_cell_type": "dynamic_cell_type",
+    "movement_group_b_behavior": "choice:Naive|Expert",
+    "movement_group_b_outcome": "choice:Hit|Miss|False Alarm|Correct Rejection|Catch Hit|Catch Miss",
+    "movement_timebin_test": "choice:Mann-Whitney|Wilcoxon|None",
+    "movement_min_trials": "int", "movement_bin_ms": "int",
+    "movement_event_bin_ms": "int",
     "pupil_xlim": "tuple", "vm_onset_xlim": "tuple", "movement_z_ylim": "tuple",
+    "movement_vm_onset_ylim": "tuple",
+    "movement_lfp_onset_ylim": "tuple_or_none",
     "movement_z_heatmap_vlim": "tuple", "vm_onset_heatmap_vlim": "tuple",
+    "lfp_onset_heatmap_vlim": "tuple_or_none",
 }
 
 _ANALYSIS_PARAM_OWNER = {
     # cell 1 = settings step (global params)
     "ws_fs": 1, "baseline": 1, "recording": 1, "baseline_sec": 1,
     "recording_sec": 1, "lick_threshold": 1, "min_ili_sec": 1,
-    "min_trials_per_cell": 1, "vm_xlim": 1, "vm_ylim": 1, "lick_ylim": 1,
-    "heatmap_vlim": 1,
+    "min_trials_per_cell": 1,
+    # cell 3 = one manually configured Section 2 comparison.
+    "comparison_signal": 3, "comparison_lfp_region": 3,
+    "comparison_group_a_cell_type": 3, "comparison_group_a_behavior": 3,
+    "comparison_group_a_outcome": 3, "comparison_group_b_cell_type": 3,
+    "comparison_group_b_behavior": 3, "comparison_group_b_outcome": 3,
+    "comparison_timebin_test": 3, "comparison_metric_test": 3,
+    "comparison_xlim": 3, "comparison_vm_ylim": 3,
+    "comparison_lfp_ylim": 3, "comparison_vm_heatmap_vlim": 3,
+    "comparison_lfp_heatmap_vlim": 3, "comparison_lick_ylim": 3,
+    "comparison_ap_ylim": 3, "comparison_min_trials": 3,
+    "comparison_baseline_window": 3, "comparison_delta_window": 3,
+    "comparison_slope_window": 3, "comparison_auc_window": 3,
+    "comparison_bin_ms": 3, "comparison_event_bin_ms": 3,
     # cell 1 = settings step (passive params too)
     "passive_baseline_sec": 1, "passive_record_sec": 1,
     "passive_stim_dur_sec": 1, "passive_xlim": 1, "passive_ylim": 1,
-    "passive_heatmap_vlim": 1,
+    "passive_heatmap_vlim": 1, "passive_lfp_ylim": 1,
+    "passive_lfp_heatmap_vlim": 1,
     "DLC_GOODTRACK_ROOT": 1,
-    # cell 14 = WN movement step; cell 15 = Chords movement step
-    "wn_movement_onset_z": 14, "wn_movement_z_ylim": 14, "wn_vm_onset_ylim": 14,
-    "wn_movement_z_xlim": 14, "wn_vm_onset_xlim": 14,
-    "ch_movement_onset_z": 15, "ch_movement_z_ylim": 15, "ch_vm_onset_ylim": 15,
-    "ch_movement_z_xlim": 15, "ch_vm_onset_xlim": 15,
-    # cell 16 = WN representative step; cell 17 = Chords representative step
-    "wn_rep_mouse": 16, "wn_rep_cell": 16, "wn_rep_ctype": 16,
-    "ch_rep_mouse": 17, "ch_rep_cell": 17, "ch_rep_ctype": 17,
+    # cell 15 = WN movement step; cell 16 = Chords movement step
+    "wn_movement_onset_z": 15, "wn_movement_z_ylim": 15, "wn_vm_onset_ylim": 15,
+    "wn_lfp_onset_ylim": 15,
+    "wn_movement_z_xlim": 15, "wn_vm_onset_xlim": 15,
+    "ch_movement_onset_z": 16, "ch_movement_z_ylim": 16, "ch_vm_onset_ylim": 16,
+    "ch_lfp_onset_ylim": 16,
+    "ch_movement_z_xlim": 16, "ch_vm_onset_xlim": 16,
+    # cell 17 = WN representative step; cell 18 = Chords representative step
+    "wn_rep_mouse": 17, "wn_rep_cell": 17, "wn_rep_ctype": 17,
+    "ch_rep_mouse": 18, "ch_rep_cell": 18, "ch_rep_ctype": 18,
+    # cell 19 = Go/No-Go representative sample.
+    "gonogo_rep_signal": 19, "gonogo_rep_lfp_region": 19,
+    "gonogo_rep_mouse": 19, "gonogo_rep_cell": 19,
+    "gonogo_rep_xlim": 19, "gonogo_rep_vm_ylim": 19,
+    "gonogo_rep_lfp_ylim": 19,
     # cell 4 = SECTION 2.1
+    "firstlick_signal": 4, "firstlick_lfp_region": 4,
+    "firstlick_group_a_cell_type": 4, "firstlick_group_a_behavior": 4,
+    "firstlick_group_a_outcome": 4, "firstlick_group_b_cell_type": 4,
+    "firstlick_group_b_behavior": 4, "firstlick_group_b_outcome": 4,
+    "firstlick_timebin_test": 4, "firstlick_min_trials": 4,
+    "firstlick_bin_ms": 4, "firstlick_event_bin_ms": 4,
     "firstlick_xlim": 4, "FIRSTLICK_WINDOW": 4, "FIRSTLICK_EXCLUDE_PRE_SEC": 4,
-    "FIRSTLICK_LICK_DEBOUNCE_SEC": 4, "vm_onset_ylim": 4,
+    "FIRSTLICK_LICK_DEBOUNCE_SEC": 4, "firstlick_vm_ylim": 4,
+    "firstlick_lfp_ylim": 4, "firstlick_vm_heatmap_vlim": 4,
+    "firstlick_lfp_heatmap_vlim": 4,
     # cell 5 = SECTION 2.2
+    "spont_lick_signal": 5, "spont_lick_lfp_region": 5,
+    "spont_lick_group_a_cell_type": 5, "spont_lick_group_a_behavior": 5,
+    "spont_lick_group_b_cell_type": 5, "spont_lick_group_b_behavior": 5,
+    "spont_lick_timebin_test": 5, "spont_lick_min_trials": 5,
+    "spont_lick_bin_ms": 5,
     "spont_lick_xlim": 5, "SPONTLICK_BASELINE_WIN": 5,
     "SPONTLICK_TONE_PRE_SEC": 5, "SPONTLICK_TONE_POST_SEC": 5,
+    "spont_lick_vm_ylim": 5, "spont_lick_lfp_ylim": 5,
+    "spont_lick_vm_heatmap_vlim": 5,
+    "spont_lick_lfp_heatmap_vlim": 5,
     # cell 6 = SECTION 3.1
     "MOVEMENT_ONSET_Z": 6,
     # cell 7 = SECTION 3.2
+    "movement_family": 7, "movement_signal": 7,
+    "movement_lfp_region": 7, "movement_tone_signal": 7,
+    "movement_onset_event": 7,
+    "movement_group_a_cell_type": 7, "movement_group_a_behavior": 7,
+    "movement_group_a_outcome": 7, "movement_group_b_cell_type": 7,
+    "movement_group_b_behavior": 7, "movement_group_b_outcome": 7,
+    "movement_timebin_test": 7, "movement_min_trials": 7,
+    "movement_bin_ms": 7, "movement_event_bin_ms": 7,
     "pupil_xlim": 7, "vm_onset_xlim": 7, "movement_z_ylim": 7,
+    "movement_vm_onset_ylim": 7, "movement_lfp_onset_ylim": 7,
     "movement_z_heatmap_vlim": 7, "vm_onset_heatmap_vlim": 7,
+    "lfp_onset_heatmap_vlim": 7,
     # cell 11 = SECTION 4.5 representative intrinsic cell (GoNoGo)
     "rep_mouse": 11, "rep_cell": 11, "rep_ctype": 11,
 }
@@ -1227,6 +1521,16 @@ _INPUT_FORMS = {
     "svg?": ("Save SVG?", "yesno", "NO"),
     "png?": ("Save PNG?", "yesno", "NO"),
     "preview figures": ("Preview figures?", "yesno", "NO"),
+    "qc samples to preview": (
+        "QC samples to preview (number or ALL)", "text", "5"),
+    "current injection range to plot": (
+        "Current injection range (pA; MIN:MAX or ALL)", "text", "ALL"),
+    "optopatch time range to plot": (
+        "Optopatch time range (seconds; START:END or ALL)", "text", "ALL"),
+    "whole-cell brain region to analyze": (
+        "Whole-cell brain region", "metadata_whole_region", ""),
+    "lfp brain region to analyze": (
+        "LFP brain region (or NONE)", "metadata_lfp_region", ""),
     "cell type(s) to analyze": ("Cell type(s) (e.g. D1,D2 or ALL)", "text", "ALL"),
     "bandpass filter the lfp": ("Bandpass filter LFP?", "yesno", "NO"),
     "low-cut frequency": ("LFP low-cut (Hz)", "text", "4"),
@@ -1417,6 +1721,8 @@ class CellTab(QWidget):
         self.step_no = step_no if step_no is not None else cell.index
         self.run_label = run_label          # text on this section's Run button
         self.head_prefix = head_prefix      # "Step" normally; "Sub-step" merged
+        self._auto_prerequisite = None
+        self._last_run_signature = None
         self._param_widgets = {}     # ns_name -> (widget, kind)
         self._input_widgets = {}     # prompt-substring -> (widget, kind)
         self._file_widgets = {}      # kind -> QLineEdit
@@ -1426,7 +1732,7 @@ class CellTab(QWidget):
     @property
     def layout_key(self):
         """Stable per-step key for saving/restoring this tab's dock layout."""
-        return f"{os.path.basename(self.runner.path)}::step{self.step_no}"
+        return f"{os.path.basename(self.runner.path)}::cell{self.cell.index}"
 
     def _add_dock(self, title, widget, area, obj):
         """Wrap ``widget`` in a movable/floatable QDockWidget and add it."""
@@ -1487,6 +1793,7 @@ class CellTab(QWidget):
                 w = self._make_param_widget(kind, default)
                 grid.addWidget(w, r, 1)
                 self._param_widgets[ns_name] = (w, kind)
+            self._wire_dependent_params()
             self._add_dock("Parameters (editable on this step)", gb,
                            Qt.LeftDockWidgetArea, "dock_params")
 
@@ -1521,17 +1828,36 @@ class CellTab(QWidget):
                         w = QComboBox()
                         w.addItems(["", "YES", "NO"])
                         w.setCurrentText(default)
+                    elif kind.startswith("metadata_"):
+                        w = QComboBox()
+                        w.setEditable(True)
+                        w.addItem("")
+                        if default:
+                            w.setCurrentText(default)
                     else:
                         w = QLineEdit(default)
                     grid.addWidget(w, r, 1)
                     self._input_widgets[sub] = (w, kind)
+                    if kind == "metadata_whole_region":
+                        w.currentTextChanged.connect(
+                            lambda _text: self._refresh_metadata_choices(
+                                preserve_region=True))
+                    elif kind == "metadata_recording":
+                        w.currentTextChanged.connect(
+                            self._update_recording_type_controls)
+                if any(kind.startswith("metadata_")
+                       for _, kind, _ in forms.values()):
+                    refresh = QPushButton("Refresh choices from loaded H5")
+                    refresh.clicked.connect(self._refresh_metadata_choices)
+                    grid.addWidget(refresh, len(forms), 0, 1, 2)
                 self._add_dock("Prompts (leave blank to be asked live)", gb,
                                Qt.LeftDockWidgetArea, "dock_prompts")
 
-        # Excluded mice/cells dock (Analysis Steps 4-8 only).
-        self._excl_mice = self._excl_cells = None
+        # Independent Whole-cell and LFP exclusions (analysis data steps only).
+        self._excl_mice = self._excl_cells = self._lfp_excl_mice = None
         if self._wants_exclusion_dock():
-            self._add_dock("Excluded mice / cells", self._build_exclusion_widget(),
+            self._add_dock("Whole-cell / LFP exclusions",
+                           self._build_exclusion_widget(),
                            Qt.LeftDockWidgetArea, "dock_exclude")
 
         # Source dock (bottom).
@@ -1579,17 +1905,18 @@ class CellTab(QWidget):
     def _wants_exclusion_dock(self):
         """Show the excluded-mice/cells dock on the analysis steps that build a
         dataset: GoNoGo Sections 2-3.2 (cells 3-7) and the passive Whitenoise/
-        Chords group + movement + representative cells (12-17). All of them call
+        Chords group + movement + representative cells (13-18). All of them call
         apply_exclusions(), so EXCLUDE_MICE/EXCLUDE_CELLS entered here take effect."""
         return (os.path.basename(self.runner.path) == "run_analysis.py"
-                and self.cell.index in (3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 17))
+                and self.cell.index in (
+                    2, 3, 4, 5, 6, 7, 13, 14, 15, 16, 17, 18, 19))
 
     def _is_section3_cell(self):
         """Section 3.1/3.2 cells (drive SECTION3_/SECTION32_EXCLUDE_MICE too)."""
         return self.cell.index in (6, 7)
 
     def _build_exclusion_widget(self):
-        """Two fields: excluded mice (comma/space) + excluded cells (M:C,…)."""
+        """Whole-cell mouse/cell fields plus an independent LFP mouse field."""
         w = QWidget()
         grid = QGridLayout(w)
         grid.addWidget(QLabel("Mice (e.g. MTH066, MTH067)"), 0, 0)
@@ -1600,6 +1927,10 @@ class CellTab(QWidget):
         self._excl_cells = QLineEdit(self._prefill_cells())
         self._excl_cells.setPlaceholderText("MTH084:2, MTH101:5")
         grid.addWidget(self._excl_cells, 1, 1)
+        grid.addWidget(QLabel("LFP mice only (e.g. MTH098, MTH101)"), 2, 0)
+        self._lfp_excl_mice = QLineEdit(self._prefill_lfp_mice())
+        self._lfp_excl_mice.setPlaceholderText("MTH098, MTH101")
+        grid.addWidget(self._lfp_excl_mice, 2, 1)
         return w
 
     def _prefill_mice(self):
@@ -1618,6 +1949,11 @@ class CellTab(QWidget):
                            str(raw))
         return ", ".join(f"{m}:{c}" for m, c in pairs)
 
+    def _prefill_lfp_mice(self):
+        raw = self.runner.defaults.get("LFP_EXCLUDE_MICE", "")
+        return ", ".join(
+            re.findall(r"['\"]([A-Za-z0-9_]+)['\"]", str(raw)))
+
     def _make_param_widget(self, kind, default=None):
         """Build a widget for a parameter, pre-filled with the code's default."""
         if kind == "bool":
@@ -1625,12 +1961,138 @@ class CellTab(QWidget):
             if default is not None:
                 w.setChecked(str(default).strip().lower() in ("true", "1", "yes"))
             return w
+        if kind.startswith("choice:"):
+            w = QComboBox()
+            w.addItems(kind.split(":", 1)[1].split("|"))
+            if default is not None and w.findText(str(default)) >= 0:
+                w.setCurrentText(str(default))
+            return w
+        if kind in ("dynamic_lfp_region", "dynamic_cell_type", "dynamic_mouse"):
+            w = QComboBox()
+            w.setEditable(True)
+            if default is not None:
+                w.addItem(str(default))
+                w.setCurrentText(str(default))
+            return w
         le = QLineEdit()
         le.setMaximumWidth(180)
         if default is not None:
             le.setText(str(default))
             le.setPlaceholderText(str(default))     # show default even if cleared
         return le
+
+    def _dynamic_values(self, kind):
+        """Dataset-backed values for Section 2 and representative selectors."""
+        ns = self.runner.ns
+        if kind == "dynamic_lfp_region":
+            by_region = ns.get("dataset_lfp_by_region", {})
+            if isinstance(by_region, dict) and by_region:
+                return sorted(str(v) for v in by_region)
+            df, column = ns.get("dataset_lfp"), "Brain_Region"
+        elif kind == "dynamic_cell_type":
+            df, column = ns.get("dataset_cells"), "Cell_type"
+        else:
+            frames = [ns.get("dataset_cells"), ns.get("dataset_lfp")]
+            values = set()
+            for frame in frames:
+                try:
+                    values.update(frame["Mouse_ID"].dropna().astype(str).str.strip())
+                except Exception:
+                    pass
+            return sorted(v for v in values if v)
+        try:
+            values = df[column].dropna().astype(str).str.strip()
+            return sorted(v for v in values.unique().tolist() if v)
+        except Exception:
+            return []
+
+    def _refresh_dynamic_choices(self):
+        for _name, (widget, kind) in self._param_widgets.items():
+            if kind not in ("dynamic_lfp_region", "dynamic_cell_type", "dynamic_mouse"):
+                continue
+            current = widget.currentText().strip()
+            values = self._dynamic_values(kind)
+            widget.blockSignals(True)
+            widget.clear(); widget.addItems(values)
+            if current and current not in values:
+                widget.addItem(current)
+            if current:
+                widget.setCurrentText(current)
+            widget.blockSignals(False)
+
+    def _wire_dependent_params(self):
+        """Enable only controls relevant to the selected signal mode."""
+        def _set_enabled(name, enabled):
+            if name in self._param_widgets:
+                self._param_widgets[name][0].setEnabled(enabled)
+
+        def _update():
+            if "comparison_signal" in self._param_widgets:
+                is_lfp = (self._param_widgets["comparison_signal"][0]
+                          .currentText() == "LFP")
+                for name in ("comparison_lfp_region", "comparison_lfp_ylim",
+                             "comparison_lfp_heatmap_vlim"):
+                    _set_enabled(name, is_lfp)
+                for name in ("comparison_group_a_cell_type",
+                             "comparison_group_b_cell_type",
+                             "comparison_vm_ylim",
+                             "comparison_vm_heatmap_vlim",
+                             "comparison_ap_ylim"):
+                    _set_enabled(name, not is_lfp)
+            if "gonogo_rep_signal" in self._param_widgets:
+                is_lfp = (self._param_widgets["gonogo_rep_signal"][0]
+                          .currentText() == "LFP")
+                for name in ("gonogo_rep_lfp_region", "gonogo_rep_lfp_ylim"):
+                    _set_enabled(name, is_lfp)
+                for name in ("gonogo_rep_cell", "gonogo_rep_vm_ylim"):
+                    _set_enabled(name, not is_lfp)
+
+            for prefix in ("firstlick", "spont_lick"):
+                signal_name = f"{prefix}_signal"
+                if signal_name not in self._param_widgets:
+                    continue
+                is_lfp = (self._param_widgets[signal_name][0]
+                          .currentText() == "LFP")
+                for name in (f"{prefix}_lfp_region", f"{prefix}_lfp_ylim",
+                             f"{prefix}_lfp_heatmap_vlim"):
+                    _set_enabled(name, is_lfp)
+                for name in (f"{prefix}_group_a_cell_type",
+                             f"{prefix}_group_b_cell_type",
+                             f"{prefix}_vm_ylim",
+                             f"{prefix}_vm_heatmap_vlim"):
+                    _set_enabled(name, not is_lfp)
+
+            if "movement_family" in self._param_widgets:
+                family_a = (self._param_widgets["movement_family"][0]
+                            .currentText() == "Tone-aligned movement")
+                is_lfp = (self._param_widgets["movement_signal"][0]
+                          .currentText() == "LFP")
+                _set_enabled("movement_lfp_region", is_lfp)
+                for name in ("movement_tone_signal",
+                             "movement_group_a_outcome",
+                             "movement_group_b_outcome", "pupil_xlim",
+                             "movement_z_ylim", "movement_z_heatmap_vlim"):
+                    _set_enabled(name, family_a)
+                for name in ("movement_onset_event", "vm_onset_xlim"):
+                    _set_enabled(name, not family_a)
+                for name in ("movement_group_a_cell_type",
+                             "movement_group_b_cell_type"):
+                    _set_enabled(name, (not family_a) and (not is_lfp))
+                _set_enabled("movement_vm_onset_ylim",
+                             (not family_a) and (not is_lfp))
+                _set_enabled("vm_onset_heatmap_vlim",
+                             (not family_a) and (not is_lfp))
+                _set_enabled("movement_lfp_onset_ylim",
+                             (not family_a) and is_lfp)
+                _set_enabled("lfp_onset_heatmap_vlim",
+                             (not family_a) and is_lfp)
+        for name in ("comparison_signal", "gonogo_rep_signal",
+                     "firstlick_signal", "spont_lick_signal",
+                     "movement_family", "movement_signal"):
+            if name in self._param_widgets:
+                self._param_widgets[name][0].currentTextChanged.connect(
+                    lambda _text, fn=_update: fn())
+        _update()
 
     def _input_forms_for_cell(self):
         """Which known prompt forms actually appear in this cell's source."""
@@ -1661,13 +2123,20 @@ class CellTab(QWidget):
         param names that were actually applied (non-blank) so the caller can
         override the cell's own assignment for exactly those names."""
         ns = self.runner.ns
+        self._refresh_dynamic_choices()
         applied = set()
         for ns_name, (w, kind) in self._param_widgets.items():
+            # Dependent Whole-cell/LFP controls that are disabled for the
+            # selected signal are intentionally inactive. Let the cell assign
+            # their neutral code defaults instead of submitting stale values.
+            if not w.isEnabled():
+                continue
             if kind == "bool":
                 ns[ns_name] = w.isChecked()
                 applied.add(ns_name)
                 continue
-            raw = w.text().strip()
+            raw = (w.currentText().strip() if isinstance(w, QComboBox)
+                   else w.text().strip())
             if raw == "":
                 continue                       # leave existing/default value
             try:
@@ -1678,6 +2147,15 @@ class CellTab(QWidget):
                 elif kind == "tuple":
                     parts = [p for p in re.split(r"[,\s]+", raw.strip("() ")) if p]
                     ns[ns_name] = tuple(float(p) for p in parts)
+                elif kind == "tuple_or_none":
+                    if raw.lower() in {"none", "auto"}:
+                        ns[ns_name] = None
+                    else:
+                        parts = [p for p in re.split(
+                            r"[,\s]+", raw.strip("() ")) if p]
+                        if len(parts) != 2:
+                            raise ValueError("expected MIN,MAX or AUTO")
+                        ns[ns_name] = tuple(float(p) for p in parts)
                 else:
                     ns[ns_name] = raw
                 applied.add(ns_name)
@@ -1690,22 +2168,31 @@ class CellTab(QWidget):
     def _apply_exclusions_to_ns(self):
         """Write the excluded-mice/cells fields into the namespace.
 
-        ``EXCLUDE_MICE`` (list[str]) and ``EXCLUDE_CELLS`` (list[(str,int)]) drive
-        the global filter; for the Section-3.1/3.2 tabs the same mouse list is
-        also mirrored into ``SECTION3_EXCLUDE_MICE`` / ``SECTION32_EXCLUDE_MICE``
-        so those sections exclude the same mice.
+        ``EXCLUDE_MICE`` / ``EXCLUDE_CELLS`` drive Whole-cell filtering.
+        ``LFP_EXCLUDE_MICE`` is independent and applies only to LFP animal-level
+        datasets. For Section 3.1/3.2, the Whole-cell mouse list is also mirrored
+        into the section-specific Whole-cell lists.
         """
         ns = self.runner.ns
         if self._excl_mice is not None:
-            mice = [m for m in re.split(r"[,\s]+", self._excl_mice.text().strip())
-                    if m]
-            ns["EXCLUDE_MICE"] = mice
+            raw_mice = self._excl_mice.text().strip()
+            if raw_mice:
+                mice = ([] if raw_mice.upper() in {"NONE", "CLEAR"} else
+                        [m for m in re.split(r"[,\s]+", raw_mice) if m])
+                ns["EXCLUDE_MICE"] = mice
+            else:
+                mice = list(ns.get("EXCLUDE_MICE", []))
             if self._is_section3_cell():
                 ns["SECTION3_EXCLUDE_MICE"] = list(mice)
                 ns["SECTION32_EXCLUDE_MICE"] = list(mice)
         if self._excl_cells is not None:
-            cells = []
-            for tok in self._excl_cells.text().split(","):
+            raw_cells = self._excl_cells.text().strip()
+            cells = ([] if raw_cells.upper() in {"NONE", "CLEAR"}
+                     else list(ns.get("EXCLUDE_CELLS", []))
+                     if not raw_cells else [])
+            cell_tokens = ([] if raw_cells.upper() in {"NONE", "CLEAR"}
+                           else raw_cells.split(","))
+            for tok in cell_tokens:
                 tok = tok.strip()
                 if not tok:
                     continue
@@ -1715,9 +2202,17 @@ class CellTab(QWidget):
                 else:
                     self._append_log(f"[warn] bad excluded-cell entry {tok!r} "
                                      f"(use MOUSE:CELL)\n")
-            ns["EXCLUDE_CELLS"] = cells
+            if raw_cells:
+                ns["EXCLUDE_CELLS"] = cells
+        if self._lfp_excl_mice is not None:
+            raw_lfp = self._lfp_excl_mice.text().strip()
+            if raw_lfp:
+                ns["LFP_EXCLUDE_MICE"] = (
+                    [] if raw_lfp.upper() in {"NONE", "CLEAR"} else
+                    [m for m in re.split(r"[,\s]+", raw_lfp) if m])
 
     def _collect_input_answers(self):
+        self._refresh_metadata_choices(preserve_region=True)
         answers = {}
         for sub, (w, kind) in self._input_widgets.items():
             val = w.currentText().strip() if isinstance(w, QComboBox) \
@@ -1725,6 +2220,76 @@ class CellTab(QWidget):
             if val != "":
                 answers[sub] = val
         return answers
+
+    def _input_validation_error(self, answers):
+        """Return a user-facing error for required Step-3 selections."""
+        whole_key = "whole-cell brain region to analyze"
+        lfp_key = "lfp brain region to analyze"
+        if whole_key in self._input_widgets and not answers.get(whole_key):
+            return ("Select a Whole-cell brain region in the Step 3 Prompts "
+                    "panel before running this step.")
+        if lfp_key in self._input_widgets and not answers.get(lfp_key):
+            lfp_box = self._input_widgets[lfp_key][0]
+            choices = [lfp_box.itemText(i).strip()
+                       for i in range(lfp_box.count())]
+            if any(choice and choice != "NONE" for choice in choices):
+                return ("Select an LFP brain region, or select NONE to skip "
+                        "LFP analysis, before running Step 3.")
+        return None
+
+    @staticmethod
+    def _replace_combo_items(combo, values, preserve=""):
+        values = [str(v) for v in values if str(v).strip()]
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem("")
+        combo.addItems(values)
+        if preserve and preserve in values:
+            combo.setCurrentText(preserve)
+        elif len(values) == 1:
+            combo.setCurrentText(values[0])
+        combo.blockSignals(False)
+
+    def _refresh_metadata_choices(self, _checked=False, preserve_region=False):
+        """Populate dependent Step-3 Whole-cell and LFP region choices."""
+        whole_entry = self._input_widgets.get(
+            "whole-cell brain region to analyze")
+        lfp_entry = self._input_widgets.get("lfp brain region to analyze")
+        if whole_entry is None and lfp_entry is None:
+            return
+        master = self.runner.ns.get(
+            "full_master_dataset", self.runner.ns.get("final_master_dataset"))
+        if master is None:
+            return
+        try:
+            from sippylab_analysis.analysis_helpers import (
+                recording_region_map_from_master, canonical_brain_region)
+            region_map = recording_region_map_from_master(master)
+        except Exception as exc:
+            self._append_log(f"[metadata] could not build choices: {exc}\n")
+            return
+        whole_box = whole_entry[0] if whole_entry is not None else None
+        lfp_box = lfp_entry[0] if lfp_entry is not None else None
+        old_whole = (canonical_brain_region(whole_box.currentText())
+                     if preserve_region and whole_box is not None else "")
+        old_lfp_text = (lfp_box.currentText().strip()
+                        if preserve_region and lfp_box is not None else "")
+        whole_regions = sorted(
+            region_map['Whole_Cell_Brain_Region'].dropna().astype(str).unique())
+        if whole_box is not None:
+            self._replace_combo_items(
+                whole_box, whole_regions, old_whole or "")
+        selected_whole = (canonical_brain_region(whole_box.currentText())
+                          if whole_box is not None else None)
+        lfp_map = region_map
+        if selected_whole is not None:
+            lfp_map = lfp_map[
+                lfp_map['Whole_Cell_Brain_Region'] == selected_whole]
+        lfp_regions = sorted(
+            lfp_map['LFP_Brain_Region'].dropna().astype(str).unique())
+        if lfp_box is not None:
+            self._replace_combo_items(
+                lfp_box, list(lfp_regions) + ["NONE"], old_lfp_text)
 
     def _collect_file_preset(self):
         preset = {}
@@ -1748,8 +2313,49 @@ class CellTab(QWidget):
     def _log_fn(self, s, raw=False):
         self._append_log(s if raw else (s + "\n"))
 
+    def _configuration_signature(self):
+        """Current visible configuration, used to invalidate derived datasets."""
+        def value(widget):
+            if isinstance(widget, QComboBox):
+                return widget.currentText()
+            if isinstance(widget, QCheckBox):
+                return widget.isChecked()
+            return widget.text() if hasattr(widget, "text") else repr(widget)
+        params = tuple(sorted(
+            (name, value(widget))
+            for name, (widget, _kind) in self._param_widgets.items()))
+        inputs = tuple(sorted(
+            (name, value(widget))
+            for name, (widget, _kind) in self._input_widgets.items()))
+        exclusions = tuple(
+            widget.text() if widget is not None else ""
+            for widget in (self._excl_mice, self._excl_cells,
+                           self._lfp_excl_mice))
+        return params, inputs, exclusions
+
     def run(self):
         self.log.clear()
+        if self._auto_prerequisite is not None:
+            required = (
+                "dataset_tone_mov", "dataset_onset_vm",
+                "dataset_lfp_tone_mov_by_region",
+                "dataset_lfp_onset_mov_by_region",
+            )
+            prereq_changed = (
+                self._auto_prerequisite._last_run_signature !=
+                self._auto_prerequisite._configuration_signature())
+            if (any(name not in self.runner.ns for name in required)
+                    or prereq_changed):
+                self._append_log(
+                    "[prerequisite] movement datasets are missing; running "
+                    "the shared QC/dataset step with its current QC setting.\n")
+                self._auto_prerequisite.run()
+                if "ok" not in self._auto_prerequisite.status.text():
+                    self.status.setText("● error")
+                    self.status.setStyleSheet("color:#c00")
+                    self._append_log(
+                        "[prerequisite] movement QC/dataset construction failed.\n")
+                    return
         missing = self.runner.missing_upstream(self.cell)
         if missing:
             ok = QMessageBox.question(
@@ -1771,8 +2377,15 @@ class CellTab(QWidget):
                 and re.search(r"(?m)^ANALYSIS_TYPE\s*=", self.cell.source)):
             self.runner.ns["ANALYSIS_TYPE"] = self.runner.mode_override
             applied = set(applied) | {"ANALYSIS_TYPE"}
+        input_answers = self._collect_input_answers()
+        validation_error = self._input_validation_error(input_answers)
+        if validation_error:
+            QMessageBox.warning(self, "Step 3 selection required",
+                                validation_error)
+            self._append_log(f"[input] {validation_error}\n")
+            return
         self.runner.configure_io(
-            input_answers=self._collect_input_answers(),
+            input_answers=input_answers,
             file_preset=self._collect_file_preset(),
             log_fn=self._log_fn)
 
@@ -1787,12 +2400,22 @@ class CellTab(QWidget):
         # Re-apply the form params AFTER the cell runs too (for downstream steps).
         if ok:
             self._apply_params_to_ns()
+            self._last_run_signature = self._configuration_signature()
+            if self.cell.index == 2:
+                # A rerun of the pooled-data setup changes the source cohorts;
+                # never let Step 9 reuse movement datasets from the old source.
+                for name in (
+                        "dataset_tone_mov", "dataset_onset_vm",
+                        "dataset_lfp_tone_mov_by_region",
+                        "dataset_lfp_onset_mov_by_region"):
+                    self.runner.ns.pop(name, None)
             self._save_step_params()
-        # keep matplotlib windows interactive without blocking the GUI loop
-        try:
-            plt.show(block=False)
-        except Exception:
-            pass
+        # Matplotlib uses the non-interactive Agg backend in this process.
+        # Requested previews were already shown by MatplotlibPreviewPatch as
+        # embedded Qt dialogs during run_cell(); calling plt.show() here would
+        # only emit "FigureCanvasAgg is non-interactive" and cannot display
+        # anything. Let Qt process any pending repaint/status events instead.
+        QApplication.processEvents()
 
         if ok:
             self.status.setText("● ok")
@@ -1824,8 +2447,32 @@ class CellTab(QWidget):
             if self._excl_mice is not None:
                 rec["EXCLUDE_MICE"] = ns.get("EXCLUDE_MICE")
                 rec["EXCLUDE_CELLS"] = [list(c) for c in ns.get("EXCLUDE_CELLS", [])]
+                rec["LFP_EXCLUDE_MICE"] = ns.get("LFP_EXCLUDE_MICE")
                 if self._is_section3_cell():
                     rec["SECTION3_EXCLUDE_MICE"] = ns.get("SECTION3_EXCLUDE_MICE")
+            if self.cell.index == 3:
+                rec["output_paths"] = ns.get("comparison_output_paths", [])
+                result = ns.get("_comparison_result", {})
+                prepared = result.get("prepared", {}) if isinstance(result, dict) else {}
+                rec["cohort_exclusions"] = {
+                    "timebin_unpaired_ids": prepared.get("time_excluded", []),
+                    "metric_unpaired_ids": prepared.get("metric_excluded", []),
+                }
+            elif self.cell.index in (4, 5, 7):
+                result_name = {
+                    4: "_firstlick_result",
+                    5: "_spont_result",
+                    7: "_movement_result",
+                }[self.cell.index]
+                result = ns.get(result_name, {})
+                if isinstance(result, dict):
+                    rec["output_paths"] = result.get("output_paths", [])
+                    rec["cohort_exclusions"] = {
+                        "unpaired_ids": result.get(
+                            "excluded_unpaired_ids", [])}
+            elif self.cell.index == 19:
+                rec["output_paths"] = ns.get(
+                    "gonogo_representative_output_paths", [])
             path = os.path.join(pdir, f"Step_{self.step_no}_params.json")
             with open(path, "w", encoding="utf-8") as fh:
                 json.dump(rec, fh, indent=2, default=str)
@@ -1865,6 +2512,11 @@ class CombinedTab(QWidget):
                 line = QLabel()
                 line.setFrameShape(QLabel.HLine)
                 iv.addWidget(line)
+        by_cell = {sub.cell.index: sub for sub in self.sub_tabs}
+        if 6 in by_cell and 7 in by_cell:
+            # Step 9 can be clicked directly after Steps 1-3. If its movement
+            # datasets are absent, run the exact same Step 8 QC/builder first.
+            by_cell[7]._auto_prerequisite = by_cell[6]
         iv.addStretch(1)
         scroll.setWidget(inner)
         v.addWidget(scroll, stretch=1)
@@ -1968,6 +2620,9 @@ class ScriptPanel(QWidget):
                     merged_index[idx] = (grp, run_label)
 
         cells_by_index = {c.index: c for c in self.runner.cells}
+        mode = self.runner.mode_override
+        display_steps = (ANALYSIS_MODES.get(mode, {}).get("display_steps", {})
+                         if mode else {})
         # Detach current tabs (do NOT delete — cached widgets are reused).
         while self.tabs.count():
             self.tabs.removeTab(0)
@@ -1977,7 +2632,7 @@ class ScriptPanel(QWidget):
             if cidx not in cells_by_index:
                 continue
             cell = cells_by_index[cidx]
-            step = cidx + self._step_offset
+            step = display_steps.get(cidx, cidx + self._step_offset)
             if cidx in merged_index:
                 grp, _lbl = merged_index[cidx]
                 key = ("grp", id(grp))
@@ -1987,11 +2642,12 @@ class ScriptPanel(QWidget):
                 if key not in self._tab_cache:
                     sections = [
                         (self.runner, cells_by_index[idx],
-                         idx + self._step_offset, run_label)
+                         display_steps.get(idx, idx + self._step_offset), run_label)
                         for idx, run_label in grp
                     ]
                     tab = CombinedTab(sections)
-                    steps = [idx + self._step_offset for idx, _ in grp]
+                    steps = [display_steps.get(idx, idx + self._step_offset)
+                             for idx, _ in grp]
                     titles = [cells_by_index[idx].title[:18] for idx, _ in grp]
                     name = ("Steps " + "+".join(str(s) for s in steps)
                             + ": " + " / ".join(titles))

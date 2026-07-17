@@ -91,7 +91,8 @@ def dataplotting(data_dict, m_id, cell, cell_type, path, timerange, sweep):
                         # ADD SWEEP TO THE FILENAME HERE so they stop overwriting each other
                         f_name = f'{m_id}_{int(cell)}_{cell_type}_sweep_{int(sweep)}_{j}_{b_group}_{r_group}_trial_{i}.png'
                         plt.tight_layout()
-                        plt.savefig(os.path.join(subfolder, f_name), dpi=300)
+                        plt.savefig(os.path.join(subfolder, f_name), dpi=300,
+                                    bbox_inches='tight', pad_inches=0.2)
                         plt.close(fig) # Passing 'fig' here is safer to ensure memory clears
             else:
                 continue

@@ -7,11 +7,604 @@ No matplotlib calls here — keep this module pure data/numerics so it can be
 reused and unit-tested independently of any figure code.
 """
 import ast
+import hashlib
+import json
 import os
+import re
+import textwrap
 import numpy as np
+import pandas as pd
 from scipy.stats import mannwhitneyu, sem
 
 from sippylab_analysis.ephys_processing import find_ap_peaks
+
+
+# =========================================================
+# RECORDING METADATA CATALOG
+# =========================================================
+BRAIN_REGION_PAIR_SCHEMA = 'whole_lfp_pair_v2'
+
+
+def canonical_brain_region(value):
+    """Return a cleaned canonical brain-region label.
+
+    The lab uses ``RSP`` and ``RSC`` for the same retrosplenial region.  Both
+    therefore normalize to ``RSC`` everywhere (metadata, prompts, paths, and
+    grouping).  Other labels retain their spelling after whitespace cleanup.
+    """
+    if value is None or (isinstance(value, float) and np.isnan(value)):
+        return None
+    label = re.sub(r'\s+', ' ', str(value)).strip()
+    if not label:
+        return None
+    if label.upper() in {'RSP', 'RSC'}:
+        return 'RSC'
+    return label
+
+
+def make_brain_region_pair(whole_region, lfp_region=None):
+    """Return the version-2 ordered ``[Whole cell, LFP]`` region pair.
+
+    The Whole-cell entry is required.  A missing LFP region is represented by
+    ``None`` and becomes an empty string during the existing H5 string-array
+    serialization.  Both positions use :func:`canonical_brain_region`, so RSP
+    and RSC are always stored as RSC.
+    """
+    whole = canonical_brain_region(whole_region)
+    lfp = canonical_brain_region(lfp_region)
+    if whole is None:
+        raise ValueError('Whole-cell brain region is required')
+    return [whole, lfp]
+
+
+def _brain_region_values(value):
+    """Decode one scalar/array H5 Brain_Region value without assigning meaning."""
+    if isinstance(value, bytes):
+        value = value.decode('utf-8')
+    if isinstance(value, np.ndarray):
+        value = value.tolist()
+    if isinstance(value, (list, tuple)):
+        values = list(value)
+    else:
+        values = [value]
+    out = []
+    for item in values:
+        if isinstance(item, bytes):
+            item = item.decode('utf-8')
+        # Some legacy H5/DataFrame round-trips stored an ordered region pair as
+        # its Python string representation (for example
+        # ``"['DMS', 'RSP']"``). Decode only list/tuple literals; ordinary
+        # scalar region labels remain untouched.
+        if isinstance(item, str):
+            serialized = item.strip()
+            if (len(serialized) >= 2
+                    and serialized[0] in '[('
+                    and serialized[-1] in '])'):
+                try:
+                    decoded = ast.literal_eval(serialized)
+                except (SyntaxError, ValueError):
+                    decoded = None
+                if isinstance(decoded, (list, tuple)):
+                    out.extend(_brain_region_values(decoded))
+                    continue
+        if isinstance(item, (list, tuple, np.ndarray)):
+            nested = _brain_region_values(item)
+            out.extend(nested)
+            continue
+        if item is None or (isinstance(item, (float, np.floating))
+                            and np.isnan(item)):
+            out.append(None)
+            continue
+        text = str(item).strip()
+        out.append(None if text.lower() in {'', 'nan', 'none', 'null'}
+                   else canonical_brain_region(text))
+    return out
+
+
+def parse_brain_region_pair(value, schema=BRAIN_REGION_PAIR_SCHEMA):
+    """Parse one versioned fixed pair into ``(whole_region, lfp_region)``.
+
+    Versioned rows are deliberately strict: they must decode to exactly two
+    positions and position 0 must be nonblank.  This prevents a new pair from
+    ever being interpreted by one of the historical global-list rules.
+    """
+    if isinstance(schema, bytes):
+        schema = schema.decode('utf-8')
+    if str(schema).strip() != BRAIN_REGION_PAIR_SCHEMA:
+        raise ValueError(f'unsupported Brain_Region_Schema {schema!r}')
+    values = _brain_region_values(value)
+    if len(values) != 2:
+        raise ValueError(
+            f'{BRAIN_REGION_PAIR_SCHEMA} requires exactly two Brain_Region '
+            f'positions, got {values!r}')
+    whole, lfp = values
+    if whole is None:
+        raise ValueError('versioned Brain_Region pair has no Whole-cell region')
+    return whole, lfp
+
+
+def update_retained_lfp_region(dataset, cell_id, lfp_region):
+    """Apply an edited LFP region to prior retained rows for one cell.
+
+    ``run_intermediate_structure.py`` caches one LFP region per accepted cell.
+    The GUI may correct that cached value on a later sweep, so previously
+    appended rows that already retained LFP must be updated too.  Rows without
+    LFP (Characterization, Optopatch, or explicitly excluded LFP) keep a blank
+    second position.
+
+    Returns the canonical region and the number of prior rows changed.
+    """
+    region = canonical_brain_region(lfp_region)
+    if region is None:
+        raise ValueError('LFP brain region is required')
+
+    cells = dataset.get('Cell_counter', [])
+    pairs = dataset.get('Brain_Region', [])
+    schemas = dataset.get('Brain_Region_Schema', [])
+    changed = 0
+    for index, stored_cell in enumerate(cells):
+        try:
+            same_cell = int(float(stored_cell)) == int(float(cell_id))
+        except (TypeError, ValueError):
+            same_cell = str(stored_cell).strip() == str(cell_id).strip()
+        if not same_cell or index >= len(pairs):
+            continue
+
+        schema = (schemas[index] if index < len(schemas)
+                  else BRAIN_REGION_PAIR_SCHEMA)
+        if isinstance(schema, bytes):
+            schema = schema.decode('utf-8')
+        if str(schema).strip() != BRAIN_REGION_PAIR_SCHEMA:
+            continue
+
+        whole, old_lfp = parse_brain_region_pair(pairs[index], schema)
+        if old_lfp is None:
+            continue
+        pairs[index] = make_brain_region_pair(whole, region)
+        changed += 1
+    return region, changed
+
+
+def normalize_recording_type(value, *, allow_missing=True):
+    """Normalize an Information/Notes value to ``Whole cell`` or ``LFP``."""
+    if value is None or (isinstance(value, float) and np.isnan(value)):
+        if allow_missing:
+            return None
+        raise ValueError('recording type is missing')
+    raw = re.sub(r'[\s_-]+', ' ', str(value)).strip().lower()
+    if not raw:
+        if allow_missing:
+            return None
+        raise ValueError('recording type is missing')
+    if raw in {'whole cell', 'wholecell', 'patch', 'patch clamp',
+               'whole cell patch', 'whole cell recording'}:
+        return 'Whole cell'
+    if raw in {'lfp', 'local field potential', 'local field potentials'}:
+        return 'LFP'
+    raise ValueError(
+        f"unsupported Notes recording type {value!r}; use 'Whole cell' or 'LFP'")
+
+
+def parse_cell_id_spec(value):
+    """Parse an optional Information/Cells value into sorted integer IDs.
+
+    Examples: ``'1-3, 5' -> (1, 2, 3, 5)`` and ``5 -> (5,)``.  Blank/missing
+    means all cells and is returned as ``None``.
+    """
+    if value is None or (isinstance(value, float) and np.isnan(value)):
+        return None
+    if isinstance(value, (list, tuple, set, np.ndarray)):
+        merged = set()
+        saw_all = False
+        for item in value:
+            parsed = parse_cell_id_spec(item)
+            if parsed is None:
+                saw_all = True
+            else:
+                merged.update(parsed)
+        return None if saw_all and not merged else tuple(sorted(merged))
+    if isinstance(value, (int, np.integer)):
+        return (int(value),)
+    if isinstance(value, (float, np.floating)):
+        if np.isfinite(value) and float(value).is_integer():
+            return (int(value),)
+        raise ValueError(f'Cells value must contain integer IDs, got {value!r}')
+
+    text = str(value).strip()
+    if not text or text.lower() in {'nan', 'none', 'all'}:
+        return None
+    text = text.replace('\u2013', '-').replace('\u2014', '-')
+    ids = set()
+    for token in re.split(r'[,;]', text):
+        token = token.strip()
+        if not token:
+            continue
+        range_match = re.fullmatch(r'(\d+)\s*-\s*(\d+)', token)
+        if range_match:
+            start, stop = map(int, range_match.groups())
+            if stop < start:
+                raise ValueError(f'descending Cells range is not allowed: {token!r}')
+            ids.update(range(start, stop + 1))
+            continue
+        single_match = re.fullmatch(r'(\d+)(?:\.0+)?', token)
+        if single_match:
+            ids.add(int(single_match.group(1)))
+            continue
+        raise ValueError(
+            f"invalid Cells token {token!r}; expected e.g. '1-3, 5'")
+    return tuple(sorted(ids)) if ids else None
+
+
+def recording_catalog_from_info(info_df, mouse_id=None):
+    """Normalize an Excel ``Information`` DataFrame into one row/recording."""
+    columns = ['Mouse_ID', 'Brain_Region', 'Original_Brain_Region',
+               'Recording_Type', 'Cells', 'Cells_Raw', 'Info_Row', 'Legacy']
+    if info_df is None or 'Brain Region' not in info_df.columns:
+        return pd.DataFrame(columns=columns)
+    rows = []
+    for idx, row in info_df.iterrows():
+        raw_region = row.get('Brain Region')
+        region = canonical_brain_region(raw_region)
+        if region is None:
+            continue
+        raw_notes = row.get('Notes') if 'Notes' in info_df.columns else None
+        try:
+            recording_type = normalize_recording_type(raw_notes)
+        except ValueError as exc:
+            raise ValueError(f'Information row {idx + 2}: {exc}') from exc
+        raw_cells = row.get('Cells') if 'Cells' in info_df.columns else None
+        try:
+            cells = parse_cell_id_spec(raw_cells)
+        except ValueError as exc:
+            raise ValueError(f'Information row {idx + 2}: {exc}') from exc
+        rows.append({
+            'Mouse_ID': mouse_id,
+            'Brain_Region': region,
+            'Original_Brain_Region': str(raw_region).strip(),
+            'Recording_Type': recording_type,
+            'Cells': cells,
+            'Cells_Raw': None if pd.isna(raw_cells) else str(raw_cells),
+            'Info_Row': int(idx) + 2,  # Excel header is row 1
+            'Legacy': False,
+        })
+    return pd.DataFrame(rows, columns=columns)
+
+
+def recording_catalog_to_json(info_df, mouse_id=None):
+    """Serialize the normalized recording catalog for row-aligned H5 storage."""
+    catalog = recording_catalog_from_info(info_df, mouse_id=mouse_id)
+    records = []
+    for rec in catalog.to_dict('records'):
+        cells = rec.get('Cells')
+        rec['Cells'] = list(cells) if cells is not None else None
+        records.append(rec)
+    return json.dumps(records, ensure_ascii=False, separators=(',', ':'))
+
+
+def _catalog_json_values(series):
+    """Yield unique nonblank JSON strings from an H5-loaded column."""
+    seen = set()
+    for value in series:
+        values = value if isinstance(value, (list, tuple, np.ndarray)) else [value]
+        for item in values:
+            if isinstance(item, bytes):
+                item = item.decode('utf-8')
+            if not isinstance(item, str) or not item.strip() or item in seen:
+                continue
+            seen.add(item)
+            yield item
+
+
+def recording_catalog_from_master(master_df):
+    """Recover the per-mouse catalog from new or legacy analysis metadata."""
+    columns = ['Mouse_ID', 'Brain_Region', 'Original_Brain_Region',
+               'Recording_Type', 'Cells', 'Cells_Raw', 'Info_Row', 'Legacy']
+    if master_df is None or master_df.empty or 'Mouse_ID' not in master_df.columns:
+        return pd.DataFrame(columns=columns)
+    rows = []
+    for mouse, mouse_df in master_df.groupby(master_df['Mouse_ID'].astype(str)):
+        parsed_new = False
+        if 'Recording_Info_JSON' in mouse_df.columns:
+            for raw_json in _catalog_json_values(mouse_df['Recording_Info_JSON']):
+                try:
+                    records = json.loads(raw_json)
+                except (TypeError, json.JSONDecodeError) as exc:
+                    raise ValueError(
+                        f'{mouse}: invalid Recording_Info_JSON: {exc}') from exc
+                for rec in records:
+                    region = canonical_brain_region(rec.get('Brain_Region'))
+                    if region is None:
+                        continue
+                    cells = parse_cell_id_spec(rec.get('Cells'))
+                    rows.append({
+                        'Mouse_ID': str(mouse),
+                        'Brain_Region': region,
+                        'Original_Brain_Region': rec.get(
+                            'Original_Brain_Region', rec.get('Brain_Region')),
+                        'Recording_Type': normalize_recording_type(
+                            rec.get('Recording_Type')),
+                        'Cells': cells,
+                        'Cells_Raw': rec.get('Cells_Raw'),
+                        'Info_Row': rec.get('Info_Row'),
+                        'Legacy': False,
+                    })
+                    parsed_new = True
+        if parsed_new:
+            continue
+
+        # Backward compatibility: old H5 files stored only one or more region
+        # strings. Recording type must be selected manually and blank Cells means
+        # every Cell_counter for this mouse.
+        if 'Brain_Region' not in mouse_df.columns:
+            continue
+        legacy_regions = []
+        for value in mouse_df['Brain_Region']:
+            vals = value if isinstance(value, (list, tuple, np.ndarray)) else [value]
+            for raw in vals:
+                region = canonical_brain_region(raw)
+                if region is not None:
+                    legacy_regions.append((region, str(raw).strip()))
+        for region, raw in dict.fromkeys(legacy_regions):
+            rows.append({
+                'Mouse_ID': str(mouse), 'Brain_Region': region,
+                'Original_Brain_Region': raw, 'Recording_Type': None,
+                'Cells': None, 'Cells_Raw': None, 'Info_Row': None,
+                'Legacy': True,
+            })
+    catalog = pd.DataFrame(rows, columns=columns)
+    if catalog.empty:
+        return catalog
+
+    # A cell may legitimately be recorded simultaneously as Whole cell in one
+    # region and LFP in another. Conflicts are only invalid within the SAME
+    # recording type.
+    explicit = catalog[catalog['Cells'].notna() & catalog['Recording_Type'].notna()]
+    assignments = {}
+    for _, rec in explicit.iterrows():
+        for cell in rec['Cells']:
+            key = (rec['Mouse_ID'], rec['Recording_Type'], int(cell))
+            previous = assignments.setdefault(key, rec['Brain_Region'])
+            if previous != rec['Brain_Region']:
+                raise ValueError(
+                    f"{rec['Mouse_ID']} cell {cell} is assigned to both {previous} "
+                    f"and {rec['Brain_Region']} for {rec['Recording_Type']}")
+    return catalog.drop_duplicates(
+        subset=['Mouse_ID', 'Brain_Region', 'Recording_Type', 'Cells_Raw', 'Legacy']
+    ).reset_index(drop=True)
+
+
+def available_recording_types(catalog, brain_region):
+    """Return Step-3 recording choices for one canonical region."""
+    region = canonical_brain_region(brain_region)
+    subset = catalog[catalog['Brain_Region'] == region]
+    known = [x for x in ('Whole cell', 'LFP')
+             if x in set(subset['Recording_Type'].dropna())]
+    if subset['Recording_Type'].isna().any():
+        return ['Whole cell', 'LFP']
+    return known
+
+
+def filter_master_by_recording(master_df, catalog, brain_region, recording_type):
+    """Filter sweep rows using the selected region/type and optional Cells map.
+
+    Returns ``(filtered_df, report_df)``. Legacy catalog rows (missing Notes)
+    match the manually selected recording type. Blank Cells includes all cells.
+    """
+    region = canonical_brain_region(brain_region)
+    rec_type = normalize_recording_type(recording_type, allow_missing=False)
+    selected_parts, reports = [], []
+    for mouse, mouse_df in master_df.groupby(master_df['Mouse_ID'].astype(str)):
+        cat = catalog[(catalog['Mouse_ID'].astype(str) == str(mouse)) &
+                      (catalog['Brain_Region'] == region)]
+        cat = cat[(cat['Recording_Type'] == rec_type) |
+                  cat['Recording_Type'].isna()]
+        if cat.empty:
+            continue
+        explicit_sets = [set(cells) for cells in cat['Cells'] if cells is not None]
+        # Any blank matching Cells entry means this region/type applies to every
+        # recording for that mouse. Only narrow when ALL matching rows are
+        # explicit.
+        allowed = (None if cat['Cells'].isna().any() or not explicit_sets
+                   else set().union(*explicit_sets))
+        part = mouse_df.copy()
+        if allowed is not None and 'Cell_counter' in part.columns:
+            numeric = pd.to_numeric(part['Cell_counter'], errors='coerce')
+            part = part[numeric.isin(allowed)].copy()
+        if part.empty:
+            reports.append({'Mouse_ID': str(mouse), 'Brain_Region': region,
+                            'Recording_Type': rec_type, 'Cells': allowed,
+                            'Rows': 0, 'Status': 'no matching cell rows'})
+            continue
+        part['Selected_Brain_Region'] = region
+        part['Recording_Type'] = rec_type
+        selected_parts.append(part)
+        reports.append({'Mouse_ID': str(mouse), 'Brain_Region': region,
+                        'Recording_Type': rec_type,
+                        'Cells': sorted(allowed) if allowed is not None else 'ALL',
+                        'Rows': len(part), 'Status': 'included'})
+    filtered = (pd.concat(selected_parts, ignore_index=True)
+                if selected_parts else master_df.iloc[0:0].copy())
+    return filtered, pd.DataFrame(reports)
+
+
+def recording_region_map_from_master(master_df):
+    """Resolve one Whole-cell/LFP region mapping per mouse and stored cell ID.
+
+    Metadata precedence is deterministic and backward compatible:
+
+    1. versioned ``Brain_Region_Schema == whole_lfp_pair_v2`` rows;
+    2. the current-generation ``Recording_Info_JSON`` catalog;
+    3. the original scalar/ordered ``Brain_Region`` convention.
+
+    New versioned mappings are never parsed with legacy rules.  Nonblank
+    disagreements between available sources raise instead of silently assigning
+    a recording to the wrong region.  Returns columns ``Mouse_ID``,
+    ``Cell_counter``, ``Whole_Cell_Brain_Region``, ``LFP_Brain_Region`` and
+    ``Metadata_Source``.
+    """
+    columns = ['Mouse_ID', 'Cell_counter', 'Whole_Cell_Brain_Region',
+               'LFP_Brain_Region', 'Metadata_Source']
+    if (master_df is None or master_df.empty or
+            not {'Mouse_ID', 'Cell_counter'}.issubset(master_df.columns)):
+        return pd.DataFrame(columns=columns)
+
+    def _schema_value(value):
+        if isinstance(value, bytes):
+            value = value.decode('utf-8')
+        if value is None or (isinstance(value, (float, np.floating))
+                             and np.isnan(value)):
+            return None
+        text = str(value).strip()
+        return text or None
+
+    def _one_region(candidates, mouse, cell, signal, source):
+        regions = sorted({canonical_brain_region(x) for x in candidates
+                          if canonical_brain_region(x) is not None})
+        if len(regions) > 1:
+            raise ValueError(
+                f'{mouse} cell {cell}: conflicting {signal} brain regions in '
+                f'{source}: {regions}')
+        return regions[0] if regions else None
+
+    # Parse the old JSON catalog once; it is repeated on many sweep rows.
+    catalog = recording_catalog_from_master(master_df)
+    rows = []
+    cell_rows = master_df.dropna(
+        subset=['Mouse_ID', 'Cell_counter']).copy()
+    cell_rows['_Cell_ID_numeric'] = pd.to_numeric(
+        cell_rows['Cell_counter'], errors='coerce')
+    cell_rows = cell_rows.dropna(subset=['_Cell_ID_numeric'])
+
+    for (mouse, cell_num), group in cell_rows.groupby(
+            [cell_rows['Mouse_ID'].astype(str), '_Cell_ID_numeric'], sort=False):
+        cell = int(cell_num)
+        v2_whole, v2_lfp = [], []
+        legacy_whole, legacy_lfp = [], []
+
+        for _, rec in group.iterrows():
+            schema = (_schema_value(rec.get('Brain_Region_Schema'))
+                      if 'Brain_Region_Schema' in group.columns else None)
+            raw_region = rec.get('Brain_Region')
+            if schema is not None:
+                if schema != BRAIN_REGION_PAIR_SCHEMA:
+                    raise ValueError(
+                        f'{mouse} cell {cell}: unsupported Brain_Region_Schema '
+                        f'{schema!r}')
+                whole, lfp = parse_brain_region_pair(raw_region, schema=schema)
+                v2_whole.append(whole)
+                if lfp is not None:
+                    v2_lfp.append(lfp)
+                continue
+
+            # Historical rows: Characterization/Optopatch held the Whole-cell
+            # region as a scalar/singleton; behavior rows held the global ordered
+            # [Whole cell, LFP] list when both were present.
+            values = _brain_region_values(raw_region)
+            if not values:
+                continue
+            sweep_type = str(rec.get('Sweep_type', '')).strip().lower()
+            if values[0] is not None:
+                legacy_whole.append(values[0])
+            if sweep_type not in {'characterization', 'optopatch'} \
+                    and len(values) > 1 and values[1] is not None:
+                legacy_lfp.append(values[1])
+
+        v2_pair = (
+            _one_region(v2_whole, mouse, cell, 'Whole-cell', 'pair_v2'),
+            _one_region(v2_lfp, mouse, cell, 'LFP', 'pair_v2'))
+        legacy_pair = (
+            _one_region(legacy_whole, mouse, cell, 'Whole-cell',
+                        'legacy Brain_Region'),
+            _one_region(legacy_lfp, mouse, cell, 'LFP',
+                        'legacy Brain_Region'))
+
+        cat = catalog[
+            (catalog['Mouse_ID'].astype(str) == str(mouse)) &
+            (~catalog['Legacy'].fillna(False).astype(bool))]
+
+        def _catalog_region(recording_type):
+            matches = []
+            for _, item in cat.iterrows():
+                item_type = item.get('Recording_Type')
+                if item_type != recording_type:
+                    continue
+                cells = item.get('Cells')
+                if cells is not None and cell not in set(cells):
+                    continue
+                matches.append(item.get('Brain_Region'))
+            return _one_region(matches, mouse, cell, recording_type,
+                               'Recording_Info_JSON')
+
+        json_pair = (_catalog_region('Whole cell'), _catalog_region('LFP')) \
+            if not cat.empty else (None, None)
+
+        # Apply precedence independently to each fixed position. This matters
+        # for partially migrated files: a new Characterization row can provide
+        # the authoritative Whole-cell region while an older behavior row still
+        # supplies the only LFP region. Any nonblank disagreement still raises.
+        sources = [('pair_v2', v2_pair),
+                   ('recording_json', json_pair),
+                   ('legacy_brain_region', legacy_pair)]
+        chosen_values = []
+        used_sources = []
+        for position, signal in enumerate(('Whole-cell', 'LFP')):
+            observed = [(name, pair[position]) for name, pair in sources
+                        if pair[position] is not None]
+            distinct = {value for _, value in observed}
+            if len(distinct) > 1:
+                details = ', '.join(
+                    f'{name}={value!r}' for name, value in observed)
+                raise ValueError(
+                    f'{mouse} cell {cell}: {signal} brain-region conflict: '
+                    f'{details}')
+            if observed:
+                source_name, value = observed[0]
+                chosen_values.append(value)
+                if source_name not in used_sources:
+                    used_sources.append(source_name)
+            else:
+                chosen_values.append(None)
+        chosen = tuple(chosen_values)
+        source = '+'.join(used_sources) if used_sources else 'unresolved'
+
+        if chosen[0] is None:
+            continue
+        rows.append({
+            'Mouse_ID': str(mouse), 'Cell_counter': cell,
+            'Whole_Cell_Brain_Region': chosen[0],
+            'LFP_Brain_Region': chosen[1],
+            'Metadata_Source': source,
+        })
+    return pd.DataFrame(rows, columns=columns)
+
+
+def annotate_master_with_recording_regions(master_df, region_map=None):
+    """Attach resolved Whole-cell/LFP regions and metadata source to each row."""
+    annotation_columns = [
+        'Whole_Cell_Brain_Region', 'LFP_Brain_Region', 'Metadata_Source']
+    if region_map is None:
+        region_map = recording_region_map_from_master(master_df)
+    if region_map.empty:
+        out = master_df.drop(
+            columns=annotation_columns, errors='ignore').copy()
+        out['Whole_Cell_Brain_Region'] = None
+        out['LFP_Brain_Region'] = None
+        out['Metadata_Source'] = None
+        return out
+    # Step 3 is intentionally rerunnable in the GUI. Replace a prior annotation
+    # instead of letting pandas create *_x/*_y columns on the second run.
+    out = master_df.drop(
+        columns=annotation_columns, errors='ignore').copy()
+    out['_Cell_ID_numeric'] = pd.to_numeric(out['Cell_counter'], errors='coerce')
+    mapping = region_map.copy()
+    mapping['_Cell_ID_numeric'] = pd.to_numeric(
+        mapping['Cell_counter'], errors='coerce')
+    mapping = mapping.drop(columns=['Cell_counter'])
+    out['_Mouse_ID_text'] = out['Mouse_ID'].astype(str)
+    mapping['_Mouse_ID_text'] = mapping['Mouse_ID'].astype(str)
+    mapping = mapping.drop(columns=['Mouse_ID'])
+    out = out.merge(mapping, on=['_Mouse_ID_text', '_Cell_ID_numeric'], how='left')
+    return out.drop(columns=['_Mouse_ID_text', '_Cell_ID_numeric'])
 
 
 # =========================================================
@@ -109,12 +702,31 @@ OUTCOME_SUFFIX = {
     'Miss':             'Miss',
     'Timeout':          'Timeout',
     'CorrectRejection': 'CR',
+    'CatchHit':         'CatchHit',
+    'CatchMiss':        'CatchMiss',
 }
 
 
 # =========================================================
 # BASIC HELPERS
 # =========================================================
+def continuous_trace_or_none(value, *, min_samples=1):
+    """Return a numeric 1-D trace, or ``None`` for a missing HDF scalar.
+
+    Unsaved signals commonly load as scalar ``NaN`` values. Real traces may
+    contain some NaNs, but must contain at least one finite sample.
+    """
+    if not isinstance(value, (list, tuple, np.ndarray, pd.Series)):
+        return None
+    try:
+        trace = np.asarray(value, dtype=float)
+    except (TypeError, ValueError):
+        return None
+    if trace.ndim != 1 or trace.size < int(min_samples):
+        return None
+    return trace if np.isfinite(trace).any() else None
+
+
 def safe_array_list(x):
     """Return a clean list of 1D numpy arrays from heterogeneous input."""
     if isinstance(x, list):
@@ -128,20 +740,212 @@ def safe_array_list(x):
     return []
 
 
+def paired_trace_segments(vm_raw, stimulus_raw, segment_samples=None):
+    """Return synchronized 1-D Vm/stimulus segments from stored row arrays.
+
+    Master-dataset rows may hold one flat concatenated recording or a nested
+    list of sweeps. ``segment_samples`` splits flat recordings into acquisition
+    sweeps (used for the 2 s characterization protocol).
+    """
+    vm_nested = (isinstance(vm_raw, (list, tuple)) and len(vm_raw) > 0
+                 and isinstance(vm_raw[0], (list, tuple, np.ndarray)))
+    stim_nested = (isinstance(stimulus_raw, (list, tuple))
+                   and len(stimulus_raw) > 0
+                   and isinstance(stimulus_raw[0],
+                                  (list, tuple, np.ndarray)))
+    if vm_nested and stim_nested:
+        raw_pairs = zip(vm_raw, stimulus_raw)
+    else:
+        raw_pairs = [(vm_raw, stimulus_raw)]
+
+    pairs = []
+    for vm, stimulus in raw_pairs:
+        if vm is None or stimulus is None:
+            continue
+        vm = np.asarray(vm, dtype=float).ravel()
+        stimulus = np.asarray(stimulus, dtype=float).ravel()
+        n = min(len(vm), len(stimulus))
+        if n == 0:
+            continue
+        if segment_samples is None:
+            pairs.append((vm[:n], stimulus[:n]))
+            continue
+        width = int(segment_samples)
+        if width <= 0:
+            raise ValueError('segment_samples must be positive')
+        for start in range(0, n - width + 1, width):
+            pairs.append((vm[start:start + width],
+                          stimulus[start:start + width]))
+    return pairs
+
+
+def parse_numeric_range(text):
+    """Parse ``min:max``/``min,max``/``min to max``; ``ALL`` returns None."""
+    raw = '' if text is None else str(text).strip()
+    if not raw or raw.upper() in {'ALL', '*'}:
+        return None
+    raw = raw.replace('\N{MINUS SIGN}', '-').replace('\N{EN DASH}', '-')
+    parts = re.split(r'\s*(?::|,|\bto\b)\s*', raw,
+                     flags=re.IGNORECASE)
+    try:
+        values = [float(p) for p in parts if p != '']
+    except ValueError as exc:
+        raise ValueError(
+            f"invalid numeric range {text!r}; use MIN:MAX or ALL") from exc
+    if len(values) == 1:
+        return values[0], values[0]
+    if len(values) != 2:
+        raise ValueError(
+            f"invalid numeric range {text!r}; use MIN:MAX or ALL")
+    return min(values), max(values)
+
+
+def parse_integer_selection(text, available):
+    """Select available integer IDs using ``1,3-5`` syntax; ``ALL`` keeps all."""
+    available = [int(v) for v in available]
+    raw = '' if text is None else str(text).strip()
+    if not raw or raw.upper() in {'ALL', '*'}:
+        return list(available)
+    requested = set()
+    for token in re.split(r'[\s,]+', raw):
+        if not token:
+            continue
+        match = re.fullmatch(r'(\d+)\s*-\s*(\d+)', token)
+        if match:
+            start, stop = map(int, match.groups())
+            lo, hi = min(start, stop), max(start, stop)
+            requested.update(range(lo, hi + 1))
+        elif token.isdigit():
+            requested.add(int(token))
+        else:
+            raise ValueError(
+                f"invalid sweep selection {text!r}; use 1,3-5 or ALL")
+    if not requested:
+        raise ValueError(
+            f"invalid sweep selection {text!r}; use 1,3-5 or ALL")
+    missing = sorted(requested.difference(available))
+    if missing:
+        raise ValueError(
+            f"requested sweep(s) {missing} not available; available={available}")
+    return [value for value in available if value in requested]
+
+
+def current_step_pA(current_trace):
+    """Infer the injected step level in pA from a baseline-plus-step trace."""
+    current = np.asarray(current_trace, dtype=float).ravel()
+    finite = current[np.isfinite(current)]
+    if finite.size == 0:
+        return np.nan
+    active = finite[np.abs(finite) > 1e-15]
+    level = float(np.median(active)) if active.size else 0.0
+    # Historical rows store pA directly; tolerate SI-ampere rows as well.
+    return level * 1e12 if 0 < abs(level) < 1e-6 else level
+
+
+def parse_qc_sample_count(text, default=5):
+    """Parse a QC sample count; return ``None`` for ``ALL``."""
+    raw = '' if text is None else str(text).strip()
+    if not raw:
+        return int(default)
+    if raw.upper() in {'ALL', '*'}:
+        return None
+    try:
+        count = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"invalid QC sample count {text!r}; use a nonnegative integer or ALL"
+        ) from exc
+    if count < 0:
+        raise ValueError("QC sample count must be nonnegative or ALL")
+    return count
+
+
+def randomized_qc_subset(items, sample_count='5', default=5, rng=None):
+    """Shuffle all QC candidates and return the requested number (or all)."""
+    items = list(items)
+    if not items:
+        return []
+    count = parse_qc_sample_count(sample_count, default=default)
+    rng = np.random.default_rng() if rng is None else rng
+    order = rng.permutation(len(items))
+    shuffled = [items[int(i)] for i in order]
+    if count is None or count >= len(shuffled):
+        return shuffled
+    return shuffled[:count]
+
+
+def _wrap_figure_titles(fig, chars_per_inch=11, min_chars=24):
+    """Wrap axes/suptitles to their available width before figure export."""
+    fig_width = max(float(fig.get_figwidth()), 1.0)
+
+    def _wrapped(text, width):
+        if not text:
+            return text
+        return '\n'.join(
+            textwrap.fill(line, width=width, break_long_words=False,
+                          break_on_hyphens=False)
+            for line in str(text).splitlines())
+
+    for ax in fig.axes:
+        # Axes positions are fractions of the full figure width. Wrapping titles
+        # to each panel's width keeps long group/comparison labels inside panels.
+        width = max(min_chars, int(fig_width * ax.get_position().width
+                                   * chars_per_inch))
+        for loc in ('left', 'center', 'right'):
+            title = ax.get_title(loc=loc)
+            if title:
+                ax.set_title(_wrapped(title, width), loc=loc)
+
+    if fig._suptitle is not None:
+        width = max(min_chars, int(fig_width * chars_per_inch))
+        fig._suptitle.set_text(_wrapped(fig._suptitle.get_text(), width))
+
+
+def _path_safe_figure_base(save_dir, save_name_base, max_path_chars=259):
+    """Shorten only overlong Windows export paths using a stable hash suffix."""
+    base = str(save_name_base)
+    if os.name != 'nt':
+        return base
+    directory = os.path.normpath(str(save_dir))
+    longest_path = os.path.join(directory, base + '.png')
+    if len(longest_path) <= int(max_path_chars):
+        return base
+
+    digest = hashlib.sha1(base.encode('utf-8')).hexdigest()[:10]
+    available = (int(max_path_chars) - len(directory)
+                 - 1 - len('.png'))
+    if available < len(digest):
+        raise OSError(
+            f'Figure output directory is too long for Windows ({len(directory)} '
+            f'characters): {directory}')
+    prefix_length = available - len(digest) - 1
+    prefix = base[:max(prefix_length, 0)].rstrip(' ._-')
+    shortened = f'{prefix}_{digest}' if prefix else digest
+    print(f"[save] shortened overlong figure filename: {base} -> {shortened}")
+    return shortened
+
+
 def save_figure_multi(fig, save_dir, save_name_base,
                       save_figures=True, save_svg=True, save_png=True,
-                      png_dpi=300):
-    """Save a figure as SVG and/or PNG with sensible defaults."""
+                      png_dpi=300, title_pad_inches=0.2):
+    """Save SVG/PNG without clipping titles or other outside-axis artists."""
     if not save_figures or save_dir is None or save_name_base is None:
         return
+    _wrap_figure_titles(fig)
+    save_name_base = _path_safe_figure_base(save_dir, save_name_base)
+    export_kw = {
+        'bbox_inches': 'tight',
+        'pad_inches': float(title_pad_inches),
+    }
     if save_svg:
         fig.savefig(os.path.join(save_dir, f"{save_name_base}.svg"),
-                    format='svg', transparent=True, dpi=png_dpi)   # <-- add dpi
+                    format='svg', transparent=True, dpi=png_dpi,
+                    **export_kw)
     if save_png:
         # White background (not transparent) so the saved PNG isn't see-through.
         fig.savefig(os.path.join(save_dir, f"{save_name_base}.png"),
                     format='png', dpi=png_dpi, transparent=False,
-                    facecolor='white', edgecolor='none')
+                    facecolor='white', edgecolor='none', **export_kw)
 
 
 # =========================================================
@@ -458,6 +1262,67 @@ def trace_mean_sem(list_of_trials):
             stacked.shape[0])
 
 
+CELL_TONE_ASSIGNMENT_COLUMNS = [
+    'Mouse_ID', 'Cell_type', 'Brain_Region', 'Cell_counter',
+    'Behavioral_Group', 'Go_Frequency', 'NoGo_Frequency',
+    'Hit_Trials', 'Miss_Trials', 'False_Alarm_Trials',
+    'Correct_Rejection_Trials',
+]
+
+
+def build_cell_tone_assignment_table(dataset_cells):
+    """Return one sorted row per cell with its counterbalanced tone assignment."""
+    if dataset_cells is None or dataset_cells.empty:
+        return pd.DataFrame(columns=CELL_TONE_ASSIGNMENT_COLUMNS)
+    source_columns = [
+        'Mouse_ID', 'Cell_type', 'Brain_Region', 'Cell_counter',
+        'Behavior_Category', 'Go_Frequency', 'NoGo_Frequency',
+        'Hit_trial', 'Miss_trial', 'Timeout_trial',
+        'CorrectRejection_trial',
+    ]
+    missing = [column for column in source_columns
+               if column not in dataset_cells.columns]
+    if missing:
+        raise ValueError(
+            "Cannot build per-cell tone assignments; missing columns: "
+            + ', '.join(missing))
+    table = dataset_cells[source_columns].rename(columns={
+        'Behavior_Category': 'Behavioral_Group',
+        'Hit_trial': 'Hit_Trials',
+        'Miss_trial': 'Miss_Trials',
+        'Timeout_trial': 'False_Alarm_Trials',
+        'CorrectRejection_trial': 'Correct_Rejection_Trials',
+    })
+    return (table.drop_duplicates(['Mouse_ID', 'Cell_counter'])
+            .sort_values(['Mouse_ID', 'Cell_counter'])
+            .reset_index(drop=True))
+
+
+def normalize_lfp_trials(trials, timerange, fs=20000,
+                         baseline_window=(-0.2, 0.0)):
+    """Baseline-normalize LFP epochs without applying any AP/Vm cleaning.
+
+    ``timerange`` follows :func:`behavior_alignment.Datanormalizer`, e.g.
+    ``[-1.0, 2.0]``. Trials with a missing/all-NaN baseline are dropped.
+    """
+    trials = safe_array_list(trials)
+    if not trials:
+        return []
+    baseline_sec = -float(timerange[0]) if float(timerange[0]) < 0 else 0.0
+    out = []
+    for trial in trials:
+        arr = np.asarray(trial, dtype=float).ravel()
+        time = np.arange(len(arr)) / float(fs) - baseline_sec
+        keep = np.where((time >= float(timerange[0])) &
+                        (time <= float(timerange[1]) + 1 / float(fs)))[0]
+        base = np.where((time >= float(baseline_window[0])) &
+                        (time <= float(baseline_window[1]) + 1 / float(fs)))[0]
+        if len(keep) == 0 or len(base) == 0 or not np.isfinite(arr[base]).any():
+            continue
+        out.append(arr[keep] - np.nanmean(arr[base]))
+    return out
+
+
 # =========================================================
 # CELL-LEVEL METRICS
 # =========================================================
@@ -532,6 +1397,63 @@ def compute_cell_metrics(trials, cell_type, fs=20000, baseline_sec=1.0,
     }
 
 
+def compute_lfp_metrics(trials, fs=20000, baseline_sec=1.0,
+                        baseline_window=None, slope_window=None,
+                        early_window=None, mid_window=None, late_window=None):
+    """Compute signal-compatible animal-level LFP metrics in microvolts.
+
+    Uses the established analysis windows, but the early response is the signed
+    mean (rather than Vm's positive maximum) and firing rate is intentionally
+    NaN because LFP must never enter the AP detector.
+    """
+    baseline_window = baseline_window or ANALYSIS_WINDOWS['baseline']
+    slope_window = slope_window or ANALYSIS_WINDOWS['slope']
+    early_window = early_window or ANALYSIS_WINDOWS['early']
+    mid_window = mid_window or ANALYSIS_WINDOWS['mid']
+    late_window = late_window or ANALYSIS_WINDOWS['late']
+    trials = safe_array_list(trials)
+    if not trials:
+        return None
+    stacked = np.vstack(trials)
+    mean_trace = np.nanmean(stacked, axis=0)
+    time_x = np.arange(len(mean_trace)) / float(fs) - float(baseline_sec)
+
+    def _indices(window):
+        return np.where((time_x >= window[0]) & (time_x < window[1]))[0]
+
+    base_idx, slope_idx = _indices(baseline_window), _indices(slope_window)
+    early_idx, mid_idx, late_idx = (_indices(early_window),
+                                    _indices(mid_window),
+                                    _indices(late_window))
+    if not all(len(x) for x in (base_idx, slope_idx, early_idx,
+                                mid_idx, late_idx)):
+        return None
+    baseline_mean = np.nanmean(mean_trace[base_idx])
+    slope_t, slope_y = time_x[slope_idx], mean_trace[slope_idx]
+    early_slope = (np.polyfit(slope_t * 1000, slope_y, 1)[0]
+                   if len(slope_t) >= 2 else np.nan)
+
+    def _signed_mean(indices):
+        return float(np.nanmean(mean_trace[indices]) - baseline_mean)
+
+    def _auc(indices):
+        return float(np.trapz(mean_trace[indices] - baseline_mean,
+                              time_x[indices] * 1000))
+
+    return {
+        'mean_trace': mean_trace,
+        'early_dVm': _signed_mean(early_idx),
+        'early_slope': early_slope,
+        'early_auc': _auc(early_idx),
+        'mid_dVm': _signed_mean(mid_idx),
+        'mid_auc': _auc(mid_idx),
+        'late_dVm': _signed_mean(late_idx),
+        'late_auc': _auc(late_idx),
+        'firing_rate': np.nan,
+        'n_trials': len(trials),
+    }
+
+
 # =========================================================
 # STATISTICS
 # =========================================================
@@ -589,125 +1511,6 @@ def filter_cells(df, outcome_col, min_trials=5, group_cat=None):
     if group_cat is not None:
         out = out.loc[out['Behavior_Category'] == group_cat].copy()
     return out.loc[out[outcome_col] >= min_trials].copy()
-
-
-ELIGIBILITY_COLUMNS = [
-    'task', 'analysis', 'condition', 'signal', 'cohort',
-    'Mouse_ID', 'Cell_counter', 'Cell_type', 'Behavior_Category',
-    'observed_trials', 'min_trials_required', 'qualified',
-    'qualification_reason',
-]
-
-
-def qualify_cells(df, count_col, min_trials, task, analysis, condition,
-                  signal='', cohort=''):
-    """Filter cells by a condition-specific trial count and build audit rows.
-
-    The input remains untouched. Missing/non-numeric counts are treated as zero,
-    so every candidate cell receives an explicit qualified/excluded record.
-    """
-    import pandas as pd
-
-    if df is None:
-        df = pd.DataFrame()
-    counts = (pd.to_numeric(df[count_col], errors='coerce').fillna(0)
-              if count_col in df.columns
-              else pd.Series(0, index=df.index, dtype=float))
-    qualified = counts >= int(min_trials)
-    audit = pd.DataFrame(index=df.index)
-    for col in ('Mouse_ID', 'Cell_counter', 'Cell_type', 'Behavior_Category'):
-        audit[col] = df[col] if col in df.columns else np.nan
-    audit['task'] = str(task)
-    audit['analysis'] = str(analysis)
-    audit['condition'] = str(condition)
-    audit['signal'] = str(signal or '')
-    audit['cohort'] = str(cohort or '')
-    audit['observed_trials'] = counts.astype(int)
-    audit['min_trials_required'] = int(min_trials)
-    audit['qualified'] = qualified.astype(bool)
-    audit['qualification_reason'] = np.where(
-        qualified, 'qualified', 'below_min_trials')
-    return df.loc[qualified].copy(), audit[ELIGIBILITY_COLUMNS].reset_index(drop=True)
-
-
-def eligibility_record(task, analysis, condition, row, observed_trials,
-                       min_trials, signal='', cohort=''):
-    """Create one long-format eligibility audit record from a row-like object."""
-    try:
-        n_float = float(observed_trials)
-        n = int(n_float) if np.isfinite(n_float) else 0
-    except (TypeError, ValueError):
-        n = 0
-    qualified = n >= int(min_trials)
-    getter = row.get if hasattr(row, 'get') else lambda _k, default=None: default
-    return {
-        'task': str(task), 'analysis': str(analysis),
-        'condition': str(condition), 'signal': str(signal or ''),
-        'cohort': str(cohort or ''),
-        'Mouse_ID': getter('Mouse_ID', np.nan),
-        'Cell_counter': getter('Cell_counter', np.nan),
-        'Cell_type': getter('Cell_type', np.nan),
-        'Behavior_Category': getter(
-            'Behavior_Category', getter('Group', np.nan)),
-        'observed_trials': n, 'min_trials_required': int(min_trials),
-        'qualified': qualified,
-        'qualification_reason': ('qualified' if qualified
-                                 else 'below_min_trials'),
-    }
-
-
-def qualified_cell_count(records):
-    """Number of unique qualified Mouse_ID/Cell_counter pairs in audit records."""
-    import pandas as pd
-
-    df = pd.DataFrame(records)
-    if df.empty or 'qualified' not in df.columns:
-        return 0
-    q = df.loc[df['qualified'].astype(bool)]
-    if q.empty:
-        return 0
-    return len(q[['Mouse_ID', 'Cell_counter']].drop_duplicates())
-
-
-def write_task_eligibility_csv(records, analysis_folder, task, analyses=None):
-    """Upsert eligibility records into one task-level CSV.
-
-    Rows for the supplied analysis names are replaced atomically in-memory
-    before writing, which lets GUI steps run independently without duplicating
-    or erasing records produced by other steps.
-    """
-    import pandas as pd
-
-    task_tag = str(task).replace(' ', '')
-    path = os.path.join(analysis_folder, f'{task_tag}_min_trial_eligibility.csv')
-    new = pd.DataFrame(records)
-    for col in ELIGIBILITY_COLUMNS:
-        if col not in new.columns:
-            new[col] = np.nan
-    new = new[ELIGIBILITY_COLUMNS]
-    replace = set(str(x) for x in (analyses or new['analysis'].dropna().unique()))
-    if os.path.exists(path):
-        try:
-            old = pd.read_csv(path)
-        except Exception:
-            old = pd.DataFrame(columns=ELIGIBILITY_COLUMNS)
-    else:
-        old = pd.DataFrame(columns=ELIGIBILITY_COLUMNS)
-    for col in ELIGIBILITY_COLUMNS:
-        if col not in old.columns:
-            old[col] = np.nan
-    if replace and 'analysis' in old.columns:
-        old = old.loc[~old['analysis'].astype(str).isin(replace)]
-    out = pd.concat([old[ELIGIBILITY_COLUMNS], new], ignore_index=True)
-    keys = ['task', 'analysis', 'condition', 'signal', 'cohort',
-            'Mouse_ID', 'Cell_counter']
-    if not out.empty:
-        out = (out.drop_duplicates(keys, keep='last')
-               .sort_values(keys, kind='stable').reset_index(drop=True))
-    os.makedirs(analysis_folder, exist_ok=True)
-    out.to_csv(path, index=False)
-    print(f"✅ Updated minimum-trial eligibility: {path} ({len(out)} rows)")
-    return path
 
 
 def count_trials(df, col_name):

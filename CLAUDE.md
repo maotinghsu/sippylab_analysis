@@ -19,13 +19,13 @@ Used for in-vivo Go/NoGo electrophysiology + behavior + tracking analysis
   pull in PyQt5/pyqtgraph at import; missing them breaks `import sippylab_analysis`.
 - Windows; Python 3.x; key deps: `pandas`, `numpy`, `scipy`, `h5py`,
   `matplotlib`, `PyQt5`, `pyqtgraph`. Optional: vendored `pywavesurfer`.
-- Repo root: `C:\ClaudeWorkspace\Individual Folders\Mao-Ting\Code\sippylab_pkg`
+- Repo root: `C:\CodexWorkspace\sippylab_pkg`
   (contains `setup.py`, `run_analysis.py`, the package, and `run_intermediate_structure.py`).
 
 ## Install (editable)
 ```bash
 conda activate ephys_behavior_analysis
-cd "C:\ClaudeWorkspace\Individual Folders\Mao-Ting\Code\sippylab_pkg"
+cd "C:\CodexWorkspace\sippylab_pkg"
 pip install -e .
 ```
 Then `import sippylab_analysis as sla` from anywhere.
@@ -146,6 +146,30 @@ Behavior events from `behavior_df` are drawn on every panel:
 
 ## Lessons learned (do not relearn these the hard way)
 
+### GUI plotting uses Agg plus embedded Qt previews
+`run_gui.py` intentionally forces Matplotlib's non-interactive `Agg` backend so
+figures are not duplicated in native Matplotlib windows. During each cell run,
+`MatplotlibPreviewPatch` intercepts analysis-level `plt.show(...)` calls and
+renders requested previews inside interactive `QtFigureDialog` windows; normal
+SVG/PNG saving still runs through `save_figure_multi(...)` before the preview.
+Preview dialogs must be parented to the active GUI window and explicitly
+raised/activated on Windows. They are persistent **non-modal** windows: never
+call `QDialog.exec_()` for analysis previews, because it was observed to return
+`result=1` immediately without displaying. Instead show one non-modal dialog and
+wait in a dedicated `QEventLoop`; closing it or clicking Next quits the loop, so
+the next figure appears sequentially. Retain the active dialog in
+`_QT_FIGURE_WINDOWS`. Its action buttons must not be Qt defaults.
+Do not call `plt.show()` after `run_cell()` returns: the preview patch is no
+longer active at that point, so `Agg` can only issue a non-interactive-canvas
+warning. Every new analysis must be runnable from the GUI, honor its Save and
+Preview settings, and run/report its associated statistics from the GUI step.
+
+Every analysis figure must save through `save_figure_multi(...)`. The saver
+wraps axes titles/suptitles to the available panel width and exports both SVG and
+PNG with `bbox_inches='tight'` plus padding, preventing long titles or other
+outside-axis artists from being clipped. Any unavoidable legacy direct save must
+use the same tight bounding-box and padding convention.
+
 ### Movement-onset QC: pass CAMERA FRAMES, never WaveSurfer samples (2026-07-09)
 `qc_preview_dlc_sweep(..., onset_frames=...)` marks the detected movement onsets on
 the pupil/face/whisker panels so you can check they are labeled correctly (Step 8 =
@@ -178,25 +202,63 @@ DLC tracking overlay.
 ### Representative figures: raw trials + mean, NO SEM band (2026-07-09)
 `plot_passive_level_panels` branches on `unit`:
 - `unit='cell'` (GROUP)  → mean + across-cell SEM band; per-cell traces NOT drawn.
+- `unit='animal'` (LFP GROUP) → mean + across-animal SEM band; each input trace
+  is already the animal mean after pooling all eligible recordings/trials.
 - `unit='trial'` (REPRESENTATIVE) → that cell's raw trials + their mean, **no SEM**.
   One cell's trial-to-trial spread is not a population estimate, so a SEM band there
   is misleading.
 
-### Minimum trials are condition-specific in every task (2026-07-10)
-`min_trials_per_cell` is one shared, GUI-editable threshold for GoNoGo, Chords,
-and Whitenoise. A cell qualifies independently for each outcome, stimulus level,
-or derived lick/movement event; paired panels require the minimum on both sides.
-Never qualify a cell from its total trials pooled across conditions.
+The representative **intrinsic current-step** figure follows a different raw
+acquisition convention: concatenate characterization records in acquisition
+order and plot one continuous black Vm line with the matching continuous current
+injection beneath it. Do not overlay/reset individual 2 s sweeps to time zero.
+Section 4.5 prompts for a current range (`MIN:MAX`, one exact value, or `ALL`)
+and concatenates only qualifying sweeps. GUI Step 13 / Section 4.6 concatenates
+all Optopatch records in acquisition order, reports the available continuous
+duration, and prompts for a time range in seconds (`START:END` or `ALL`). The
+cropped Vm/light plot keeps the requested absolute time on its x-axis. These
+must remain literal `input()` prompts so terminal runs ask interactively and
+`run_gui.py` can expose the same values through `_INPUT_FORMS`.
 
-- Behavioral metrics use their native denominator: Go trials for Hit rate, NoGo
-  trials for false-alarm rate, both for d', and Hit trials for response time.
-- Passive representative figures show only qualifying levels and are skipped if
-  none qualify.
-- Each task writes `<Task>_min_trial_eligibility.csv`; GUI steps replace only
-  their own analysis rows so reports from other steps remain intact.
-- Figure filenames state qualified sample sizes. Multi-condition figures use the
-  unique cells represented anywhere in the figure; panel titles/CSV retain the
-  exact condition-specific counts.
+### Randomized QC preview sampling (2026-07-13)
+GoNoGo Step 6 spontaneous-lick QC, GoNoGo Section 3.1 DLC QC, and the passive
+Whitenoise/Chords movement steps prompt for how many QC samples to preview. A
+blank answer defaults to **5**; a nonnegative integer requests that many; `ALL`
+previews every eligible cell. Build candidates from unique cells with the data
+needed by that QC (Vm + lick traces for Step 6; matching DLC tracking for
+movement), shuffle the complete candidate list, and preview only the selected
+subset. The scientific analysis must still run for every eligible cell. Keep a
+literal `input()` in each QC cell for script mode and the shared
+`"qc samples to preview"` entry in GUI `_INPUT_FORMS`, so GUI users can type the
+same value. Print the randomized selection to the terminal/log for auditable QC
+bookkeeping within that run.
+
+### Go/No-Go selected comparisons and standalone steps (2026-07-17)
+The Go/No-Go representative-outcomes cell is displayed immediately after the
+manual comparison as Step 5. The former Steps 5-8 are displayed as Steps 6-9:
+first lick, spontaneous lick + QC, movement QC/dataset construction, and
+movement visualization/statistics.
+
+After the shared Steps 1-3 have built the pooled datasets, every later Go/No-Go
+cell must be runnable without executing the manual-comparison Step 4. Shared
+whitelists/context therefore belong to Step 3, not to a Step 4 side effect.
+Movement visualization is the only analysis that needs derived DLC datasets;
+the GUI automatically runs the same movement QC/builder when those datasets are
+missing or its visible QC/parameter/exclusion configuration changed.
+
+First-lick, spontaneous-lick, and movement visualization now produce exactly
+one form-selected Group A/Group B comparison. They preserve their established
+trace/histogram layouts and add two-panel cell/mouse heatmaps. Mann-Whitney uses
+independent eligible units; Wilcoxon retains exact shared identities
+(`Mouse_ID:Cell_counter` for Whole-cell, `Mouse_ID` for LFP/mouse-level
+movement) and keeps paired heatmap rows aligned. Ordered row mappings, heatmap
+values, and per-bin p-values are saved beside the figures. These steps do not
+emit the manual comparison's scalar ΔVm/slope/AUC figures.
+
+Spontaneous-lick QC and movement QC retain the literal `0`/number/`ALL` prompt,
+randomized preview subset, and all-eligible-data analysis rule. A direct
+movement-visualization run invokes that same QC implementation rather than a
+second silent builder.
 
 ### Catch trials NEVER anchor a tone-exclusion window (2026-07-09)
 On a catch trial **no sound is played**. So a lick or movement occurring near a
@@ -218,6 +280,11 @@ Including catch rows in the tone list silently deleted good spontaneous data.
 Every group-level figure — GoNoGo **and** passive (Whitenoise / Chords) — is
 separated two ways: by `Cell_type` (D1 / D2 / CIN) **and** by behavior group
 (**Naive** / **Expert**). Never plot one without the other.
+
+The metadata-selected **LFP** path is the explicit exception: LFP has no neuronal
+cell type, so figures split by behavior group only and use one animal as the
+statistical unit. Do not label an LFP row D1/D2/CIN or report recording/trial N as
+animal N.
 
 - The behavior group comes from the per-cell `Group` metadata column via
   `classify_expertise(Group)` (`sippylab_analysis/plotting.py`) — a substring
@@ -252,6 +319,74 @@ Whitenoise and GoNoGo keep the plain Naive/Expert split.
 - `_tone_tag('5.6 kHz') -> '5p6kHz'` for paths/filenames (no spaces or dots);
   `_group_display('Expert_5p6kHz') -> 'Expert, 5.6 kHz Go tone'` for figure titles.
   Never put the raw label in a path.
+
+### Per-cell brain-region storage + selected Whole cell/LFP routing (2026-07-14)
+`run_intermediate_structure.py` now records the region for each accepted cell,
+instead of treating the Excel `Brain Region` column as one global recording map:
+
+- During the intrinsic pre-check, GUI and script mode require a **Whole-cell
+  brain region for every accepted cell**. The first nonblank Excel region is only
+  a default. Rejected cells receive no stored ID or region.
+- Characterization and Optopatch rows store `[whole_region, null]`; Optopatch
+  copies the accepted Characterization cell's region and hard-fails if its raw
+  filename cell ID has no accepted mapping.
+- For GoNoGo, Whitenoise, and Chords, the first accepted sweep that keeps LFP
+  requires an LFP region. It is cached per cell and reused across behavior sweep
+  types. A kept-LFP row stores `[whole_region, lfp_region]`; an excluded-LFP row
+  stores `[whole_region, null]`.
+- In the intermediate GUI that cached LFP region remains editable on every
+  behavior sweep. Correcting it updates the per-cell cache, all previously
+  retained LFP rows for that cell, and subsequent retained rows, preventing one
+  cell from acquiring conflicting LFP-region metadata mid-session.
+- Every new row carries `Brain_Region_Schema = "whole_lfp_pair_v2"`. The two
+  positions are fixed and never inferred from list length. `RSP` and `RSC`
+  canonicalize to `RSC` before storage, prompting, filtering, grouping, paths,
+  and reports.
+- New ingestion does **not** write `Recording_Info_JSON`. Analysis compatibility
+  precedence is: versioned fixed pair, then old `Recording_Info_JSON`, then the
+  original legacy `Brain_Region` convention. Any nonblank disagreement between
+  sources raises a descriptive error instead of silently choosing a region.
+
+Step 3 asks for one **Whole-cell brain region** and then one **LFP brain region**
+available within those selected Whole-cell cells (`NONE` skips LFP). The GUI uses
+dependent dropdowns: changing the Whole-cell region refreshes the valid LFP
+choices. The Whole-cell/Vm pipeline uses every selected Whole-cell-region cell,
+while every later LFP loop is restricted to the one selected LFP region. Outputs
+are isolated as:
+
+- `<mode>/<whole-region>/Whole_cell/...`
+- `<mode>/<whole-region>/LFP/<lfp-region>/...`
+
+`recording_selection.csv` records mouse, stored cell ID, Whole-cell region, LFP
+region, metadata source, and selected-row count. GUI and script execution use the
+same resolver and output structure.
+
+Whole-cell and LFP exclusions are independent. `EXCLUDE_MICE` and
+`EXCLUDE_CELLS` affect Whole-cell results; `LFP_EXCLUDE_MICE` affects only LFP
+animal-level results, including Section 3 movement processing. The GUI exposes
+both lists in separate fields. LFP plot limits are also independent and GUI
+editable: `lfp_ylim` / `lfp_heatmap_vlim` for GoNoGo group plots,
+`lfp_onset_ylim` / `lfp_onset_heatmap_vlim` for lick/movement-onset plots, and
+`passive_lfp_ylim` / `passive_lfp_heatmap_vlim` plus the passive movement LFP
+onset limits for Whitenoise/Chords. `None` or `AUTO` retains automatic scaling.
+
+Whole cell preserves the established per-cell pipeline. LFP uses
+`Sweep_ws_LFP` in physical µV, with raw baseline subtraction only—no AP removal,
+spike detection, bandpass, or spectral transform in this path. Pool trials from
+all eligible recordings/cells belonging to an animal first, then emit exactly one
+animal mean for GoNoGo, Whitenoise, Chords, first/spontaneous lick, and movement-
+aligned analyses. QC remains randomized and recording-level; statistics and SEM
+are animal-level. LFP scalar outputs are signed early mean (20–50 ms), early
+slope, signed mid/late means, and mid/late AUC; firing/AP and intrinsic/F-I/
+rheobase/Optopatch cell analyses are skipped. Chords retains the Expert Go-tone
+split. Passive representative LFP figures pool all selected-animal recordings
+and remain saveable/previewable through the same GUI figure path.
+
+Whenever a representative, group, movement, or statistics figure is added or
+changed, verify all three GUI guarantees before handoff: it can be previewed one
+figure at a time, it honors the save controls, and its statistical unit/output
+location is documented in this file. Terminal mode must retain literal prompts
+for inputs that the GUI exposes.
 
 ### Event ↔ WaveSurfer alignment — THE canonical rule (read this before touching any slicing)
 There are **two clocks** in every sweep and they are **offset by seconds** (not
@@ -339,9 +474,12 @@ the real gain is `config.LFP_GAIN = 100` (`V*100000/10` == `V*1e6/100`).
   likelihood is preserved). The eye-closed detector here re-derives `eye_closed`
   from likelihood inside this package, so it's robust even if a caller passes
   a file from a different cleaning pipeline.
-- For tone-aligned epochs we leave `eye_closed` frames as NaN inside the
-  epoch — better than dropping the trial. `np.nanmean`/`nanstd` across trials
-  ignore blinks naturally.
+- For tone/stimulus-aligned epochs in **GoNoGo, Whitenoise, and Chords**, we
+  leave `eye_closed` frames as NaN inside the epoch — better than dropping the
+  whole trial. `np.nanmean`/`nanstd` across trials ignore blinks naturally. If
+  the complete pre-stimulus baseline is closed/NaN, that epoch is dropped
+  because it cannot be baseline-corrected. Apply this rule before passive
+  per-level trial/cell averaging as well as in GoNoGo outcome slicing.
 
 ### Bonsai compatibility
 - `align_gostate_behavior` handles **both** old (`Id/ElapsedTime/Trial`, `CatchTrial`)

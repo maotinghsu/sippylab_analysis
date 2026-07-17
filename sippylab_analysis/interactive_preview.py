@@ -13,7 +13,9 @@ except Exception:
     pg = None
 
 
-def Behavior_ephys_preview(data, sample_rate, pulse_frame, sweep_type):
+def Behavior_ephys_preview(data, sample_rate, pulse_frame, sweep_type, *,
+                           cell_id=None, lfp_region_default=None,
+                           lfp_region_cached=None):
     """
     Plots electrophysiology data using PyQtGraph in a 3-panel stacked subplot.
     Returns 'YES' or 'NO' and onset/offset times based on user input.
@@ -254,7 +256,8 @@ def Behavior_ephys_preview_3panel(data, sample_rate, pulse_frame):
             print("Invalid input. Please type YES or NO.")      
 
 
-def intrinsic_plotting_preview(data, sample_rate):
+def intrinsic_plotting_preview(data, sample_rate, *, cell_id=None,
+                               brain_region_default=None):
     """
     Plots electrophysiology data using PyQtGraph.
     Returns 'YES' or 'NO' based on user input after closing the plot.
