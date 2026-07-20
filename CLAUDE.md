@@ -136,6 +136,10 @@ seconds), all signals in z-score:
 3. **Whisker_1 distance** — Z-score of frame-to-frame distance.
 
 A horizontal dashed line marks `MOVEMENT_THRESHOLD_Z` (the detector threshold).
+`face_2` is green and `Whisker_1` is blue everywhere in DLC QC: movement
+traces, accepted/rejected onset markers, video tracking dots, and legends share
+one color mapping. Accepted events remain filled and tone-excluded events remain
+hollow/dim in the same body-part color.
 Behavior events from `behavior_df` are drawn on every panel:
 - Go (red) / NoGo (green) / CatchGo (purple) / Tone (grey) → filled vertical bars
 - Hit (gold) / FalseAlarm (magenta dashed) → vertical infinite lines
@@ -204,9 +208,14 @@ DLC tracking overlay.
 - `unit='cell'` (GROUP)  → mean + across-cell SEM band; per-cell traces NOT drawn.
 - `unit='animal'` (LFP GROUP) → mean + across-animal SEM band; each input trace
   is already the animal mean after pooling all eligible recordings/trials.
+- `unit='mouse'` (MOVEMENT GROUP) → mean + across-mouse SEM band; each input
+  trace is the mouse mean after pooling tone-aligned trials from its cells.
 - `unit='trial'` (REPRESENTATIVE) → that cell's raw trials + their mean, **no SEM**.
   One cell's trial-to-trial spread is not a population estimate, so a SEM band there
   is misleading.
+
+For any group unit, N=1 draws the mean only: no individual-sample overlay and no
+artificial SEM band, because SEM is undefined for one sample.
 
 The representative **intrinsic current-step** figure follows a different raw
 acquisition convention: concatenate characterization records in acquisition
@@ -296,9 +305,12 @@ animal N.
 - Cells classifying as `'Other'` are **dropped**, not lumped into a third bucket.
   This matches GoNoGo Section 2, which only ever loops `['Naive', 'Expert']`.
 - Passive helpers take a `behavior_group=` kwarg beside `cell_type=`:
-  `_build_passive_dataset(...)` filters rows; `_passive_movement_analysis(...)`
-  carries `(cell_type, behavior_group, mean_trace)` triples through Family A/B
-  and writes figures to `savedir/<cell_type>/<group>/`.
+  `_build_passive_dataset(...)` filters rows. Passive movement Family A pools
+  tone-aligned DLC trials across every cell of a mouse, applies eligibility after
+  pooling, and plots one mean per mouse by behavioral subgroup (Chords retains
+  its Expert Go-tone split). Family B remains cell type × plain Naive/Expert;
+  it never uses the Go-tone split, so missing tone assignment cannot remove a
+  cell from spontaneous-movement Vm/LFP.
 - Only make the output directory **after** the `n_cells == 0` guard — with the
   split there are 2× the combinations and most are empty for any given dataset.
 
@@ -366,9 +378,22 @@ Whole-cell and LFP exclusions are independent. `EXCLUDE_MICE` and
 animal-level results, including Section 3 movement processing. The GUI exposes
 both lists in separate fields. LFP plot limits are also independent and GUI
 editable: `lfp_ylim` / `lfp_heatmap_vlim` for GoNoGo group plots,
-`lfp_onset_ylim` / `lfp_onset_heatmap_vlim` for lick/movement-onset plots, and
-`passive_lfp_ylim` / `passive_lfp_heatmap_vlim` plus the passive movement LFP
-onset limits for Whitenoise/Chords. `None` or `AUTO` retains automatic scaling.
+`lfp_onset_ylim` / `lfp_onset_heatmap_vlim` for lick/movement-onset plots, the
+per-step `wn_group_lfp_ylim` / `ch_group_lfp_ylim` and representative LFP
+limits, per-step Whole-cell/LFP passive heatmap limits, and the passive movement
+LFP onset limits for Whitenoise/Chords. `None` or `AUTO` retains automatic
+scaling.
+
+GoNoGo LFP trial eligibility is independently editable through
+`gonogo_lfp_min_trials`. Each passive Whitenoise/Chords group and movement step
+owns its own Whole-cell/LFP threshold pair (`*_vm_min_trials` and
+`*_lfp_min_trials`), so those four steps remain independently configurable and
+runnable. Passive group steps also own independent x-limits, separate
+Whole-cell/LFP trace y-limits, and separate Whole-cell/LFP heatmap color ranges.
+A wider passive x-limit expands the extracted epoch automatically; the
+scientific baseline subtraction remains `-0.2..0 s`. Representative figures
+show every available trial and deliberately ignore population minimum-trial
+thresholds.
 
 Whole cell preserves the established per-cell pipeline. LFP uses
 `Sweep_ws_LFP` in physical µV, with raw baseline subtraction only—no AP removal,
@@ -387,6 +412,10 @@ changed, verify all three GUI guarantees before handoff: it can be previewed one
 figure at a time, it honors the save controls, and its statistical unit/output
 location is documented in this file. Terminal mode must retain literal prompts
 for inputs that the GUI exposes.
+
+`analysis_parameters.txt` remains the reproducibility record. The runner does
+not render a separate `analysis_pipeline` figure; parameter snapshots are text
+only.
 
 ### Event ↔ WaveSurfer alignment — THE canonical rule (read this before touching any slicing)
 There are **two clocks** in every sweep and they are **offset by seconds** (not

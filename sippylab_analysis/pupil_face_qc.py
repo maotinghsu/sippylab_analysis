@@ -64,6 +64,13 @@ except Exception:                # noqa: BLE001
 # cam0-video basename patterns (mirrors whisker_dlc.config.CAM0_PATTERNS).
 _CAM0_PATTERNS = ("cam0", "camera0")
 
+# One source of truth for body-part colors across movement traces, detected
+# onset markers, the bottom-right video overlay, and both legends.
+DLC_QC_BODY_COLORS = {
+    'Whisker_1': (90, 180, 255),   # blue
+    'face_2': (90, 230, 120),      # green
+}
+
 
 def pick_cam0_video(video_name_field, prefer_stem=None):
     """Resolve the cam0 .avi path from a sweep's ``Video_name`` field.
@@ -285,31 +292,43 @@ def qc_preview_dlc_sweep(df_dlc, behavior_df=None, cam_fs=CAM0_FS, ws_fs=WS_FS,
         "Whisker_1 distance":       'Whisker',
         "face_2 distance":          'Face',
     }
-    # Per event-type marker style: (symbol, rgb).
+    _ONSET_BODY_COLOR = {
+        'Whisker': DLC_QC_BODY_COLORS['Whisker_1'],
+        'Face': DLC_QC_BODY_COLORS['face_2'],
+    }
+    # Pupil event styles stay directional. Face/whisker ``Onset`` color is
+    # selected from the panel/body-part mapping above.
     _ONSET_STYLE = {
         'Dilation':     ('t1', (255, 90,  90)),    # up triangle  — red
         'Constriction': ('t',  (90,  160, 255)),   # down triangle — blue
-        'Onset':        ('o',  (255, 160, 40)),    # circle       — orange
     }
     _ONSET_LABEL = {
         'Dilation':     'Pupil dilation',
         'Constriction': 'Pupil constriction',
-        'Onset':        'Face/whisker onset',
     }
+
+    def _onset_style(panel_key, event_type):
+        if event_type == 'Onset' and panel_key in _ONSET_BODY_COLOR:
+            return 'o', _ONSET_BODY_COLOR[panel_key]
+        return _ONSET_STYLE.get(event_type)
 
     def _draw_onsets(p, name, signal):
         """Scatter the detected onsets for this panel at their own signal value.
 
         Filled+bright = SURVIVED tone exclusion; hollow+dim = rejected (it will be
         sitting inside a shaded exclusion window)."""
-        spec = _onsets.get(_PANEL_KEY.get(name, ''), None)
+        panel_key = _PANEL_KEY.get(name, '')
+        spec = _onsets.get(panel_key, None)
         if not spec:
             return
         kept = set(int(f) for f in spec.get('kept', []) or [])
         legend_done = set()
-        for etype, style in _ONSET_STYLE.items():
+        for etype in ('Dilation', 'Constriction', 'Onset'):
             frames = spec.get(etype)
             if not frames:
+                continue
+            style = _onset_style(panel_key, etype)
+            if style is None:
                 continue
             symbol, rgb = style
             for _keep in (True, False):
@@ -356,6 +375,21 @@ def qc_preview_dlc_sweep(df_dlc, behavior_df=None, cam_fs=CAM0_FS, ws_fs=WS_FS,
                                symbolPen=pg.mkPen(_rgb + (150,), width=2),
                                name=(f'{_label}: rejected '
                                      '(hollow; tone window)'))
+                for _key, _bodypart in (('Whisker', 'Whisker_1'),
+                                        ('Face', 'face_2')):
+                    if 'Onset' not in (_onsets.get(_key) or {}):
+                        continue
+                    _rgb = DLC_QC_BODY_COLORS[_bodypart]
+                    _label = f'{_bodypart} onset'
+                    p.plot([], [], pen=None, symbol='o', symbolSize=10,
+                           symbolBrush=pg.mkBrush(_rgb),
+                           symbolPen=pg.mkPen('k', width=1),
+                           name=f'{_label}: kept (filled)')
+                    p.plot([], [], pen=None, symbol='o', symbolSize=10,
+                           symbolBrush=pg.mkBrush(None),
+                           symbolPen=pg.mkPen(_rgb + (150,), width=2),
+                           name=(f'{_label}: rejected '
+                                 '(hollow; tone window)'))
         p.plot(time_s, signal[:n], pen=pg.mkPen(color, width=1))
         p.setLabel('left', 'Z-score')
         p.showGrid(x=True, y=True)
@@ -395,8 +429,8 @@ def qc_preview_dlc_sweep(df_dlc, behavior_df=None, cam_fs=CAM0_FS, ws_fs=WS_FS,
         _track_groups = [
             ('Pupil', ['Pupil_up', 'Pupil_down', 'Pupil_left', 'Pupil_right'],
              (255, 80, 80)),    # pupil — red
-            ('Whisker_1', ['Whisker_1'], (90, 180, 255)),   # whisker — blue
-            ('face_2',    ['face_2'],    (90, 230, 120)),   # face — green
+            ('Whisker_1', ['Whisker_1'], DLC_QC_BODY_COLORS['Whisker_1']),
+            ('face_2', ['face_2'], DLC_QC_BODY_COLORS['face_2']),
         ]
         _track = []            # list of (x_array, y_array, (r,g,b))
         _track_legend = []     # list of (label, (r,g,b)) for groups with data
@@ -423,8 +457,9 @@ def qc_preview_dlc_sweep(df_dlc, behavior_df=None, cam_fs=CAM0_FS, ws_fs=WS_FS,
     win.resize(1100, 800)
     panels = [
         ("Pupil ΔDiameter (signed)", pupil_z, (220, 130, 30)),
-        ("face_2 distance",   face_z,  (60,  170, 220)),
-        ("Whisker_1 distance", whisk_z, (180, 220, 80)),
+        ("face_2 distance", face_z, DLC_QC_BODY_COLORS['face_2']),
+        ("Whisker_1 distance", whisk_z,
+         DLC_QC_BODY_COLORS['Whisker_1']),
     ]
     plots = []
     for i, (name, signal, color) in enumerate(panels):
@@ -505,9 +540,11 @@ def _qc_video_layout(video_path, cam_fs, time_s, n,
     style_panel(p_pupil, "Pupil ΔDiameter (signed)", pupil_z,
                 (220, 130, 30), add_legend=True, add_xlabel=True)
     style_panel(p_whisk, "Whisker_1 distance", whisk_z,
-                (180, 220, 80), add_legend=False, add_xlabel=True)
+                DLC_QC_BODY_COLORS['Whisker_1'],
+                add_legend=False, add_xlabel=True)
     style_panel(p_face, "face_2 distance", face_z,
-                (60, 170, 220), add_legend=False, add_xlabel=True)
+                DLC_QC_BODY_COLORS['face_2'],
+                add_legend=False, add_xlabel=True)
     p_whisk.setXLink(p_pupil)
     p_face.setXLink(p_pupil)
 

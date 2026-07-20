@@ -1664,9 +1664,10 @@ def plot_passive_level_panels(level_traces, level_labels,
     before the stimulus.
 
     What is drawn AROUND the mean depends on the statistical unit:
-      * GROUP analysis -> one MEAN trace PER CELL (``unit='cell'``): a grey band
-        showing the CORRECTED SEM across cells (N = cells). Individual per-cell
-        traces are NOT drawn.
+      * GROUP analysis -> one MEAN trace per ``cell``, ``animal``, or ``mouse``:
+        a grey band showing the CORRECTED SEM across samples when N > 1.
+        Individual sample traces are NOT drawn. With N = 1, only the mean is
+        drawn because SEM is undefined.
       * REPRESENTATIVE analysis -> one trace PER TRIAL for a single cell
         (``unit='trial'``): that cell's raw trials in grey and their mean. NO SEM
         band — one cell's trial spread is not a population estimate.
@@ -1706,16 +1707,18 @@ def plot_passive_level_panels(level_traces, level_labels,
             any_data = True
             mat = np.vstack(traces)
             mean = np.nanmean(mat, axis=0)
-            # GROUP figure (unit='cell'): mean ± SEM across cells ONLY — the
-            # individual per-cell traces are NOT drawn.
+            # GROUP figure: mean ± SEM across statistical samples ONLY — the
+            # individual cell/animal/mouse traces are NOT drawn. With one
+            # sample, draw only its mean because SEM is undefined.
             # REPRESENTATIVE figure (unit='trial'): one cell's raw trials + their
             # mean, with NO SEM band (a single cell's trial-to-trial spread is not
             # a population estimate, so a SEM band there is misleading).
-            if unit in ('cell', 'animal') and mat.shape[0] > 1:
-                se = sem(mat, axis=0, nan_policy='omit')
-                ax.fill_between(time_x, mean - se, mean + se,
-                                facecolor='0.7', edgecolor='none',
-                                alpha=0.9, lw=0, zorder=5)
+            if unit in ('cell', 'animal', 'mouse'):
+                if mat.shape[0] > 1:
+                    se = sem(mat, axis=0, nan_policy='omit')
+                    ax.fill_between(time_x, mean - se, mean + se,
+                                    facecolor='0.7', edgecolor='none',
+                                    alpha=0.9, lw=0, zorder=5)
             else:
                 for tr in traces:                   # representative: show trials
                     ax.plot(time_x, tr, color='0.75', lw=0.6, alpha=0.55, zorder=2)

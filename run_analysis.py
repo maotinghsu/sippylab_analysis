@@ -61,7 +61,6 @@ from sippylab_analysis.analysis_plotting import (
     plot_paired_outcome_heatmaps,    # Section 2 shared-cell paired heatmaps
     plot_two_panel_heatmap,          # Section 3.2 independent two-panel heatmaps
     plot_trace_compare_panel,        # Section 3.2 movement/Vm@onset panels
-    plot_analysis_pipeline,          # pipeline-documentation flowchart
     plot_passive_level_panels,       # Whitenoise/Chords ΔVm-by-level panels
     plot_passive_level_heatmaps,     # Whitenoise/Chords per-cell heatmaps
     plot_vm_with_stimulus,           # representative intrinsic / Optopatch
@@ -129,6 +128,10 @@ lick_threshold    = 0.2
 min_ili_sec       = 0.1    # lick refractory / dead-time (s): 100 ms swallows the
                           # piezo ring-down so one lick counts once at its rise
 min_trials_per_cell = 5
+# LFP uses an animal as the statistical sample. Keep its eligibility thresholds
+# independent from Whole-cell so changing an animal-level requirement never
+# silently changes a cell-level analysis (or vice versa).
+gonogo_lfp_min_trials = 5
 
 # --- Passive Whitenoise / Chords settings (used only when ANALYSIS_TYPE is
 # 'whitenoise' or 'chords'). Windows are SHORTER than the GoNoGo task: a brief
@@ -136,11 +139,6 @@ min_trials_per_cell = 5
 passive_baseline_sec = 0.2     # pre-stimulus window (s) sliced before each sound
 passive_record_sec   = 0.3     # post-stimulus window (s) sliced after each sound
 passive_stim_dur_sec = 0.1     # shaded stimulus duration on the panels (s)
-passive_xlim  = (-0.2, 0.3)    # x-window for the passive ΔVm panels/heatmaps (s)
-passive_ylim  = (-10, 45)      # ΔVm y-range (mV) for the passive trace panels
-passive_heatmap_vlim = (-15, 15)   # color scale for the passive per-cell heatmaps
-passive_lfp_ylim = None             # passive LFP trace y-range (µV)
-passive_lfp_heatmap_vlim = None     # passive LFP heatmap color range (µV)
 # Passive MOVEMENT (DLC) settings — used by the Whitenoise/Chords movement cells.
 # MOVEMENT_ONSET_Z / MOVEMENT_BASELINE_WIN are also (re)defined in Section 3.1;
 # the settings-cell copies ensure they exist in passive mode, where the Section-3
@@ -191,6 +189,70 @@ def _group_display(subgroup):
     return _s
 
 
+def _validated_min_trials(value, name):
+    """Return a positive integer trial threshold with a useful form error."""
+    try:
+        threshold = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a positive integer") from exc
+    if threshold < 1:
+        raise ValueError(f"{name} must be at least 1")
+    return threshold
+
+
+def _minimum_trials_for_signal(signal, whole_cell_threshold):
+    """Select the independent GoNoGo LFP or Whole-cell trial threshold."""
+    if str(signal).strip().lower() == 'lfp':
+        return _validated_min_trials(
+            gonogo_lfp_min_trials, 'gonogo_lfp_min_trials')
+    return _validated_min_trials(whole_cell_threshold, 'Whole-cell min_trials')
+
+
+def _pool_passive_tone_movement_by_mouse(entries, min_trials):
+    """Pool tone-aligned movement trials across cells to one mean per mouse.
+
+    ``entries`` contains ``(behavior_subgroup, mouse_id, trials)`` tuples. Trials
+    are combined within subgroup and mouse before eligibility is checked, so two
+    cells with individually sub-threshold trial counts can jointly contribute
+    one valid mouse-level sample.
+    """
+    threshold = _validated_min_trials(min_trials, 'movement min_trials')
+    grouped = {}
+    order = []
+    for subgroup, mouse, trials in entries:
+        key = (str(subgroup), str(mouse))
+        if key not in grouped:
+            grouped[key] = []
+            order.append(key)
+        grouped[key].extend(safe_array_list(trials))
+    pooled = []
+    for subgroup, mouse in order:
+        trials = grouped[(subgroup, mouse)]
+        if len(trials) < threshold:
+            continue
+        pooled.append((subgroup, mouse,
+                       np.nanmean(np.vstack(trials), axis=0)))
+    return pooled
+
+
+def _passive_epoch_window(xlim):
+    """Return extraction pre/post windows that fully cover a requested xlim.
+
+    The established 0.2 s pre-stimulus and 0.3 s post-stimulus windows remain
+    the minimum. A wider display window expands extraction so axes never expose
+    an empty region solely because the old fixed slice was shorter.
+    """
+    try:
+        start, end = (float(xlim[0]), float(xlim[1]))
+    except (TypeError, ValueError, IndexError) as exc:
+        raise ValueError("Passive xlim must contain two finite numbers") from exc
+    if not np.isfinite(start) or not np.isfinite(end) or start >= end:
+        raise ValueError("Passive xlim must be finite with start < end")
+    pre = max(float(passive_baseline_sec), max(0.0, -start))
+    post = max(float(passive_record_sec), max(0.0, end))
+    return pre, post
+
+
 def _mouse_go_tone(mouse):
     """The Go tone ('5.6 kHz' / '11 kHz') this mouse was trained on, or None.
 
@@ -233,7 +295,8 @@ def _mouse_go_tone(mouse):
 
 
 def _build_passive_dataset(sweep_type, extract_fn, level_labels,
-                           cell_type=None, behavior_group=None, go_tone=None):
+                           cell_type=None, behavior_group=None, go_tone=None,
+                           xlim=(-0.2, 0.3), min_trials=5):
     """Build passive per-level Vm epochs from all sweeps of ``sweep_type``.
 
     Pass ``cell_type`` to restrict to one Cell_type (for the per-cell-type group
@@ -250,6 +313,9 @@ def _build_passive_dataset(sweep_type, extract_fn, level_labels,
     that Go tone (see ``_mouse_go_tone``). Used by Chords to sub-split the Expert
     group. Mice with no derivable Go tone are skipped and named in the log.
 
+    ``min_trials`` is applied independently within each stimulus level after all
+    recordings belonging to the statistical sample have been pooled.
+
     Returns ``(level_trials, level_cell_means, cell_types, n_cells)``. The
     historical variable names are retained for caller compatibility; in LFP
     mode ``level_cell_means`` contains one pooled mean per ANIMAL and ``n_cells``
@@ -261,6 +327,9 @@ def _build_passive_dataset(sweep_type, extract_fn, level_labels,
       n_cells          — number of samples contributing >=1 epoch to any level
     """
     from sippylab_analysis.ephys_processing import remove_aps_and_interpolate
+    _epoch_baseline, _epoch_record = _passive_epoch_window(xlim)
+    _active_min_trials = _validated_min_trials(
+        min_trials, f'{sweep_type} group min_trials')
     _pdata = final_master_dataset.loc[
         final_master_dataset['Sweep_type'] == sweep_type].reset_index(drop=True)
     _pdata = apply_exclusions(_pdata, label=f'Passive {sweep_type}')
@@ -308,14 +377,16 @@ def _build_passive_dataset(sweep_type, extract_fn, level_labels,
             _cell_by_level = {lbl: [] for lbl in level_labels}
             for _, _row in _c_data.drop_duplicates(
                     ['Cell_counter', 'Sweep_counter']).iterrows():
-                _tt = _row.get('Trimmed_time')
-                _vm = _row.get('Sweep_ws_Vm')
-                _lfp = _row.get('Sweep_ws_LFP')
+                _tt = continuous_trace_or_none(
+                    _row.get('Trimmed_time'), min_samples=2)
+                _vm = continuous_trace_or_none(_row.get('Sweep_ws_Vm'))
+                _lfp = continuous_trace_or_none(_row.get('Sweep_ws_LFP'))
                 _signal_raw = _lfp if is_lfp_recording else _vm
-                if _tt is None or _signal_raw is None:
+                if (_tt is None or not np.isfinite(_tt[:2]).all()
+                        or _signal_raw is None):
                     continue
                 if is_lfp_recording:
-                    _signal_clean = np.asarray(_signal_raw, dtype=float)
+                    _signal_clean = _signal_raw
                     # The passive extractor uses Vm for shared boundary checks;
                     # supply LFP as both the reference and the selected channel.
                     _ws_data = {'Vm': _signal_clean, 'LFP': _signal_clean}
@@ -324,10 +395,10 @@ def _build_passive_dataset(sweep_type, extract_fn, level_labels,
                     # AP-clean Vm once per sweep; raw APs otherwise inflate both
                     # the per-cell mean and its across-cell SEM.
                     _signal_clean = remove_aps_and_interpolate(
-                        np.asarray(_signal_raw, dtype=float), sampling_rate=ws_fs,
+                        _signal_raw, sampling_rate=ws_fs,
                         cell_type=str(_ctype or ''))[0]
                     _ws_data = {'Vm': _signal_clean}
-                    if isinstance(_lfp, (list, np.ndarray)):
+                    if _lfp is not None:
                         _ws_data['LFP'] = _lfp
                     _epoch_key = 'vm'
                 _bon = _row.get('Bonsai_StateTransitions')
@@ -339,7 +410,7 @@ def _build_passive_dataset(sweep_type, extract_fn, level_labels,
                 _eps = extract_fn(
                     ws_data=_ws_data, timeframe=[_tt[0], _tt[1]],
                     result_dict=_bon_pd, sampling_rate=ws_fs,
-                    baseline=passive_baseline_sec, record=passive_record_sec)
+                    baseline=_epoch_baseline, record=_epoch_record)
                 for _lbl in level_labels:
                     _signal_eps = (_eps.get(_lbl, {}).get(_epoch_key, [])
                                    if _lbl in _eps else [])
@@ -351,7 +422,7 @@ def _build_passive_dataset(sweep_type, extract_fn, level_labels,
             _has_any = False
             for _lbl in level_labels:
                 _trials = _cell_by_level[_lbl]
-                if len(_trials) < min_trials_per_cell:
+                if len(_trials) < _active_min_trials:
                     continue
                 _has_any = True
                 level_trials[_lbl].extend(_trials)
@@ -370,7 +441,7 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
                                onset_z=None, mov_ylim=None, vm_ylim=None,
                                mov_xlim=(-0.2, 0.5), vm_xlim=(-0.2, 0.5),
                                split_expert_by_go_tone=False,
-                               qc_sample_spec='5'):
+                               qc_sample_spec='5', min_trials=5):
     """Passive movement analysis (DLC) for Whitenoise / Chords sweeps.
 
     ``onset_z`` — spontaneous movement-onset z threshold (Family B). Defaults to
@@ -385,24 +456,29 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
 
     Two families, matching 3.2:
       Family A — tone/stimulus-aligned movement (Pupil ΔZ / Whisker / Face),
-                 mean±SEM across CELLS, one trace per stimulus level.
+                 one pooled mean per MOUSE, then mean±SEM across mice.
       Family B — ΔVm around spontaneous movement onsets (z = MOVEMENT_ONSET_Z,
                  tone-excluded), D1 vs D2 across cells + per-cell heatmap.
 
-    BOTH families are split by CELL TYPE x BEHAVIOR GROUP (Expert / Naive), the
-    same two-way split GoNoGo uses. The group comes from each cell's ``Group``
-    metadata via ``classify_expertise``; cells classifying as 'Other' are dropped.
-    Figures land under ``savedir/<cell_type>/<group>/``.
+    Family A is split by BEHAVIOR GROUP and pools trials from every eligible cell
+    belonging to the same mouse before applying the trial threshold. Family B is
+    split by CELL TYPE x BEHAVIOR GROUP. The group comes from each cell's
+    ``Group`` metadata via ``classify_expertise``; cells classifying as 'Other'
+    are dropped.
 
-    ``split_expert_by_go_tone`` (Chords): further split the EXPERT group by the
-    mouse's Go tone -> subgroups 'Naive', 'Expert_5p6kHz', 'Expert_11kHz'. Naive
-    stays a single group (the Go tone only matters once the mouse has learned it).
-    Expert cells with no derivable Go tone are skipped and named in the log.
+    ``split_expert_by_go_tone`` (Chords) applies ONLY to Family A: further split
+    its Expert mice by Go tone -> 'Expert_5p6kHz' / 'Expert_11kHz'. Family B
+    always remains plain Naive/Expert, and cells with no derivable Go tone remain
+    eligible there.
 
     ``qc_sample_spec`` is a nonnegative count or ``ALL``. Eligible cells with a
     matching DLC file are shuffled, and only that randomized subset is previewed;
     movement analysis still runs for every eligible cell. The calling cells keep
     the literal ``input()`` prompts used by both terminal and GUI execution.
+
+    ``min_trials`` is owned by the calling movement step. Family A applies it per
+    mouse and stimulus level after pooling cells; Family B applies it per cell
+    (Whole-cell) or animal after pooling all LFP recordings.
 
     ``level_id_map``: {Sound ID -> level label} for this sweep type
     (config.DB_MAP or config.CHORD_MAP). ``savedir``: output folder.
@@ -417,6 +493,8 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
     _video_cols = [c for c in final_master_dataset.columns if 'video' in c.lower()]
 
     _onset_z = float(onset_z) if onset_z is not None else float(MOVEMENT_ONSET_Z)
+    _active_min_trials = _validated_min_trials(
+        min_trials, f'{sweep_type} movement min_trials')
     _pdata = final_master_dataset.loc[
         final_master_dataset['Sweep_type'] == sweep_type].reset_index(drop=True)
     _pdata = apply_exclusions(_pdata, label=f'Passive movement {sweep_type}')
@@ -471,14 +549,15 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
     # Analysis runs for every eligible cell; only the randomized subset previews.
     _qc = DLCQCRunner() if DLCQCRunner is not None else None
 
-    # Per-signal, per-level tone-aligned movement pooled to one MEAN trace per
-    # cell (Whole cell) or animal (LFP).
+    # Per-signal, per-level tone-aligned movement. Raw trials remain grouped by
+    # source cell here and are pooled across all cells of a mouse after the loop.
     _sig_cols = {'Pupil': 'Z-score_DiameterChange_signed',
                  'Whisker': 'Z-score_Distance', 'Face': 'Z-score_Distance'}
     _sig_df = {'Pupil': 'pupil_df', 'Whisker': 'whisker_df', 'Face': 'face_df'}
-    # Final entries are (cell_type, behavior_group, mouse, mean_trace).
+    # Family A entries start as (behavior_subgroup, mouse, trials) and finish as
+    # (behavior_subgroup, mouse, mean_trace).
     famA = {sig: {lbl: [] for lbl in level_labels} for sig in _sig_cols}
-    # Family B: selected signal at onset, same final tuple layout.
+    # Family B final entries are (cell_type, behavior_group, mouse, mean_trace).
     _FAMB_SIGS = ('PupilDilation', 'PupilConstriction', 'Whisker', 'Face')
     famB = {s: [] for s in _FAMB_SIGS}
 
@@ -539,14 +618,18 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
                 print(f"      skip: behavior group {_bgroup!r} "
                       f"(Group={_sw.get('Group')!r}) is neither Expert nor Naive")
                 continue
-            # Chords: sub-split EXPERT by the mouse's Go tone. Naive stays whole.
+            # Chords Family A only: sub-split Expert by the mouse's Go tone.
+            # Family B deliberately keeps the plain Naive/Expert label.
+            _famA_group = _bgroup
             if split_expert_by_go_tone and _bgroup == 'Expert':
                 _gt = _mouse_go_tone(_m)
                 if _gt is None:
-                    print(f"      skip: Expert cell with no derivable Go tone "
-                          f"(no usable GoNoGo sweep for {_m})")
-                    continue
-                _bgroup = f"Expert_{_tone_tag(_gt)}"
+                    print(f"      Family A skip: Expert mouse with no derivable "
+                          f"Go tone (no usable GoNoGo sweep for {_m}); Family B "
+                          "remains eligible")
+                    _famA_group = None
+                else:
+                    _famA_group = f"Expert_{_tone_tag(_gt)}"
             # Passive stimulus events (Wavesurfer samples) + their level labels.
             _ev = _bon.dropna(subset=['Wavesurfer', 'Sound'])
             _ev_ws = _ev['Wavesurfer'].astype(float).tolist()
@@ -660,25 +743,20 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
                     _base = np.nanmean(_base_seg)
                     _by_level[_lbl].append(_seg - _base)
                 for _lbl in level_labels:
-                    # Whole-cell thresholds each cell here. LFP defers the
-                    # threshold until all recordings from this animal are pooled.
-                    if (len(_by_level[_lbl]) >= min_trials_per_cell
-                            and not is_lfp_recording):
+                    # Defer thresholding and averaging until trials from every
+                    # cell in this mouse have been combined.
+                    if _famA_group is not None and _by_level[_lbl]:
                         famA[_sig][_lbl].append(
-                            (_ctype, _bgroup, str(_m),
-                             np.nanmean(np.vstack(_by_level[_lbl]), axis=0)))
-                    elif is_lfp_recording and _by_level[_lbl]:
-                        famA[_sig][_lbl].append(
-                            (_ctype, _bgroup, str(_m), _by_level[_lbl]))
+                            (_famA_group, str(_m), _by_level[_lbl]))
 
             # ---- Family B: selected signal around spontaneous onsets ----
-            _signal_raw = _sw.get(primary_trace_column)
+            _signal_raw = continuous_trace_or_none(
+                _sw.get(primary_trace_column))
             if _signal_raw is None:
                 continue
-            _signal_clean = (np.asarray(_signal_raw, dtype=float)
-                             if is_lfp_recording else
+            _signal_clean = (_signal_raw if is_lfp_recording else
                              remove_aps_and_interpolate(
-                                 np.asarray(_signal_raw, dtype=float),
+                                 _signal_raw,
                                  sampling_rate=ws_fs, cell_type=_ctype)[0])
             try:
                 _pdir = directional_pupil_onsets(
@@ -714,7 +792,7 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
                                         delta=True,
                                         baseline_window=MOVEMENT_BASELINE_WIN)
                 # min_trials: need enough onset events for this signal to count.
-                if len(_eps) >= min_trials_per_cell and not is_lfp_recording:
+                if len(_eps) >= _active_min_trials and not is_lfp_recording:
                     famB[_s].append(
                         (_ctype, _bgroup, str(_m), np.nanmean(np.vstack(
                             [np.asarray(e, float) for e in _eps]), axis=0)))
@@ -724,9 +802,16 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
                          [np.asarray(e, float) for e in _eps]))
             _n_ok += 1
 
+    # Family A always uses one mouse as the sample, even during the Whole-cell
+    # pass. Merge all trials from different cells before applying the threshold.
+    for _sig in _sig_cols:
+        for _lbl in level_labels:
+            famA[_sig][_lbl] = _pool_passive_tone_movement_by_mouse(
+                famA[_sig][_lbl], _active_min_trials)
+
     if is_lfp_recording:
-        # Convert recording-level trial lists into one mean trace per animal.
-        # Threshold only after all cells/recordings for that animal are pooled.
+        # Family B LFP: convert recording-level trial lists into one mean trace
+        # per animal. Threshold after all cells/recordings have been pooled.
         def _pool_lfp_entries(entries):
             grouped = {}
             order = []
@@ -739,25 +824,22 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
             pooled = []
             for ctype, bgroup, mouse in order:
                 trials = grouped[(ctype, bgroup, mouse)]
-                if len(trials) < min_trials_per_cell:
+                if len(trials) < _active_min_trials:
                     continue
                 pooled.append((
                     ctype, bgroup, mouse,
                     np.nanmean(np.vstack(trials), axis=0)))
             return pooled
 
-        for _sig in _sig_cols:
-            for _lbl in level_labels:
-                famA[_sig][_lbl] = _pool_lfp_entries(famA[_sig][_lbl])
         for _sig in _FAMB_SIGS:
             famB[_sig] = _pool_lfp_entries(famB[_sig])
 
     # Summary so "nothing appeared" is never a mystery.
-    _famA_cells = sum(len(famA[s][l]) for s in _sig_cols for l in level_labels)
+    _famA_mice = sum(len(famA[s][l]) for s in _sig_cols for l in level_labels)
     _famB_cells = sum(len(v) for v in famB.values())
     print(f"  [{sweep_type} movement] tracking found for {_n_found} "
           f"recording(s), "
-          f"analyzed {_n_ok}; Family A traces={_famA_cells}, "
+          f"analyzed {_n_ok}; Family A mouse traces={_famA_mice}, "
           f"Family B traces={_famB_cells}")
     if _n_found == 0:
         print(f"  [{sweep_type} movement] NO tracking files matched "
@@ -769,61 +851,53 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
                 DLC_GOODTRACK_ROOT, f"{_m}_GoodTracking",
                 f"{_m}_cell{int(_c)}_{sweep_type}_*.h5"))
 
-    # Cell types seen across BOTH families, in a stable order (D1/D2/CIN first).
+    # Cell types are relevant only to Family B, in stable D1/D2/CIN order.
     _seen_ct = set()
-    for _sig in _sig_cols:
-        for _lbl in level_labels:
-            _seen_ct.update(ct for ct, _g, _m, _t in famA[_sig][_lbl])
     for _s in _FAMB_SIGS:
         _seen_ct.update(ct for ct, _g, _m, _t in famB[_s])
     _order = ['D1', 'D2', 'CIN']
     _ctypes = [c for c in _order if c in _seen_ct] + \
               sorted(c for c in _seen_ct if c and c not in _order)
-    # Behavior subgroups, Naive first (GoNoGo Section 2 order). With
-    # split_expert_by_go_tone the Expert entries are 'Expert_5p6kHz' /
-    # 'Expert_11kHz', so derive them from what was actually seen.
+    # Family A may use the Chords Expert Go-tone split. Family B never does.
     if split_expert_by_go_tone:
-        _bgroups = ['Naive'] + [f"Expert_{_tone_tag(t)}" for t in GO_TONE_LABELS]
+        _famA_bgroups = (['Naive']
+                         + [f"Expert_{_tone_tag(t)}" for t in GO_TONE_LABELS])
     else:
-        _bgroups = ['Naive', 'Expert']
+        _famA_bgroups = ['Naive', 'Expert']
+    _famB_bgroups = ['Naive', 'Expert']
 
-    # ---- Family A figures: SEPARATED BY CELL TYPE x BEHAVIOR GROUP ----
-    # For each (cell type, group) -> one figure per signal (Pupil/Whisker/Face),
-    # mean±SEM ACROSS that subgroup's cells, by stimulus level. Output under
-    # savedir/<ctype>/<group>/.
+    # ---- Family A figures: one pooled sample per MOUSE x BEHAVIOR GROUP ----
+    # Cell type is intentionally absent: DLC movement belongs to the mouse, and
+    # trials from its different recorded cells have already been combined.
     _figures_generated = 0
-    for _ct in _ctypes:
-        for _bg in _bgroups:
-            _ct_dir = os.path.join(savedir, str(_ct), _bg)
-            for _sig in _sig_cols:
-                _level_means = {
-                    lbl: [t for ct, g, _m, t in famA[_sig][lbl]
-                          if ct == _ct and g == _bg]
-                    for lbl in level_labels}
-                if not any(_level_means[l] for l in level_labels):
-                    continue
-                _n = max(len(_level_means[l]) for l in level_labels)
-                os.makedirs(_ct_dir, exist_ok=True)
-                plot_passive_level_panels(
-                    _level_means, level_labels, fs=CAM0_FS,
-                    baseline_sec=_mov_baseline, record_sec=_mov_record,
-                    stim_dur_sec=passive_stim_dur_sec, xlim=mov_xlim,
-                    ylim=mov_ylim,
-                    ylabel=f'{_sig} (z)', unit=analysis_sample_unit,
-                    title=f'{sweep_type} ({_ct}, {_group_display(_bg)}) — {_sig} '
-                          f'movement by level (mean±SEM across '
-                          f'{analysis_sample_unit}s)',
-                    save_dir=_ct_dir,
-                    save_name_base=(f'{sweep_type}_{_ct}_{_bg}_{_sig}_'
-                                    f'movement_by_level_n{_n}'),
-                    preview=preview_figures, **SAVE_KW)
-                _figures_generated += 1
+    for _bg in _famA_bgroups:
+        _mouse_dir = os.path.join(savedir, 'Tone_aligned', _bg)
+        for _sig in _sig_cols:
+            _level_means = {
+                lbl: [t for g, _m, t in famA[_sig][lbl] if g == _bg]
+                for lbl in level_labels}
+            if not any(_level_means[l] for l in level_labels):
+                continue
+            _n = max(len(_level_means[l]) for l in level_labels)
+            os.makedirs(_mouse_dir, exist_ok=True)
+            plot_passive_level_panels(
+                _level_means, level_labels, fs=CAM0_FS,
+                baseline_sec=_mov_baseline, record_sec=_mov_record,
+                stim_dur_sec=passive_stim_dur_sec, xlim=mov_xlim,
+                ylim=mov_ylim, ylabel=f'{_sig} (z)', unit='mouse',
+                title=(f'{sweep_type} ({_group_display(_bg)}) — {_sig} '
+                       'movement by level (mean±SEM across mice)'),
+                save_dir=_mouse_dir,
+                save_name_base=(f'{sweep_type}_{_bg}_{_sig}_'
+                                f'movement_by_level_mice_n{_n}'),
+                preview=preview_figures, **SAVE_KW)
+            _figures_generated += 1
 
     # ---- Family B figures: SEPARATED BY CELL TYPE x BEHAVIOR GROUP ----
     # For each (cell type, group) -> one figure per movement signal, ΔVm @ onset
     # mean±SEM ACROSS that subgroup's cells. Output under savedir/<ctype>/<group>/.
     for _ct in _ctypes:
-        for _bg in _bgroups:
+        for _bg in _famB_bgroups:
             _ct_dir = os.path.join(savedir, str(_ct), _bg)
             for _s in _FAMB_SIGS:
                 _traces = [t for ct, g, _m, t in famB[_s]
@@ -853,14 +927,16 @@ def _passive_movement_analysis(sweep_type, level_labels, level_id_map, savedir,
         print(f"⛔ {sweep_type} movement generated NO Family A/B figures. "
               "Review the tracking-file and trace-count messages above.")
     return {'tracking_found': _n_found, 'recordings_analyzed': _n_ok,
-            'family_a_traces': _famA_cells, 'family_b_traces': _famB_cells,
+            'family_a_traces': _famA_mice, 'family_b_traces': _famB_cells,
             'figures_generated': _figures_generated}
 
 
 def _run_passive_lfp_groups(sweep_type, extract_fn, level_labels,
                             folder_name, stim_colors, subgroups,
-                            *, ncols=None):
+                            *, xlim, lfp_ylim, lfp_heatmap_vlim, min_trials,
+                            ncols=None):
     """Run passive panels/heatmaps for the selected LFP region and animals."""
+    epoch_baseline, epoch_record = _passive_epoch_window(xlim)
     for lfp_region in _lfp_regions:
         with _lfp_analysis_context(lfp_region):
             for subgroup, behavior_group, go_tone in subgroups:
@@ -869,7 +945,8 @@ def _run_passive_lfp_groups(sweep_type, extract_fn, level_labels,
                     analysis_folder, folder_name, 'LFP', subgroup)
                 _, means, _, n_animals = _build_passive_dataset(
                     sweep_type, extract_fn, level_labels,
-                    behavior_group=behavior_group, go_tone=go_tone)
+                    behavior_group=behavior_group, go_tone=go_tone,
+                    xlim=xlim, min_trials=min_trials)
                 print(f"{sweep_type} LFP {lfp_region} / {subgroup}: "
                       f"{n_animals} animal(s)")
                 if not n_animals:
@@ -878,10 +955,9 @@ def _run_passive_lfp_groups(sweep_type, extract_fn, level_labels,
                 layout_kw = {'ncols': ncols} if ncols is not None else {}
                 plot_passive_level_panels(
                     means, level_labels, fs=ws_fs,
-                    baseline_sec=passive_baseline_sec,
-                    record_sec=passive_record_sec,
-                    stim_dur_sec=passive_stim_dur_sec, xlim=passive_xlim,
-                    ylim=passive_lfp_ylim, ylabel='ΔLFP (µV)', unit='animal',
+                    baseline_sec=epoch_baseline, record_sec=epoch_record,
+                    stim_dur_sec=passive_stim_dur_sec, xlim=xlim,
+                    ylim=lfp_ylim, ylabel='ΔLFP (µV)', unit='animal',
                     stim_colors=stim_colors,
                     title=(f'{sweep_type} ({lfp_region} LFP, {display_group}) '
                            '— ΔLFP by level (mean±SEM across animals)'),
@@ -891,12 +967,12 @@ def _run_passive_lfp_groups(sweep_type, extract_fn, level_labels,
                     preview=preview_figures, **layout_kw, **SAVE_KW)
                 plot_passive_level_heatmaps(
                     means, level_labels, fs=ws_fs,
-                    baseline_sec=passive_baseline_sec,
-                    record_sec=passive_record_sec, xlim=passive_xlim,
-                    vmin=(passive_lfp_heatmap_vlim[0]
-                          if passive_lfp_heatmap_vlim is not None else None),
-                    vmax=(passive_lfp_heatmap_vlim[1]
-                          if passive_lfp_heatmap_vlim is not None else None),
+                    baseline_sec=epoch_baseline, record_sec=epoch_record,
+                    xlim=xlim,
+                    vmin=(lfp_heatmap_vlim[0]
+                          if lfp_heatmap_vlim is not None else None),
+                    vmax=(lfp_heatmap_vlim[1]
+                          if lfp_heatmap_vlim is not None else None),
                     cbar_label='ΔLFP (µV)',
                     row_unit='animal',
                     sort_window=(0.0, passive_stim_dur_sec),
@@ -906,6 +982,75 @@ def _run_passive_lfp_groups(sweep_type, extract_fn, level_labels,
                     save_name_base=(f'{sweep_type}_LFP_{lfp_region}_'
                                     f'{subgroup}_heatmap_n{n_animals}'),
                     preview=preview_figures, **layout_kw, **SAVE_KW)
+
+
+def _plot_passive_lfp_representative(sweep_type, extract_fn, level_labels,
+                                     preferred_mouse, stim_colors,
+                                     *, xlim, lfp_ylim, ncols=None):
+    """Plot one representative animal for the selected retained LFP region.
+
+    This helper lives in shared setup so either representative GUI step can run
+    independently after Steps 1-3. Representative panels intentionally show all
+    available trials and do not apply a population eligibility threshold.
+    """
+    epoch_baseline, epoch_record = _passive_epoch_window(xlim)
+    for lfp_region in _lfp_regions:
+        with _lfp_analysis_context(lfp_region):
+            all_rows = final_master_dataset[
+                final_master_dataset['Sweep_type'] == sweep_type]
+            if all_rows.empty:
+                continue
+            one = all_rows[
+                all_rows['Mouse_ID'].astype(str) == str(preferred_mouse)]
+            if one.empty:
+                mouse = str(all_rows.iloc[0]['Mouse_ID'])
+                one = all_rows[all_rows['Mouse_ID'].astype(str) == mouse]
+                print(f"Representative {sweep_type} LFP {lfp_region}: "
+                      f"{preferred_mouse} absent; using {mouse}.")
+            else:
+                mouse = str(preferred_mouse)
+            by_level = {label: [] for label in level_labels}
+            for _, row in one.iterrows():
+                timeframe = continuous_trace_or_none(
+                    row.get('Trimmed_time'), min_samples=2)
+                signal = continuous_trace_or_none(row.get('Sweep_ws_LFP'))
+                bonsai = row.get('Bonsai_StateTransitions')
+                if (timeframe is None
+                        or not np.isfinite(timeframe[:2]).all()
+                        or signal is None or bonsai is None):
+                    continue
+                frame = normalize_bonsai_dataframe(bonsai[0])
+                if 'Sound' not in frame.columns:
+                    continue
+                epochs = extract_fn(
+                    ws_data={'Vm': signal, 'LFP': signal},
+                    timeframe=[timeframe[0], timeframe[1]], result_dict=frame,
+                    sampling_rate=ws_fs, baseline=epoch_baseline,
+                    record=epoch_record)
+                for label in level_labels:
+                    by_level[label].extend(
+                        np.asarray(epoch, dtype=float)
+                        for epoch in epochs.get(label, {}).get('lfp', []))
+            if not any(by_level.values()):
+                continue
+            trial_count = sum(len(values) for values in by_level.values())
+            print(f"Representative {sweep_type} LFP {mouse} ({lfp_region}): "
+                  f"{trial_count} trial(s) across {len(level_labels)} levels")
+            save_dir = os.path.join(
+                analysis_folder, f'{sweep_type}_representative')
+            os.makedirs(save_dir, exist_ok=True)
+            layout_kw = {'ncols': ncols} if ncols is not None else {}
+            plot_passive_level_panels(
+                by_level, level_labels, fs=ws_fs,
+                baseline_sec=epoch_baseline, record_sec=epoch_record,
+                stim_dur_sec=passive_stim_dur_sec, xlim=xlim,
+                ylim=lfp_ylim, unit='trial', ylabel='ΔLFP (µV)',
+                stim_colors=stim_colors,
+                title=(f'{sweep_type} — representative {mouse} '
+                       f'({lfp_region} LFP)'), save_dir=save_dir,
+                save_name_base=(f'{sweep_type}_representative_{mouse}_'
+                                f'LFP_{lfp_region}'),
+                preview=preview_figures, **layout_kw, **SAVE_KW)
 
 
 save_answer  = input("Save figures? (YES/NO): ").strip().upper()
@@ -923,9 +1068,8 @@ SAVE_KW = dict(save_figures=save_figures, save_svg=save_svg,
 # PARAMETER SNAPSHOT — document the pipeline + parameters to a file
 # =========================================================
 # Parameters GROUPED BY the analysis section that uses them, so the saved file
-# reads like a description of the pipeline. plot_analysis_pipeline() renders this
-# as a top-to-bottom flowchart (one box per section) for showing others exactly
-# what each step did. Constants defined later (Sections 2.x/3.x) are captured
+# reads like a description of the pipeline in ``analysis_parameters.txt``.
+# Constants defined later (Sections 2.x/3.x) are captured
 # when save_analysis_parameters() runs after those sections (called at the end of
 # Section 3.2); if a name isn't set yet it is written as "(not set yet)".
 _PARAM_SECTIONS = [
@@ -938,6 +1082,7 @@ _PARAM_SECTIONS = [
     ('Global / sampling', [
         'ws_fs', 'baseline', 'recording', 'baseline_sec', 'recording_sec',
         'min_trials_per_cell', 'lick_threshold', 'min_ili_sec',
+        'gonogo_lfp_min_trials',
     ]),
     ('Section 1 — pooled cell dataset (GoNoGo)', [
         'baseline', 'recording', 'EXCLUDE_MICE', 'EXCLUDE_CELLS',
@@ -952,7 +1097,8 @@ _PARAM_SECTIONS = [
         'comparison_xlim', 'comparison_vm_ylim', 'comparison_lfp_ylim',
         'comparison_vm_heatmap_vlim', 'comparison_lfp_heatmap_vlim',
         'comparison_lick_ylim', 'comparison_ap_ylim',
-        'comparison_min_trials', 'comparison_baseline_window',
+        'comparison_min_trials', '_comparison_active_min_trials',
+        'comparison_baseline_window',
         'comparison_delta_window', 'comparison_slope_window',
         'comparison_auc_window', 'comparison_bin_ms',
         'comparison_event_bin_ms',
@@ -964,6 +1110,7 @@ _PARAM_SECTIONS = [
         'firstlick_group_a_outcome', 'firstlick_group_b_cell_type',
         'firstlick_group_b_behavior', 'firstlick_group_b_outcome',
         'firstlick_timebin_test', 'firstlick_min_trials',
+        '_firstlick_active_min_trials',
         'firstlick_bin_ms', 'firstlick_event_bin_ms',
         'FIRSTLICK_WINDOW', 'FIRSTLICK_EXCLUDE_PRE_SEC',
         'FIRSTLICK_LICK_DEBOUNCE_SEC', 'firstlick_xlim',
@@ -976,6 +1123,7 @@ _PARAM_SECTIONS = [
         'spont_lick_group_a_cell_type', 'spont_lick_group_a_behavior',
         'spont_lick_group_b_cell_type', 'spont_lick_group_b_behavior',
         'spont_lick_timebin_test', 'spont_lick_min_trials',
+        '_spont_lick_active_min_trials',
         'spont_lick_bin_ms',
         'SPONTLICK_TONE_PRE_SEC', 'SPONTLICK_TONE_POST_SEC',
         'SPONTLICK_BASELINE_WIN', 'spont_lick_xlim',
@@ -995,12 +1143,27 @@ _PARAM_SECTIONS = [
         'movement_group_a_outcome', 'movement_group_b_cell_type',
         'movement_group_b_behavior', 'movement_group_b_outcome',
         'movement_timebin_test', 'movement_min_trials',
+        '_movement_active_min_trials',
         'movement_bin_ms', 'movement_event_bin_ms',
         'pupil_xlim', 'vm_onset_xlim', 'movement_z_ylim',
         'movement_vm_onset_ylim', 'movement_lfp_onset_ylim',
         'movement_z_heatmap_vlim', 'vm_onset_heatmap_vlim',
         'lfp_onset_heatmap_vlim', 'movement_output_paths',
         'SECTION32_EXCLUDE_MICE',
+    ]),
+    ('Passive Whitenoise / Chords', [
+        'passive_baseline_sec', 'passive_record_sec',
+        'passive_stim_dur_sec',
+        'wn_group_xlim', 'wn_group_vm_ylim', 'wn_group_lfp_ylim',
+        'wn_group_vm_heatmap_vlim', 'wn_group_lfp_heatmap_vlim',
+        'wn_group_vm_min_trials', 'wn_group_lfp_min_trials',
+        'ch_group_xlim', 'ch_group_vm_ylim', 'ch_group_lfp_ylim',
+        'ch_group_vm_heatmap_vlim', 'ch_group_lfp_heatmap_vlim',
+        'ch_group_vm_min_trials', 'ch_group_lfp_min_trials',
+        'wn_movement_vm_min_trials', 'wn_movement_lfp_min_trials',
+        'ch_movement_vm_min_trials', 'ch_movement_lfp_min_trials',
+        'wn_rep_xlim', 'wn_rep_vm_ylim', 'wn_rep_lfp_ylim',
+        'ch_rep_xlim', 'ch_rep_vm_ylim', 'ch_rep_lfp_ylim',
     ]),
     ('Intrinsic / F-I', [
         'CHAR_BASELINE_SEC', 'FI_RATE_SCALE', 'FI_CURRENT_SCALE',
@@ -1016,9 +1179,8 @@ def save_analysis_parameters(path=None, extra=None):
 
     The file groups parameters under ``[Section ...]`` headers (per
     ``_PARAM_SECTIONS``) so it documents what each analysis step did, and can be
-    rendered as a flowchart by
-    :func:`sippylab_analysis.plot_analysis_pipeline`. ``config.*`` names are read
-    from the package config module. Names not yet defined are written as
+    retained as a text record. ``config.*`` names are read from the package
+    config module. Names not yet defined are written as
     "(not set yet)". Pass ``extra={'Section': {name: val}}`` to add rows.
     Returns the file path.
     """
@@ -1588,13 +1750,28 @@ for mouse in go_data['Mouse_ID'].dropna().unique():
         cell_rows.append(row_dict)
 
 dataset_cells = pd.DataFrame(cell_rows)
+# Passive modes intentionally skip Go/NoGo pooling, so ``cell_rows`` is empty.
+# Retain the identity schema even in that expected state: GUI cells share this
+# namespace, and later setup must be able to distinguish "not applicable" from
+# a malformed table without indexing a columnless RangeIndex DataFrame.
+if dataset_cells.empty:
+    dataset_cells = dataset_cells.reindex(columns=[
+        'Mouse_ID', 'Cell_counter', 'Cell_type', 'Behavior_Category',
+        'Sample_ID', 'Sample_Unit', 'Recording_Type',
+    ])
 dataset_cells = apply_exclusions(dataset_cells, label='Section 1: dataset_cells')
-print(f"Built pooled {analysis_sample_unit}-level dataset: "
-      f"{len(dataset_cells)} {analysis_sample_unit}(s)")
+if _gonogo_mode:
+    print(f"Built pooled {analysis_sample_unit}-level dataset: "
+          f"{len(dataset_cells)} {analysis_sample_unit}(s)")
+else:
+    print("Passive mode: Go/NoGo pooling skipped as expected; passive samples "
+          "will be built from the selected passive sweeps.")
 
 
 def _build_lfp_gonogo_dataset(source_rows, lfp_region):
     """Pool retained GoNoGo LFP across selected cells to one row per animal."""
+    _lfp_min_trials = _validated_min_trials(
+        gonogo_lfp_min_trials, 'gonogo_lfp_min_trials')
     rows = []
     skipped_missing_trace = []
     if source_rows.empty:
@@ -1697,9 +1874,9 @@ def _build_lfp_gonogo_dataset(source_rows, lfp_region):
         n_timeout = len(pooled['Timeout']['lfp'])
         n_cr = len(pooled['CorrectRejection']['lfp'])
         hit_rate = (n_hit / (n_hit + n_miss)
-                    if (n_hit + n_miss) >= min_trials_per_cell else np.nan)
+                    if (n_hit + n_miss) >= _lfp_min_trials else np.nan)
         fa_rate = (n_timeout / (n_timeout + n_cr)
-                   if (n_timeout + n_cr) >= min_trials_per_cell else np.nan)
+                   if (n_timeout + n_cr) >= _lfp_min_trials else np.nan)
         row_dict.update({
             'Hit_rate': hit_rate,
             'FA_rate': fa_rate,
@@ -1757,10 +1934,14 @@ else:
         final_master_dataset['Sweep_type'] == _passive_sweep_type
     ].reset_index(drop=True)
     _passive_all = apply_exclusions(_passive_all, label='Section 1: passive types')
+    _passive_n_cells = len(_passive_all[
+        ['Mouse_ID', 'Cell_counter']
+    ].dropna().drop_duplicates())
     available_cell_types = sorted(
         _passive_all['Cell_type'].dropna().astype(str).str.strip().unique().tolist())
     print(f"PASSIVE mode ({ANALYSIS_TYPE}): cell types from "
-          f"{_passive_sweep_type} sweeps")
+          f"{_passive_sweep_type} sweeps ({_passive_n_cells} selected "
+          "Whole-cell cell(s))")
 print("Available cell types:", available_cell_types)
 
 user_celltype = input(
@@ -1774,21 +1955,29 @@ if _lfp_regions:
           + selected_lfp_brain_region)
 
 # Shared Go/No-Go context belongs to the pooled-data setup, not to Section 2.
-# Keeping it here makes every later analysis cell runnable immediately after
-# Steps 1-3; no later step relies on side effects from the manual comparison.
-included_keys = set(zip(
-    dataset_cells['Mouse_ID'].astype(str),
-    dataset_cells['Cell_counter'].astype(int)))
-dataset_cells_filtered = dataset_cells[
-    dataset_cells.apply(
-        lambda row: (str(row['Mouse_ID']), int(row['Cell_counter']))
-        in included_keys,
-        axis=1)
-].copy()
+# Keeping it here makes every later Go/NoGo analysis cell runnable immediately
+# after Steps 1-3. Passive modes have no Go/NoGo rows by design and must not
+# index that empty context; their later cells read selected passive sweeps
+# directly from ``final_master_dataset``.
+if _gonogo_mode:
+    included_keys = set(zip(
+        dataset_cells['Mouse_ID'].astype(str),
+        dataset_cells['Cell_counter'].astype(int)))
+    dataset_cells_filtered = dataset_cells[
+        dataset_cells.apply(
+            lambda row: (str(row['Mouse_ID']), int(row['Cell_counter']))
+            in included_keys,
+            axis=1)
+    ].copy()
+    print(f"Included cells after shared whitelist filter: "
+          f"{len(dataset_cells_filtered)}")
+else:
+    included_keys = set()
+    dataset_cells_filtered = dataset_cells.copy()
+    print("Passive mode: Go/NoGo whitelist is not applicable; continuing with "
+          f"{_passive_n_cells} selected passive Whole-cell cell(s).")
 _sample_word = 'cell'
 _sample_word_plural = 'cells'
-print(f"Included cells after shared whitelist filter: "
-      f"{len(dataset_cells_filtered)}")
 
 
 
@@ -1856,12 +2045,14 @@ else:
     _comparison_trace_ylim = comparison_lfp_ylim
     _comparison_heatmap_vlim = comparison_lfp_heatmap_vlim
 
+_comparison_active_min_trials = _minimum_trials_for_signal(
+    comparison_signal, comparison_min_trials)
 _comparison_result = run_manual_comparison(
     _comparison_dataset,
     signal=comparison_signal, lfp_region=comparison_lfp_region,
     group_a=_comparison_group_a, group_b=_comparison_group_b,
     timebin_test=comparison_timebin_test, metric_test=comparison_metric_test,
-    min_trials=comparison_min_trials,
+    min_trials=_comparison_active_min_trials,
     fs=ws_fs, baseline_sec=baseline_sec,
     baseline_window=comparison_baseline_window,
     delta_window=comparison_delta_window,
@@ -1886,7 +2077,7 @@ save_analysis_parameters(extra={
         'group_b': _comparison_group_b,
         'timebin_test': comparison_timebin_test,
         'metric_test': comparison_metric_test,
-        'minimum_trials_per_sample': comparison_min_trials,
+        'minimum_trials_per_sample': _comparison_active_min_trials,
         'pvalue_bin_ms': comparison_bin_ms,
         'lick_ap_histogram_bin_ms': comparison_event_bin_ms,
         'baseline_window': comparison_baseline_window,
@@ -2220,6 +2411,8 @@ print(f"✅ Saved summary CSV: {summary_csv}")
 
 def _run_lfp_section2(lfp_df, lfp_region, output_folder):
     """Run the compatible Section-2 plots with one animal per LFP row."""
+    lfp_min_trials = _validated_min_trials(
+        gonogo_lfp_min_trials, 'gonogo_lfp_min_trials')
     lfp_df = apply_exclusions(
         lfp_df, label=f'Section 2 LFP {lfp_region}', recording_type='lfp')
     if lfp_df.empty:
@@ -2239,7 +2432,7 @@ def _run_lfp_section2(lfp_df, lfp_region, output_folder):
             group_df, 'LFP', group_label=group, ws_fs=ws_fs,
             baseline_sec=baseline_sec, recording_sec=recording_sec,
             vm_xlim=vm_xlim, cmap='bwr', vmin=heat_vmin, vmax=heat_vmax,
-            min_trials=min_trials_per_cell, signal_prefix=signal_prefix,
+            min_trials=lfp_min_trials, signal_prefix=signal_prefix,
             signal_label=signal_label, row_unit='Animal', save_dir=plot_dir,
             save_name_base=f'LFP_{lfp_region}_{group}_heatmaps_Hit_Miss_FA_CR',
             preview=preview_figures, **SAVE_KW)
@@ -2261,15 +2454,15 @@ def _run_lfp_section2(lfp_df, lfp_region, output_folder):
          'FA_vs_CR', '#ff7f0e', '#2ca02c'),
     ]:
         shared = expert[
-            (expert[f'{outcome_a}_trial'] >= min_trials_per_cell) &
-            (expert[f'{outcome_b}_trial'] >= min_trials_per_cell)].copy()
+            (expert[f'{outcome_a}_trial'] >= lfp_min_trials) &
+            (expert[f'{outcome_b}_trial'] >= lfp_min_trials)].copy()
         if shared.empty:
             continue
         plot_paired_outcome_heatmaps(
             shared, 'LFP', ((label_a, outcome_a), (label_b, outcome_b)),
             group_label='Expert', ws_fs=ws_fs, baseline_sec=baseline_sec,
             recording_sec=recording_sec, vm_xlim=vm_xlim, cmap='bwr',
-            vmin=heat_vmin, vmax=heat_vmax, min_trials=min_trials_per_cell,
+            vmin=heat_vmin, vmax=heat_vmax, min_trials=lfp_min_trials,
             signal_prefix=signal_prefix, signal_label=signal_label,
             row_unit='Animal', save_dir=plot_dir,
             save_name_base=f'LFP_{lfp_region}_Expert_{tag}_pairedHeatmap',
@@ -2300,10 +2493,10 @@ def _run_lfp_section2(lfp_df, lfp_region, output_folder):
         if comp['kind'] == 'unpaired':
             outcome = comp['outcome']
             left = filter_cells(lfp_df, f'{outcome}_trial',
-                                min_trials_per_cell,
+                                lfp_min_trials,
                                 group_cat=comp['group_a'])
             right = filter_cells(lfp_df, f'{outcome}_trial',
-                                 min_trials_per_cell,
+                                 lfp_min_trials,
                                  group_cat=comp['group_b'])
             if not left.empty or not right.empty:
                 plot_vm_ap_lick_panel(
@@ -2343,8 +2536,8 @@ def _run_lfp_section2(lfp_df, lfp_region, output_folder):
         else:
             paired = lfp_df[
                 (lfp_df['Behavior_Category'] == 'Expert') &
-                (lfp_df[f'{comp["outcome_a"]}_trial'] >= min_trials_per_cell) &
-                (lfp_df[f'{comp["outcome_b"]}_trial'] >= min_trials_per_cell)]
+                (lfp_df[f'{comp["outcome_a"]}_trial'] >= lfp_min_trials) &
+                (lfp_df[f'{comp["outcome_b"]}_trial'] >= lfp_min_trials)]
             for col_suffix, file_tag, title, ylabel in METRICS:
                 if paired.empty or col_suffix == 'fr':
                     continue
@@ -2364,7 +2557,7 @@ def _run_lfp_section2(lfp_df, lfp_region, output_folder):
     freq_rows = []
     for _, row in lfp_df.iterrows():
         for outcome, by_frequency in (row.get('freq_counts') or {}).items():
-            if int(row.get(f'{outcome}_trial', 0)) < min_trials_per_cell:
+            if int(row.get(f'{outcome}_trial', 0)) < lfp_min_trials:
                 continue
             for frequency, count in by_frequency.items():
                 freq_rows.append({'Behavior_Category': row['Behavior_Category'],
@@ -2400,7 +2593,8 @@ for _lfp_region, _lfp_dataset in dataset_lfp_by_region.items():
         for _lfp_outcome, _lfp_by_frequency in (
                 _lfp_row.get('freq_counts') or {}).items():
             if int(_lfp_row.get(f'{_lfp_outcome}_trial', 0)) < \
-                    min_trials_per_cell:
+                    _validated_min_trials(
+                        gonogo_lfp_min_trials, 'gonogo_lfp_min_trials'):
                 continue
             for _lfp_frequency, _lfp_count in _lfp_by_frequency.items():
                 _lfp_freq_rows.append({
@@ -2631,10 +2825,12 @@ _firstlick_group_b = _firstlick_group(
     firstlick_group_b_outcome)
 _firstlick_title_prefix = ('Whole-cell' if firstlick_signal == 'Whole-cell'
                            else f'LFP {firstlick_lfp_region}')
+_firstlick_active_min_trials = _minimum_trials_for_signal(
+    firstlick_signal, firstlick_min_trials)
 _firstlick_result = run_aligned_comparison(
     _firstlick_selected, signal=firstlick_signal,
     group_a=_firstlick_group_a, group_b=_firstlick_group_b,
-    test=firstlick_timebin_test, min_trials=firstlick_min_trials,
+    test=firstlick_timebin_test, min_trials=_firstlick_active_min_trials,
     fs=ws_fs, baseline_sec=-FIRSTLICK_WINDOW[0],
     recording_sec=FIRSTLICK_WINDOW[1], xlim=firstlick_xlim,
     ylim=_firstlick_ylim, heatmap_vlim=_firstlick_heatmap_vlim,
@@ -2923,10 +3119,12 @@ _spont_group_b = _spont_group(
     spont_lick_group_b_cell_type, spont_lick_group_b_behavior)
 _spont_title_prefix = ('Whole-cell' if spont_lick_signal == 'Whole-cell'
                        else f'LFP {spont_lick_lfp_region}')
+_spont_lick_active_min_trials = _minimum_trials_for_signal(
+    spont_lick_signal, spont_lick_min_trials)
 _spont_result = run_aligned_comparison(
     _spont_selected, signal=spont_lick_signal,
     group_a=_spont_group_a, group_b=_spont_group_b,
-    test=spont_lick_timebin_test, min_trials=spont_lick_min_trials,
+    test=spont_lick_timebin_test, min_trials=_spont_lick_active_min_trials,
     fs=ws_fs, baseline_sec=baseline_sec, recording_sec=recording_sec,
     xlim=spont_lick_xlim, ylim=_spont_ylim,
     heatmap_vlim=_spont_heatmap_vlim, ylabel=_spont_ylabel,
@@ -3738,7 +3936,8 @@ _OUTCOME_PAIRS = [
 ]
 
 
-def _movement_outcome_pairs(df_all, sig, fs, ylabel, savedir):
+def _movement_outcome_pairs(df_all, sig, fs, ylabel, savedir,
+                            min_trials=None):
     """Per-mouse, within-group outcome-pair movement comparisons.
 
     Cell types are COMBINED — all epochs from a mouse (any cell type) are pooled
@@ -3750,6 +3949,10 @@ def _movement_outcome_pairs(df_all, sig, fs, ylabel, savedir):
     df_all = _drop_excluded_mice(df_all)
     if df_all is None or df_all.empty:
         print(f"{sig}: no cells — skip"); return
+    active_min_trials = (_minimum_trials_for_signal(
+        'LFP' if is_lfp_recording else 'Whole-cell', min_trials_per_cell)
+        if min_trials is None else _validated_min_trials(
+            min_trials, 'movement min_trials'))
 
     for group in ('Naive', 'Expert'):
         df_g = df_all.loc[df_all['Behavior_Category'] == group]
@@ -3759,8 +3962,10 @@ def _movement_outcome_pairs(df_all, sig, fs, ylabel, savedir):
             col_a, col_b = f'{sig}_{oc_a}_all', f'{sig}_{oc_b}_all'
             if col_a not in df_g.columns or col_b not in df_g.columns:
                 continue
-            _, mm_a = _per_mouse_pool(df_g, col_a)
-            _, mm_b = _per_mouse_pool(df_g, col_b)
+            _, mm_a = _per_mouse_pool(
+                df_g, col_a, min_trials=active_min_trials)
+            _, mm_b = _per_mouse_pool(
+                df_g, col_b, min_trials=active_min_trials)
             n_a, n_b = len(mm_a), len(mm_b)
             print(f"{sig} {group}: {la} {n_a} mice | {lb} {n_b} mice")
             if n_a == 0 and n_b == 0:
@@ -3949,6 +4154,8 @@ for _sig in ():  # configured comparison below replaces the legacy batch
 
 def _run_lfp_movement_plots(lfp_region, tone_df, onset_df, output_folder):
     """Plot cached DLC movement and matched LFP using animal-level rows."""
+    lfp_min_trials = _validated_min_trials(
+        gonogo_lfp_min_trials, 'gonogo_lfp_min_trials')
     tone_df = apply_exclusions(
         tone_df, label=f'Section 3.2 LFP {lfp_region} movement',
         recording_type='lfp')
@@ -3961,7 +4168,7 @@ def _run_lfp_movement_plots(lfp_region, tone_df, onset_df, output_folder):
         for signal, _ in _MOV_SIGNALS:
             _movement_outcome_pairs(
                 tone_df, signal, fs=CAM0_FS, ylabel=f'{signal} (z)',
-                savedir=tone_dir)
+                savedir=tone_dir, min_trials=lfp_min_trials)
     if onset_df.empty:
         return
     onset_dir = os.path.join(output_folder, 'LFP_at_movement_onset')
@@ -3973,10 +4180,10 @@ def _run_lfp_movement_plots(lfp_region, tone_df, onset_df, output_folder):
             continue
         naive = filter_cells(
             onset_df[onset_df['Behavior_Category'] == 'Naive'],
-            count_col, min_trials_per_cell, group_cat=None)
+            count_col, lfp_min_trials, group_cat=None)
         expert = filter_cells(
             onset_df[onset_df['Behavior_Category'] == 'Expert'],
-            count_col, min_trials_per_cell, group_cat=None)
+            count_col, lfp_min_trials, group_cat=None)
         if naive.empty and expert.empty:
             continue
         traces_a, means_a = _pool_and_means(naive, trace_col)
@@ -4029,11 +4236,7 @@ for _lfp_region in ():  # configured comparison below selects one LFP region
             _lfp_region, dataset_lfp_tone_mov_by_region[_lfp_region],
             dataset_lfp_onset_mov_by_region[_lfp_region],
             lfp_analysis_folders[_lfp_region])
-        _lfp_param_file = save_analysis_parameters()
-        plot_analysis_pipeline(
-            _lfp_param_file, save_dir=analysis_folder,
-            save_name_base='analysis_pipeline',
-            preview=preview_figures, **SAVE_KW)
+        save_analysis_parameters()
 
 
 # Run exactly one configured movement comparison. The Section 3.1 builder above
@@ -4051,6 +4254,9 @@ if movement_signal == 'LFP' and movement_lfp_region not in \
     raise ValueError(
         f"Select an available LFP region: "
         f"{sorted(dataset_lfp_tone_mov_by_region)}")
+
+_movement_active_min_trials = _minimum_trials_for_signal(
+    movement_signal, movement_min_trials)
 
 if movement_family == 'Tone-aligned movement':
     if movement_tone_signal not in {'Pupil', 'Whisker', 'Face'}:
@@ -4085,7 +4291,7 @@ if movement_family == 'Tone-aligned movement':
     _movement_result = run_aligned_comparison(
         _movement_selected, signal=movement_signal,
         group_a=_movement_group_a, group_b=_movement_group_b,
-        test=movement_timebin_test, min_trials=movement_min_trials,
+        test=movement_timebin_test, min_trials=_movement_active_min_trials,
         fs=CAM0_FS, baseline_sec=baseline_sec,
         recording_sec=recording_sec, xlim=pupil_xlim,
         ylim=movement_z_ylim, heatmap_vlim=movement_z_heatmap_vlim,
@@ -4147,7 +4353,7 @@ elif movement_family == 'Signal at movement onset':
     _movement_result = run_aligned_comparison(
         _movement_selected, signal=movement_signal,
         group_a=_movement_group_a, group_b=_movement_group_b,
-        test=movement_timebin_test, min_trials=movement_min_trials,
+        test=movement_timebin_test, min_trials=_movement_active_min_trials,
         fs=ws_fs, baseline_sec=baseline_sec, recording_sec=recording_sec,
         xlim=vm_onset_xlim, ylim=_movement_ylim,
         heatmap_vlim=_movement_heatmap_vlim, ylabel=_movement_ylabel,
@@ -4168,12 +4374,8 @@ else:
 movement_output_paths = _movement_result['output_paths']
 print("✅ Section 3.2 selected movement comparison complete")
 
-# All Section 1–3.2 parameters now exist -> dump the sectioned snapshot to a file
-# and render it as a pipeline flowchart documenting what each step did.
-_param_file = save_analysis_parameters()
-plot_analysis_pipeline(_param_file, save_dir=analysis_folder,
-                       save_name_base='analysis_pipeline',
-                       preview=preview_figures, **SAVE_KW)
+# All Section 1–3.2 parameters now exist -> refresh the text snapshot.
+save_analysis_parameters()
 
 
 # =========================================================
@@ -4206,7 +4408,10 @@ for _lfp_region, _lfp_dataset in dataset_lfp_by_region.items():
         continue
     behavior_tables[f'LFP:{_lfp_region}'] = run_behavioral_characterization(
         _lfp_dataset, lfp_analysis_folders[_lfp_region],
-        restrict_to=['LFP'], min_trials=None, behavior_level='mouse',
+        restrict_to=['LFP'],
+        min_trials=_validated_min_trials(
+            gonogo_lfp_min_trials, 'gonogo_lfp_min_trials'),
+        behavior_level='mouse',
         run_per_celltype=False, color_naive=NAIVE_COLOR,
         color_expert=EXPERT_COLOR, preview=preview_figures, **SAVE_KW)
 
@@ -4729,11 +4934,19 @@ elif not is_excluded(rep_mouse, rep_cell):
 # =========================================================
 # WHITENOISE (passive) — GROUP ΔVm by dB, per cell type
 # Runs only when ANALYSIS_TYPE == 'whitenoise'. For EACH cell type: one panel per
-# dB level with grey = per-cell mean traces and bold = mean ± SEM ACROSS CELLS
-# (corrected SEM, N = cells), plus a per-cell ΔVm heatmap (one panel per dB).
+# dB level with a bold mean and grey ± SEM ACROSS CELLS (N = cells), plus a
+# per-cell ΔVm heatmap (one panel per dB).
 # =========================================================
 #%% WHITENOISE — group ΔVm by dB
+wn_group_xlim = (-0.2, 0.3)
+wn_group_vm_ylim = (-10, 45)
+wn_group_lfp_ylim = None
+wn_group_vm_heatmap_vlim = (-15, 15)
+wn_group_lfp_heatmap_vlim = None
+wn_group_vm_min_trials = 5
+wn_group_lfp_min_trials = 5
 if ANALYSIS_TYPE == 'whitenoise':
+    _wn_epoch_baseline, _wn_epoch_record = _passive_epoch_window(wn_group_xlim)
     print(f"\n{'='*30}\nWHITENOISE group analysis\n{'='*30}")
     _WN_STIM_COLORS = {'80dB': '#e8524f', '70dB': '#f4a24e',
                        '60dB': '#f2e84f', '50dB': '#7fbf7b'}
@@ -4746,7 +4959,8 @@ if ANALYSIS_TYPE == 'whitenoise':
                                    str(_wn_ct), _wn_bg)
             _wn_tr, _wn_cm, _wn_seen, _wn_n = _build_passive_dataset(
                 'Whitenoise', extract_whitenoise_epochs, WHITENOISE_LABELS,
-                cell_type=_ct_filter, behavior_group=_wn_bg)
+                cell_type=_ct_filter, behavior_group=_wn_bg,
+                xlim=wn_group_xlim, min_trials=wn_group_vm_min_trials)
             print(f"Whitenoise {_wn_ct} / {_wn_bg}: {_wn_n} "
                   f"{analysis_sample_unit}(s)")
             if _wn_n == 0:
@@ -4755,9 +4969,10 @@ if ANALYSIS_TYPE == 'whitenoise':
             # GROUP panels: one mean per selected statistical sample.
             plot_passive_level_panels(
                 _wn_cm, WHITENOISE_LABELS, fs=ws_fs,
-                baseline_sec=passive_baseline_sec, record_sec=passive_record_sec,
-                stim_dur_sec=passive_stim_dur_sec, xlim=passive_xlim,
-                ylim=(passive_lfp_ylim if is_lfp_recording else passive_ylim),
+                baseline_sec=_wn_epoch_baseline, record_sec=_wn_epoch_record,
+                stim_dur_sec=passive_stim_dur_sec, xlim=wn_group_xlim,
+                ylim=(wn_group_lfp_ylim if is_lfp_recording
+                      else wn_group_vm_ylim),
                 ylabel=primary_delta_label, unit=analysis_sample_unit,
                 stim_colors=_WN_STIM_COLORS,
                 title=f'White noise ({_wn_ct}, {_wn_bg}) — '
@@ -4769,14 +4984,18 @@ if ANALYSIS_TYPE == 'whitenoise':
                 preview=preview_figures, **SAVE_KW)
             plot_passive_level_heatmaps(
                 _wn_cm, WHITENOISE_LABELS, fs=ws_fs,
-                baseline_sec=passive_baseline_sec, record_sec=passive_record_sec,
-                xlim=passive_xlim,
-                vmin=((passive_lfp_heatmap_vlim[0]
-                       if passive_lfp_heatmap_vlim is not None else None)
-                      if is_lfp_recording else passive_heatmap_vlim[0]),
-                vmax=((passive_lfp_heatmap_vlim[1]
-                       if passive_lfp_heatmap_vlim is not None else None)
-                      if is_lfp_recording else passive_heatmap_vlim[1]),
+                baseline_sec=_wn_epoch_baseline, record_sec=_wn_epoch_record,
+                xlim=wn_group_xlim,
+                vmin=((wn_group_lfp_heatmap_vlim[0]
+                       if wn_group_lfp_heatmap_vlim is not None else None)
+                      if is_lfp_recording else
+                      (wn_group_vm_heatmap_vlim[0]
+                       if wn_group_vm_heatmap_vlim is not None else None)),
+                vmax=((wn_group_lfp_heatmap_vlim[1]
+                       if wn_group_lfp_heatmap_vlim is not None else None)
+                      if is_lfp_recording else
+                      (wn_group_vm_heatmap_vlim[1]
+                       if wn_group_vm_heatmap_vlim is not None else None)),
                 cbar_label=primary_delta_label,
                 row_unit=analysis_sample_unit,
                 sort_window=(0.0, passive_stim_dur_sec),
@@ -4790,7 +5009,11 @@ if ANALYSIS_TYPE == 'whitenoise':
     _run_passive_lfp_groups(
         'Whitenoise', extract_whitenoise_epochs, WHITENOISE_LABELS,
         'Whitenoise_dB', _WN_STIM_COLORS,
-        [('Naive', 'Naive', None), ('Expert', 'Expert', None)])
+        [('Naive', 'Naive', None), ('Expert', 'Expert', None)],
+        xlim=wn_group_xlim, lfp_ylim=wn_group_lfp_ylim,
+        lfp_heatmap_vlim=wn_group_lfp_heatmap_vlim,
+        min_trials=wn_group_lfp_min_trials)
+    save_analysis_parameters()
     print(f"✅ Whitenoise group figures (sample type x behavior group) under: "
           f"{os.path.join(analysis_folder, 'Whitenoise_dB')}")
 else:
@@ -4803,7 +5026,15 @@ else:
 # (7 bands + 'No Chord'): per-cell-type group panels + per-cell heatmap.
 # =========================================================
 #%% CHORDS — group ΔVm by band
+ch_group_xlim = (-0.2, 0.3)
+ch_group_vm_ylim = (-10, 45)
+ch_group_lfp_ylim = None
+ch_group_vm_heatmap_vlim = (-15, 15)
+ch_group_lfp_heatmap_vlim = None
+ch_group_vm_min_trials = 5
+ch_group_lfp_min_trials = 5
 if ANALYSIS_TYPE == 'chords':
+    _ch_epoch_baseline, _ch_epoch_record = _passive_epoch_window(ch_group_xlim)
     print(f"\n{'='*30}\nCHORDS group analysis\n{'='*30}")
     _CH_STIM_COLORS = dict(zip(CHORD_LABELS, [
         '#e8524f', '#f4a24e', '#f2e84f', '#7fbf7b',
@@ -4826,7 +5057,8 @@ if ANALYSIS_TYPE == 'chords':
             _ch_tr, _ch_cm, _ch_seen, _ch_n = _build_passive_dataset(
                 'Chords', extract_chord_epochs, CHORD_LABELS,
                 cell_type=_ct_filter, behavior_group=_ch_grp,
-                go_tone=_ch_tone)
+                go_tone=_ch_tone, xlim=ch_group_xlim,
+                min_trials=ch_group_vm_min_trials)
             print(f"Chords {_ch_ct} / {_ch_bg}: {_ch_n} "
                   f"{analysis_sample_unit}(s)")
             if _ch_n == 0:
@@ -4834,9 +5066,10 @@ if ANALYSIS_TYPE == 'chords':
             os.makedirs(_ch_dir, exist_ok=True)
             plot_passive_level_panels(
                 _ch_cm, CHORD_LABELS, fs=ws_fs,
-                baseline_sec=passive_baseline_sec, record_sec=passive_record_sec,
-                stim_dur_sec=passive_stim_dur_sec, xlim=passive_xlim,
-                ylim=(passive_lfp_ylim if is_lfp_recording else passive_ylim),
+                baseline_sec=_ch_epoch_baseline, record_sec=_ch_epoch_record,
+                stim_dur_sec=passive_stim_dur_sec, xlim=ch_group_xlim,
+                ylim=(ch_group_lfp_ylim if is_lfp_recording
+                      else ch_group_vm_ylim),
                 ylabel=primary_delta_label, unit=analysis_sample_unit,
                 stim_colors=_CH_STIM_COLORS,
                 ncols=4,
@@ -4849,14 +5082,18 @@ if ANALYSIS_TYPE == 'chords':
                 preview=preview_figures, **SAVE_KW)
             plot_passive_level_heatmaps(
                 _ch_cm, CHORD_LABELS, fs=ws_fs,
-                baseline_sec=passive_baseline_sec, record_sec=passive_record_sec,
-                xlim=passive_xlim,
-                vmin=((passive_lfp_heatmap_vlim[0]
-                       if passive_lfp_heatmap_vlim is not None else None)
-                      if is_lfp_recording else passive_heatmap_vlim[0]),
-                vmax=((passive_lfp_heatmap_vlim[1]
-                       if passive_lfp_heatmap_vlim is not None else None)
-                      if is_lfp_recording else passive_heatmap_vlim[1]),
+                baseline_sec=_ch_epoch_baseline, record_sec=_ch_epoch_record,
+                xlim=ch_group_xlim,
+                vmin=((ch_group_lfp_heatmap_vlim[0]
+                       if ch_group_lfp_heatmap_vlim is not None else None)
+                      if is_lfp_recording else
+                      (ch_group_vm_heatmap_vlim[0]
+                       if ch_group_vm_heatmap_vlim is not None else None)),
+                vmax=((ch_group_lfp_heatmap_vlim[1]
+                       if ch_group_lfp_heatmap_vlim is not None else None)
+                      if is_lfp_recording else
+                      (ch_group_vm_heatmap_vlim[1]
+                       if ch_group_vm_heatmap_vlim is not None else None)),
                 cbar_label=primary_delta_label,
                 row_unit=analysis_sample_unit,
                 sort_window=(0.0, passive_stim_dur_sec), ncols=4,
@@ -4869,7 +5106,11 @@ if ANALYSIS_TYPE == 'chords':
                 preview=preview_figures, **SAVE_KW)
     _run_passive_lfp_groups(
         'Chords', extract_chord_epochs, CHORD_LABELS, 'Chords_bands',
-        _CH_STIM_COLORS, _CH_SUBGROUPS, ncols=4)
+        _CH_STIM_COLORS, _CH_SUBGROUPS, xlim=ch_group_xlim,
+        lfp_ylim=ch_group_lfp_ylim,
+        lfp_heatmap_vlim=ch_group_lfp_heatmap_vlim,
+        min_trials=ch_group_lfp_min_trials, ncols=4)
+    save_analysis_parameters()
     print(f"✅ Chords group figures (sample type x behavior group; Expert split by "
           f"Go tone) under: {os.path.join(analysis_folder, 'Chords_bands')}")
 else:
@@ -4889,6 +5130,8 @@ wn_movement_z_xlim = (-0.2, 0.5) # Family A x-limits (s)
 wn_vm_onset_ylim = (-4, 10)      # Family B (ΔVm@onset) y-limits
 wn_lfp_onset_ylim = None          # Family B (ΔLFP@onset) y-limits
 wn_vm_onset_xlim = (-0.2, 0.5)   # Family B x-limits (s)
+wn_movement_vm_min_trials = 5
+wn_movement_lfp_min_trials = 5
 print(f"[WN movement] ANALYSIS_TYPE = {ANALYSIS_TYPE!r}")
 if ANALYSIS_TYPE == 'whitenoise':
     _wn_qc_spec = input(
@@ -4905,16 +5148,9 @@ if ANALYSIS_TYPE == 'whitenoise':
             _wn_mov_dir, onset_z=wn_movement_onset_z,
             mov_ylim=wn_movement_z_ylim, vm_ylim=wn_vm_onset_ylim,
             mov_xlim=wn_movement_z_xlim, vm_xlim=wn_vm_onset_xlim,
-            qc_sample_spec=_wn_qc_spec)
-        _wn_param_file = save_analysis_parameters()
-        if _wn_summary.get('figures_generated', 0):
-            plot_analysis_pipeline(
-                _wn_param_file, save_dir=analysis_folder,
-                save_name_base='analysis_pipeline',
-                preview=preview_figures, **SAVE_KW)
-        else:
-            print("[WN movement] Pipeline preview skipped because no "
-                  "Whole-cell movement figures were generated.")
+            qc_sample_spec=_wn_qc_spec,
+            min_trials=wn_movement_vm_min_trials)
+        save_analysis_parameters()
         for _lfp_region in _lfp_regions:
             with _lfp_analysis_context(_lfp_region):
                 _lfp_mov_dir = os.path.join(
@@ -4925,17 +5161,9 @@ if ANALYSIS_TYPE == 'whitenoise':
                     onset_z=wn_movement_onset_z,
                     mov_ylim=wn_movement_z_ylim, vm_ylim=wn_lfp_onset_ylim,
                     mov_xlim=wn_movement_z_xlim, vm_xlim=wn_vm_onset_xlim,
-                    qc_sample_spec='0')
-                _lfp_param_file = save_analysis_parameters()
-                if _wn_lfp_summary.get('figures_generated', 0):
-                    plot_analysis_pipeline(
-                        _lfp_param_file, save_dir=analysis_folder,
-                        save_name_base='analysis_pipeline',
-                        preview=preview_figures, **SAVE_KW)
-                else:
-                    print(f"[WN movement] Pipeline preview skipped for "
-                          f"{_lfp_region} LFP because no movement figures "
-                          "were generated.")
+                    qc_sample_spec='0',
+                    min_trials=wn_movement_lfp_min_trials)
+                save_analysis_parameters()
 else:
     print("Whitenoise movement section skipped (ANALYSIS_TYPE != 'whitenoise').")
 
@@ -4951,6 +5179,8 @@ ch_movement_z_xlim = (-0.2, 0.5) # Family A x-limits (s)
 ch_vm_onset_ylim = (-4, 10)      # Family B (ΔVm@onset) y-limits
 ch_lfp_onset_ylim = None          # Family B (ΔLFP@onset) y-limits
 ch_vm_onset_xlim = (-0.2, 0.5)   # Family B x-limits (s)
+ch_movement_vm_min_trials = 5
+ch_movement_lfp_min_trials = 5
 print(f"[Chords movement] ANALYSIS_TYPE = {ANALYSIS_TYPE!r}")
 if ANALYSIS_TYPE == 'chords':
     _ch_qc_spec = input(
@@ -4967,16 +5197,9 @@ if ANALYSIS_TYPE == 'chords':
             onset_z=ch_movement_onset_z, mov_ylim=ch_movement_z_ylim,
             vm_ylim=ch_vm_onset_ylim, mov_xlim=ch_movement_z_xlim,
             vm_xlim=ch_vm_onset_xlim, split_expert_by_go_tone=True,
-            qc_sample_spec=_ch_qc_spec)
-        _ch_param_file = save_analysis_parameters()
-        if _ch_summary.get('figures_generated', 0):
-            plot_analysis_pipeline(
-                _ch_param_file, save_dir=analysis_folder,
-                save_name_base='analysis_pipeline',
-                preview=preview_figures, **SAVE_KW)
-        else:
-            print("[Chords movement] Pipeline preview skipped because no "
-                  "Whole-cell movement figures were generated.")
+            qc_sample_spec=_ch_qc_spec,
+            min_trials=ch_movement_vm_min_trials)
+        save_analysis_parameters()
         for _lfp_region in _lfp_regions:
             with _lfp_analysis_context(_lfp_region):
                 _lfp_mov_dir = os.path.join(
@@ -4987,83 +5210,17 @@ if ANALYSIS_TYPE == 'chords':
                     onset_z=ch_movement_onset_z,
                     mov_ylim=ch_movement_z_ylim, vm_ylim=ch_lfp_onset_ylim,
                     mov_xlim=ch_movement_z_xlim, vm_xlim=ch_vm_onset_xlim,
-                    split_expert_by_go_tone=True, qc_sample_spec='0')
-                _lfp_param_file = save_analysis_parameters()
-                if _ch_lfp_summary.get('figures_generated', 0):
-                    plot_analysis_pipeline(
-                        _lfp_param_file, save_dir=analysis_folder,
-                        save_name_base='analysis_pipeline',
-                        preview=preview_figures, **SAVE_KW)
-                else:
-                    print(f"[Chords movement] Pipeline preview skipped for "
-                          f"{_lfp_region} LFP because no movement figures "
-                          "were generated.")
+                    split_expert_by_go_tone=True, qc_sample_spec='0',
+                    min_trials=ch_movement_lfp_min_trials)
+                save_analysis_parameters()
 else:
     print("Chords movement section skipped (ANALYSIS_TYPE != 'chords').")
 
 
-def _plot_passive_lfp_representative(sweep_type, extract_fn, level_labels,
-                                     preferred_mouse, stim_colors,
-                                     *, ncols=None):
-    """Plot one representative animal for the selected retained LFP region."""
-    for lfp_region in _lfp_regions:
-        with _lfp_analysis_context(lfp_region):
-            all_rows = final_master_dataset[
-                final_master_dataset['Sweep_type'] == sweep_type]
-            if all_rows.empty:
-                continue
-            one = all_rows[
-                all_rows['Mouse_ID'].astype(str) == str(preferred_mouse)]
-            if one.empty:
-                mouse = str(all_rows.iloc[0]['Mouse_ID'])
-                one = all_rows[all_rows['Mouse_ID'].astype(str) == mouse]
-                print(f"Representative {sweep_type} LFP {lfp_region}: "
-                      f"{preferred_mouse} absent; using {mouse}.")
-            else:
-                mouse = str(preferred_mouse)
-            by_level = {label: [] for label in level_labels}
-            for _, row in one.iterrows():
-                timeframe = row.get('Trimmed_time')
-                signal = row.get('Sweep_ws_LFP')
-                bonsai = row.get('Bonsai_StateTransitions')
-                if timeframe is None or signal is None or bonsai is None:
-                    continue
-                frame = normalize_bonsai_dataframe(bonsai[0])
-                if 'Sound' not in frame.columns:
-                    continue
-                epochs = extract_fn(
-                    ws_data={'Vm': signal, 'LFP': signal},
-                    timeframe=[timeframe[0], timeframe[1]], result_dict=frame,
-                    sampling_rate=ws_fs, baseline=passive_baseline_sec,
-                    record=passive_record_sec)
-                for label in level_labels:
-                    by_level[label].extend(
-                        np.asarray(epoch, dtype=float)
-                        for epoch in epochs.get(label, {}).get('lfp', []))
-            if not any(by_level.values()):
-                continue
-            save_dir = os.path.join(
-                analysis_folder, f'{sweep_type}_representative')
-            os.makedirs(save_dir, exist_ok=True)
-            layout_kw = {'ncols': ncols} if ncols is not None else {}
-            plot_passive_level_panels(
-                by_level, level_labels, fs=ws_fs,
-                baseline_sec=passive_baseline_sec,
-                record_sec=passive_record_sec,
-                stim_dur_sec=passive_stim_dur_sec, xlim=passive_xlim,
-                ylim=passive_lfp_ylim, unit='trial', ylabel='ΔLFP (µV)',
-                stim_colors=stim_colors,
-                title=(f'{sweep_type} — representative {mouse} '
-                       f'({lfp_region} LFP)'), save_dir=save_dir,
-                save_name_base=(f'{sweep_type}_representative_{mouse}_'
-                                f'LFP_{lfp_region}'),
-                preview=preview_figures, **layout_kw, **SAVE_KW)
-
-
 # =========================================================
 # WHITENOISE (passive) — REPRESENTATIVE cell (like Section 4.5)
-# Plots ONE cell's ΔVm per dB level (its own trials, grey + mean±SEM across
-# trials). PICK the cell to inspect right here with wn_rep_* (editable on THIS
+# Plots ONE cell's ΔVm per dB level (its own trials in grey plus their mean;
+# no SEM). PICK the cell to inspect right here with wn_rep_* (editable on THIS
 # step in the GUI). Skipped if excluded; falls back to the first WN cell if the
 # named cell isn't found.
 # =========================================================
@@ -5072,7 +5229,12 @@ def _plot_passive_lfp_representative(sweep_type, extract_fn, level_labels,
 wn_rep_mouse = 'MTH084'
 wn_rep_cell  = 1
 wn_rep_ctype = 'D1'
+wn_rep_xlim = (-0.2, 0.3)
+wn_rep_vm_ylim = (-10, 45)
+wn_rep_lfp_ylim = None
 if ANALYSIS_TYPE == 'whitenoise':
+    _wn_rep_epoch_baseline, _wn_rep_epoch_record = _passive_epoch_window(
+        wn_rep_xlim)
     if not is_lfp_recording and is_excluded(wn_rep_mouse, wn_rep_cell):
         print(f"Representative WN cell {wn_rep_mouse}_{wn_rep_cell} "
               f"is excluded — skipping.")
@@ -5114,10 +5276,13 @@ if ANALYSIS_TYPE == 'whitenoise':
             # This cell's per-trial epochs per level (representative: unit=trial).
             _rep_level_trials = {lbl: [] for lbl in WHITENOISE_LABELS}
             for _, _r in _one.iterrows():
-                _tt = _r.get('Trimmed_time')
-                _signal = _r.get(primary_trace_column)
+                _tt = continuous_trace_or_none(
+                    _r.get('Trimmed_time'), min_samples=2)
+                _signal = continuous_trace_or_none(
+                    _r.get(primary_trace_column))
                 _bon = _r.get('Bonsai_StateTransitions')
-                if _tt is None or _signal is None or _bon is None:
+                if (_tt is None or not np.isfinite(_tt[:2]).all()
+                        or _signal is None or _bon is None):
                     continue
                 _bp = normalize_bonsai_dataframe(_bon[0])
                 if 'Sound' not in _bp.columns:
@@ -5127,7 +5292,8 @@ if ANALYSIS_TYPE == 'whitenoise':
                              if is_lfp_recording else {'Vm': _signal}),
                     timeframe=[_tt[0], _tt[1]],
                     result_dict=_bp, sampling_rate=ws_fs,
-                    baseline=passive_baseline_sec, record=passive_record_sec)
+                    baseline=_wn_rep_epoch_baseline,
+                    record=_wn_rep_epoch_record)
                 for _lbl in WHITENOISE_LABELS:
                     for _e in _eps.get(_lbl, {}).get(primary_signal_key, []):
                         _rep_level_trials[_lbl].append(np.asarray(_e, dtype=float))
@@ -5137,9 +5303,11 @@ if ANALYSIS_TYPE == 'whitenoise':
             _rep_tag = _rep_label.split(' ')[0].replace('_', 'Cell')
             plot_passive_level_panels(
                 _rep_level_trials, WHITENOISE_LABELS, fs=ws_fs,
-                baseline_sec=passive_baseline_sec, record_sec=passive_record_sec,
-                stim_dur_sec=passive_stim_dur_sec, xlim=passive_xlim,
-                ylim=(passive_lfp_ylim if is_lfp_recording else passive_ylim),
+                baseline_sec=_wn_rep_epoch_baseline,
+                record_sec=_wn_rep_epoch_record,
+                stim_dur_sec=passive_stim_dur_sec, xlim=wn_rep_xlim,
+                ylim=(wn_rep_lfp_ylim if is_lfp_recording
+                      else wn_rep_vm_ylim),
                 unit='trial',
                 ylabel=primary_delta_label,
                 stim_colors={'80dB': '#e8524f', '70dB': '#f4a24e',
@@ -5153,7 +5321,9 @@ if ANALYSIS_TYPE == 'whitenoise':
         'Whitenoise', extract_whitenoise_epochs, WHITENOISE_LABELS,
         wn_rep_mouse,
         {'80dB': '#e8524f', '70dB': '#f4a24e',
-         '60dB': '#f2e84f', '50dB': '#7fbf7b'})
+         '60dB': '#f2e84f', '50dB': '#7fbf7b'},
+        xlim=wn_rep_xlim, lfp_ylim=wn_rep_lfp_ylim)
+    save_analysis_parameters()
 else:
     print("Whitenoise representative section skipped.")
 
@@ -5167,7 +5337,15 @@ else:
 ch_rep_mouse = 'MTH084'
 ch_rep_cell  = 1
 ch_rep_ctype = 'D1'
+ch_rep_xlim = (-0.2, 0.3)
+ch_rep_vm_ylim = (-10, 45)
+ch_rep_lfp_ylim = None
+_CH_STIM_COLORS = dict(zip(CHORD_LABELS, [
+    '#e8524f', '#f4a24e', '#f2e84f', '#7fbf7b',
+    '#5b8ff0', '#7a5bd6', '#f07be0', '#f050c8']))
 if ANALYSIS_TYPE == 'chords':
+    _ch_rep_epoch_baseline, _ch_rep_epoch_record = _passive_epoch_window(
+        ch_rep_xlim)
     if not is_lfp_recording and is_excluded(ch_rep_mouse, ch_rep_cell):
         print(f"Representative Chords cell {ch_rep_mouse}_"
               f"{ch_rep_cell} is excluded — skipping.")
@@ -5206,10 +5384,13 @@ if ANALYSIS_TYPE == 'chords':
         else:
             _rep_level_trials = {lbl: [] for lbl in CHORD_LABELS}
             for _, _r in _one.iterrows():
-                _tt = _r.get('Trimmed_time')
-                _signal = _r.get(primary_trace_column)
+                _tt = continuous_trace_or_none(
+                    _r.get('Trimmed_time'), min_samples=2)
+                _signal = continuous_trace_or_none(
+                    _r.get(primary_trace_column))
                 _bon = _r.get('Bonsai_StateTransitions')
-                if _tt is None or _signal is None or _bon is None:
+                if (_tt is None or not np.isfinite(_tt[:2]).all()
+                        or _signal is None or _bon is None):
                     continue
                 _bp = normalize_bonsai_dataframe(_bon[0])
                 if 'Sound' not in _bp.columns:
@@ -5219,7 +5400,8 @@ if ANALYSIS_TYPE == 'chords':
                              if is_lfp_recording else {'Vm': _signal}),
                     timeframe=[_tt[0], _tt[1]],
                     result_dict=_bp, sampling_rate=ws_fs,
-                    baseline=passive_baseline_sec, record=passive_record_sec)
+                    baseline=_ch_rep_epoch_baseline,
+                    record=_ch_rep_epoch_record)
                 for _lbl in CHORD_LABELS:
                     for _e in _eps.get(_lbl, {}).get(primary_signal_key, []):
                         _rep_level_trials[_lbl].append(np.asarray(_e, dtype=float))
@@ -5227,14 +5409,13 @@ if ANALYSIS_TYPE == 'chords':
             print(f"Representative Chords {_rep_label}: {_rep_n} trial(s) across "
                   f"{len(CHORD_LABELS)} bands")
             _rep_tag = _rep_label.split(' ')[0].replace('_', 'Cell')
-            _CH_STIM_COLORS = dict(zip(CHORD_LABELS, [
-                '#e8524f', '#f4a24e', '#f2e84f', '#7fbf7b',
-                '#5b8ff0', '#7a5bd6', '#f07be0', '#f050c8']))
             plot_passive_level_panels(
                 _rep_level_trials, CHORD_LABELS, fs=ws_fs,
-                baseline_sec=passive_baseline_sec, record_sec=passive_record_sec,
-                stim_dur_sec=passive_stim_dur_sec, xlim=passive_xlim,
-                ylim=(passive_lfp_ylim if is_lfp_recording else passive_ylim),
+                baseline_sec=_ch_rep_epoch_baseline,
+                record_sec=_ch_rep_epoch_record,
+                stim_dur_sec=passive_stim_dur_sec, xlim=ch_rep_xlim,
+                ylim=(ch_rep_lfp_ylim if is_lfp_recording
+                      else ch_rep_vm_ylim),
                 unit='trial',
                 ylabel=primary_delta_label, stim_colors=_CH_STIM_COLORS,
                 ncols=4,
@@ -5245,7 +5426,9 @@ if ANALYSIS_TYPE == 'chords':
             print(f"✅ Representative Chords figure saved to: {_rep_dir}")
     _plot_passive_lfp_representative(
         'Chords', extract_chord_epochs, CHORD_LABELS, ch_rep_mouse,
-        _CH_STIM_COLORS, ncols=4)
+        _CH_STIM_COLORS, xlim=ch_rep_xlim, lfp_ylim=ch_rep_lfp_ylim,
+        ncols=4)
+    save_analysis_parameters()
 else:
     print("Chords representative section skipped.")
 

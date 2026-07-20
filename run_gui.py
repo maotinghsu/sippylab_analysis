@@ -1329,6 +1329,7 @@ _ANALYSIS_PARAM_KIND = {
     "baseline_sec": "float", "recording_sec": "float",
     "lick_threshold": "float", "min_ili_sec": "float",
     "min_trials_per_cell": "int",
+    "gonogo_lfp_min_trials": "int",
     # Section 2 manual comparison.
     "comparison_signal": "choice:Whole-cell|LFP",
     "comparison_lfp_region": "dynamic_lfp_region",
@@ -1351,15 +1352,27 @@ _ANALYSIS_PARAM_KIND = {
     "comparison_bin_ms": "int", "comparison_event_bin_ms": "int",
     # passive Whitenoise / Chords (settings block)
     "passive_baseline_sec": "float", "passive_record_sec": "float",
-    "passive_stim_dur_sec": "float", "passive_xlim": "tuple",
-    "passive_ylim": "tuple", "passive_heatmap_vlim": "tuple",
-    "passive_lfp_ylim": "tuple_or_none",
-    "passive_lfp_heatmap_vlim": "tuple_or_none",
+    "passive_stim_dur_sec": "float",
+    # Each passive population step owns independent axes for Whole-cell and LFP.
+    "wn_group_xlim": "tuple", "wn_group_vm_ylim": "tuple_or_none",
+    "wn_group_lfp_ylim": "tuple_or_none",
+    "wn_group_vm_heatmap_vlim": "tuple_or_none",
+    "wn_group_lfp_heatmap_vlim": "tuple_or_none",
+    "wn_group_vm_min_trials": "int", "wn_group_lfp_min_trials": "int",
+    "ch_group_xlim": "tuple", "ch_group_vm_ylim": "tuple_or_none",
+    "ch_group_lfp_ylim": "tuple_or_none",
+    "ch_group_vm_heatmap_vlim": "tuple_or_none",
+    "ch_group_lfp_heatmap_vlim": "tuple_or_none",
+    "ch_group_vm_min_trials": "int", "ch_group_lfp_min_trials": "int",
     # DLC root (settings block)
     "DLC_GOODTRACK_ROOT": "text",
     # passive representative cell selectors — editable ON their own rep steps
     "wn_rep_mouse": "text", "wn_rep_cell": "int", "wn_rep_ctype": "text",
+    "wn_rep_xlim": "tuple", "wn_rep_vm_ylim": "tuple_or_none",
+    "wn_rep_lfp_ylim": "tuple_or_none",
     "ch_rep_mouse": "text", "ch_rep_cell": "int", "ch_rep_ctype": "text",
+    "ch_rep_xlim": "tuple", "ch_rep_vm_ylim": "tuple_or_none",
+    "ch_rep_lfp_ylim": "tuple_or_none",
     # Separate Go/No-Go representative sample.
     "gonogo_rep_signal": "choice:Whole-cell|LFP",
     "gonogo_rep_lfp_region": "dynamic_lfp_region",
@@ -1374,6 +1387,10 @@ _ANALYSIS_PARAM_KIND = {
     "ch_lfp_onset_ylim": "tuple_or_none",
     "wn_movement_z_xlim": "tuple", "wn_vm_onset_xlim": "tuple",
     "ch_movement_z_xlim": "tuple", "ch_vm_onset_xlim": "tuple",
+    "wn_movement_vm_min_trials": "int",
+    "wn_movement_lfp_min_trials": "int",
+    "ch_movement_vm_min_trials": "int",
+    "ch_movement_lfp_min_trials": "int",
     # Section 4.5 representative intrinsic cell (GoNoGo)
     "rep_mouse": "text", "rep_cell": "int", "rep_ctype": "text",
     # Section 2.1 (first-lick selected comparison)
@@ -1438,6 +1455,7 @@ _ANALYSIS_PARAM_OWNER = {
     "ws_fs": 1, "baseline": 1, "recording": 1, "baseline_sec": 1,
     "recording_sec": 1, "lick_threshold": 1, "min_ili_sec": 1,
     "min_trials_per_cell": 1,
+    "gonogo_lfp_min_trials": 1,
     # cell 3 = one manually configured Section 2 comparison.
     "comparison_signal": 3, "comparison_lfp_region": 3,
     "comparison_group_a_cell_type": 3, "comparison_group_a_behavior": 3,
@@ -1453,20 +1471,35 @@ _ANALYSIS_PARAM_OWNER = {
     "comparison_bin_ms": 3, "comparison_event_bin_ms": 3,
     # cell 1 = settings step (passive params too)
     "passive_baseline_sec": 1, "passive_record_sec": 1,
-    "passive_stim_dur_sec": 1, "passive_xlim": 1, "passive_ylim": 1,
-    "passive_heatmap_vlim": 1, "passive_lfp_ylim": 1,
-    "passive_lfp_heatmap_vlim": 1,
+    "passive_stim_dur_sec": 1,
     "DLC_GOODTRACK_ROOT": 1,
+    # cell 13 = WN groups; cell 14 = Chords groups
+    "wn_group_xlim": 13, "wn_group_vm_ylim": 13,
+    "wn_group_lfp_ylim": 13,
+    "wn_group_vm_heatmap_vlim": 13,
+    "wn_group_lfp_heatmap_vlim": 13,
+    "wn_group_vm_min_trials": 13, "wn_group_lfp_min_trials": 13,
+    "ch_group_xlim": 14, "ch_group_vm_ylim": 14,
+    "ch_group_lfp_ylim": 14,
+    "ch_group_vm_heatmap_vlim": 14,
+    "ch_group_lfp_heatmap_vlim": 14,
+    "ch_group_vm_min_trials": 14, "ch_group_lfp_min_trials": 14,
     # cell 15 = WN movement step; cell 16 = Chords movement step
     "wn_movement_onset_z": 15, "wn_movement_z_ylim": 15, "wn_vm_onset_ylim": 15,
     "wn_lfp_onset_ylim": 15,
     "wn_movement_z_xlim": 15, "wn_vm_onset_xlim": 15,
+    "wn_movement_vm_min_trials": 15,
+    "wn_movement_lfp_min_trials": 15,
     "ch_movement_onset_z": 16, "ch_movement_z_ylim": 16, "ch_vm_onset_ylim": 16,
     "ch_lfp_onset_ylim": 16,
     "ch_movement_z_xlim": 16, "ch_vm_onset_xlim": 16,
+    "ch_movement_vm_min_trials": 16,
+    "ch_movement_lfp_min_trials": 16,
     # cell 17 = WN representative step; cell 18 = Chords representative step
     "wn_rep_mouse": 17, "wn_rep_cell": 17, "wn_rep_ctype": 17,
+    "wn_rep_xlim": 17, "wn_rep_vm_ylim": 17, "wn_rep_lfp_ylim": 17,
     "ch_rep_mouse": 18, "ch_rep_cell": 18, "ch_rep_ctype": 18,
+    "ch_rep_xlim": 18, "ch_rep_vm_ylim": 18, "ch_rep_lfp_ylim": 18,
     # cell 19 = Go/No-Go representative sample.
     "gonogo_rep_signal": 19, "gonogo_rep_lfp_region": 19,
     "gonogo_rep_mouse": 19, "gonogo_rep_cell": 19,

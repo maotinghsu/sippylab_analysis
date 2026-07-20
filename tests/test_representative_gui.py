@@ -263,10 +263,14 @@ def test_gui_maps_intrinsic_opto_and_passive_representative_cells():
     cells = run_gui.parse_cells('run_analysis.py')
 
     assert 'def _run_passive_lfp_groups' in cells[1].source
+    assert 'def _plot_passive_lfp_representative' in cells[1].source
     assert 'def _run_passive_lfp_groups' not in cells[12].source
+    assert 'def _plot_passive_lfp_representative' not in cells[16].source
     assert "'figures_generated': 0" in cells[1].source
-    assert "_wn_summary.get('figures_generated', 0)" in cells[15].source
-    assert "_ch_summary.get('figures_generated', 0)" in cells[16].source
+    assert 'save_analysis_parameters()' in cells[15].source
+    assert 'save_analysis_parameters()' in cells[16].source
+    assert 'plot_analysis_pipeline' not in cells[15].source
+    assert 'plot_analysis_pipeline' not in cells[16].source
     # Passive modes skip GoNoGo cell 3, so their shared signal-prefix state must
     # already be initialized by the common Steps 1-3 cell.
     assert "_group_signal_prefix = 'Vm'" in cells[2].source
@@ -369,8 +373,29 @@ def test_step3_gui_populates_dependent_whole_cell_and_lfp_region_choices():
 def test_gui_exposes_lfp_limits_and_independent_mouse_exclusions():
     app = QApplication.instance() or QApplication([])
     settings = run_gui._params_for_cell('run_analysis.py', 1)
-    assert settings['passive_lfp_ylim'][1] == 'tuple_or_none'
-    assert settings['passive_lfp_heatmap_vlim'][1] == 'tuple_or_none'
+    assert settings['gonogo_lfp_min_trials'][1] == 'int'
+    assert 'wn_lfp_min_trials' not in settings
+    assert 'ch_lfp_min_trials' not in settings
+    assert 'passive_lfp_ylim' not in settings
+    assert 'passive_lfp_heatmap_vlim' not in settings
+    wn_group = run_gui._params_for_cell('run_analysis.py', 13)
+    assert wn_group['wn_group_lfp_ylim'][1] == 'tuple_or_none'
+    assert wn_group['wn_group_vm_heatmap_vlim'][1] == 'tuple_or_none'
+    assert wn_group['wn_group_lfp_heatmap_vlim'][1] == 'tuple_or_none'
+    assert wn_group['wn_group_vm_min_trials'][1] == 'int'
+    assert wn_group['wn_group_lfp_min_trials'][1] == 'int'
+    ch_group = run_gui._params_for_cell('run_analysis.py', 14)
+    assert ch_group['ch_group_lfp_ylim'][1] == 'tuple_or_none'
+    assert ch_group['ch_group_vm_heatmap_vlim'][1] == 'tuple_or_none'
+    assert ch_group['ch_group_lfp_heatmap_vlim'][1] == 'tuple_or_none'
+    assert ch_group['ch_group_vm_min_trials'][1] == 'int'
+    assert ch_group['ch_group_lfp_min_trials'][1] == 'int'
+    wn_movement = run_gui._params_for_cell('run_analysis.py', 15)
+    assert wn_movement['wn_movement_vm_min_trials'][1] == 'int'
+    assert wn_movement['wn_movement_lfp_min_trials'][1] == 'int'
+    ch_movement = run_gui._params_for_cell('run_analysis.py', 16)
+    assert ch_movement['ch_movement_vm_min_trials'][1] == 'int'
+    assert ch_movement['ch_movement_lfp_min_trials'][1] == 'int'
     comparison_params = run_gui._params_for_cell('run_analysis.py', 3)
     assert comparison_params['comparison_lfp_ylim'][1] == 'tuple_or_none'
     assert comparison_params['comparison_lfp_heatmap_vlim'][1] == 'tuple_or_none'
