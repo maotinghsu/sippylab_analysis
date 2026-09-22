@@ -1,0 +1,803 @@
+# Infusion + WaveSurfer workflow
+
+This is a new, separate intermediate format. It does not invoke or change
+`run_intermediate_structure.py` or `run_analysis.py`. The previous workflows and
+the standalone videos-only workflow remain available in the opening mode dialog.
+
+## Start and review
+
+Double-click `run_gui.bat`, then choose **Videos with WaveSurfer — infusion**.
+Alternatively run `python run_gui.py --infusion-wavesurfer` in the analysis env.
+The launcher sets this environment's native DLL path and initializes SciPy LAPACK
+before OpenCV: the reverse order caused a Windows native crash during smoothing
+on this workstation. It does not change packages or activate two conda envs.
+
+### LFP-only recordings (no patched cell)
+
+1. Enter **Mouse information**. Whole-cell region, genotype and cell type are not
+   required for an unpatched recording.
+2. Go directly to **Session pairing** and click **Add LFP-only recordings (no
+   characterization, Optopatch or ramps)**. Select one or multiple behavior HDF5s.
+   Filenames must start with the mouse ID plus `_`; any remaining identifiers are
+   source provenance, not invented biological cell IDs.
+3. Double-click each row. Select its video folder and confirm session ID,
+   treatment/dose/date and **LFP region**. Cam0 AVI, VideoTimestamps_cam0.csv,
+   DO3Pulses.csv, DO2Pulses.csv and Harp PiezoTrace.csv are still required.
+4. Choose a durable output root, then **Start alignment / QC**. Characterization,
+   Optopatch and PRE/POST ramps are not applicable. Local video copying, tracking
+   reuse/DLC, alignment, refinement and QC acceptance work as before.
+5. QC shows LFP, pupil, whisker, face, piezo and video, with **no Vm panel**.
+   Exclusions offer **LFP only** (default) and **All aligned signals**. The cyan
+   selector is on LFP. Accept QC, then save from **Save / reopen**.
+
+A mouse dataset may contain both patched cells and LFP-only sessions. Adding
+either type does not reset the other. Patched sessions still require their own
+accepted characterization and Optopatch review/explicit skip. PRE and POST ramps
+are independently optional: explicitly choose **Not recorded** for missing tests.
+All pairing rows must be confirmed, and all recorded patched-session ramps reviewed,
+before starting the combined alignment queue; unrelated unpaired cells do not gate it.
+Recording type cannot be changed once processing has started.
+
+### Patched-cell recordings (Vm + LFP)
+
+1. **Mouse information:** enter metadata manually, or import the recording
+   workbook and select/confirm an `Information` row. For MTH146, choose the
+   appropriate date/treatment row, not automatically the first row. Import is
+   read-only; source identity, worksheet and Excel row are retained. The sheet's
+   Brain Region is only a Whole-cell default. Sheet treatment/dose are provenance,
+   not global session assignments. Mouse metadata is locked when the first roster
+   or LFP-only recording is added.
+2. **Characterization:** select files for all cells together; for example
+   `MTH146_3_0001-0031.h5` and `MTH146_4_0001-0033.h5`. Click **Build cell roster**.
+   Raw IDs are inferred and numerically sorted; cells 3 and 4 stay 3 and 4 even
+   if one is rejected. Duplicate/overlapping acquisitions and mixed mice are errors.
+   Review each continuous Vm/current overview at native sample rates, with sweep
+   boundaries. Choose cell type, AP peak height (default −15 mV), selected step,
+   and Whole-cell region. Keep the cell and review its per-sweep resistance QC,
+   or reject it with a reason. **LFP region is not required at this stage.**
+3. **Optopatch:** after all characterization reviews, bulk-select Optopatch files
+   (examples: cell 3 `0032-0036`, cell 4 `0034-0038`). Review accepted cells' sweep
+   inclusion, then genotype eligibility, per-file evidence and final type. Missing
+   recordings can be explicitly skipped with a reason and manually resolved type.
+   Rejected cells are not added to this queue. See the classification rule below.
+4. **Session pairing:** bulk-add behavior HDF5s (examples: cell 3 `0040`, cell 4
+   `0042`). Optionally bulk-select ramp files into the source pool. Double-click
+   each table row, select its video folder, assign recorded PRE and POST ramps explicitly
+   or choose **Not recorded** independently for either period,
+   and confirm session ID, treatment, dosage and **LFP region**. Filenames must
+   agree with mouse/raw cell ID. One confirmed LFP region is shared by each cell's
+   sessions. No list-order pairing or automatic PRE/POST role assignment occurs.
+   Pair one single-sweep behavior HDF5 with one folder containing one cam0 AVI.
+5. **Ramps:** review only recorded PRE and POST ramps. If neither was recorded,
+   proceed directly to alignment/QC. Example
+   cell-3 PRE=`0037-0039`, POST=`0041-0043`; cell-4 PRE=`0039-0041`, POST=`0043-0045`.
+   Reject artifacts/change dV/dt thresholds and recalculate before accepting.
+   Blank injection intervals use unambiguous stimulus metadata; otherwise enter
+   explicit `start,end` seconds. Complete all ramp reviews before alignment.
+6. **Alignment / QC:** choose a durable output root in **Save / reopen**, then
+   start the alignment/tracking queue. Each video is copied/verified under
+   `C:\DLC\VideoCache`. Completed
+   matching cleaned tracking is reused; missing tracking uses the existing model,
+   ROI selection and cleanup in a separate **DEEPLABCUT** process. The analysis
+   GUI itself stays in **ephys_behavior_analysis**. Review each session's combined
+   QC before the queue proceeds. **Refine tracking** retains the existing
+   napari/explicit training-confirmation workflow, before accepting the session.
+   Closing QC pauses; **Continue queue** reopens the candidate without retracking.
+   Use **Edit exclusions** to omit bad periods (instructions below). A current QC
+   view can be saved as PNG. Accept combined QC to add the session.
+7. Save under **Save / reopen**. Each save creates a new numbered run, never
+   overwrites the previous run. Reopening an infusion HDF5 permits inspection or
+   exclusion editing and does not replace an in-progress mouse dataset. It uses
+   stored tracking and alignment without rerunning DLC; the same video must be available for
+   playback. Relocated playback files require explicit selection and content/
+   frame-count checks.
+
+**Continue queue** resumes pending/paused items and leaves failed items for
+**Retry failed item**. **Stop queue** cancels the current worker or pauses its
+review; already completed cells/sessions remain in memory. A closed QC is never
+an acceptance or scientific rejection. Wait for cancellation to finish before
+continuing. Save/close napari yourself before stopping its label-editing stage.
+All queue/draft resumption is within the current window: saved HDF5s reopen for
+QC/exclusion editing, not cross-restart batch resumption. A partial save publishes accepted
+numerical data plus review metadata; unfinished numerical drafts remain in memory.
+
+Refinement retraining always reserves an unused DLC iteration. After iteration 27,
+the next run uses 28 unless it is already occupied; failed/partial runs are never
+overwritten. The log shows the selected iteration and folders omitted because
+they have no saved human CollectedData. Those folders/images stay untouched and
+registered; your saved 18-of-20 labels are accepted alongside historical labels.
+The merged rows/coordinates are verified before training. Live project config
+advances only after training/evaluation succeeds; it remains at 27 while 28 trains.
+After stopping, use **Continue queue** for a paused item or **Retry failed item**
+for a failed one, then **Refine tracking**, save/close napari and confirm training.
+Worker-only fixes are loaded by the new process; a GUI restart is not required.
+
+Pairings lock after their numerical processing starts. A different source
+selection or a changed accepted cell requires a new window, protecting reviewed
+results from accidental reassignment. Full paths remain available in table
+tooltips and the pairing editor.
+
+The strict source-path matching behavior of the existing video cache/output
+allocator is unchanged. A recording opened from a different source path may still
+get a new date/mouse suffix; that previously reported matching fix is deferred.
+No duplicate folders are merged or deleted. The new window deliberately does not
+expose the old standalone cache-cleanup action, whose durability checks depend on
+the old output format.
+
+## Group analysis of saved intermediates
+
+Open **Infusion group analysis — saved intermediates** from the launcher, or
+`python run_gui.py --infusion-group` in `ephys_behavior_analysis`. Restart an
+already-running GUI to load the new menu. This mode needs only saved numerical
+intermediates, not videos, raw acquisitions, characterization files or DLC.
+
+1. **Datasets:** select multiple saved infusion HDF5s or discover a folder.
+   Only infusion v1/v2/v3 schemas are supported. Review the table's independent
+   Vm, LFP and Ramp checkboxes; LFP-only rows cannot select Vm or ramps. Overlapping saved
+   revisions start unchecked. Select ONE revision for each acquisition; choosing
+   two blocks analysis instead of silently counting the recording twice.
+2. Set PRE start/end in seconds relative to the FIRST measured WS infusion ON,
+   and POST start/end relative to the FINAL measured WS infusion OFF. Defaults
+   are PRE=-60..0, POST=0..60, minimum coverage=0.80. Set the editable Hann window
+   and step (defaults **2 s / 0.5 s = 75% overlap**) and LFP filter cutoffs
+   (default **1–50 Hz**, enabled). The label reports overlap and frequency spacing.
+   Click **Analyze selected recordings — Vm, LFP, SD and ramps**. Calculations run in a worker;
+   Stop cancels cooperatively without changing the sources.
+3. **Pre/post Vm:** select a treatment/dose/Whole-cell-region/cell-type result.
+   Review paired cell means, means/SEM and POST−PRE change. Complete recording
+   pairs are averaged equally within each mouse/date/raw-cell before group
+   summaries. Mice counts are reported alongside cell N.
+   The **Vm / interval summaries** tab also offers recording and group time
+   courses for mean Vm, mean filtered LFP, Vm/LFP band power and Vm firing rate.
+   Set **Interval duration (s)** in the tab, then **Apply / recalculate intervals**.
+   The default is 10 seconds. Bins align to first infusion onset: [-10,0), [0,10), [10,20), etc.,
+   over the full recording. Mean Vm and its power use AP-removed Vm. Firing rate
+   counts unique AP peaks on recorded Vm using the existing cell-type-aware
+   detector and divides by valid recorded seconds; silent valid bins are zero.
+   **Interval power band low/high** controls default to 1-10 Hz and affect only
+   these summaries. Average complete Hann windows within each bin, then integrate
+   PSD over that band (mV² or µV²). Existing minimum coverage applies to full
+   selected-duration bins, including partial edges; missing coverage remains a gap.
+   Voltage and firing-rate curves show **interval value minus that recording's PRE baseline**.
+   Power curves show **(interval power - PRE mean power) / PRE power SD**.
+   PRE is the window selected in step 1. Baselines use native
+   processed-sample means, mean PSD integrated over the same selected band, or
+   AP count / valid seconds. They are calculated directly from PRE, independently
+   of bin boundaries. Missing baseline coverage makes differences unavailable;
+   valid silent baselines are zero. Absolute values and baselines remain exported.
+   Group curves average repeats within cells (Vm) or mice (LFP) before group
+   mean/SEM, with metric-specific N. Exported bins_recordings/bins_units/
+   bins_groups CSVs and HDF5 contain absolute values, baselines, differences,
+   counts, coverage and unavailable-value reasons. Differences are formed within
+   recordings before averaging repeats and biological units.
+4. **Power / heatmaps:** choose individual or group heatmaps, pre/post PSD curves
+   or shared editable-band power z-score comparisons (default **1–4 Hz**).
+   Vm/LFP frequency ranges are independent, initially **1–10 Hz**. Apply/recalculate
+   changes these analysis ranges or the comparison band. Vm uses cells; LFP uses mice, with repeated
+   recordings averaged within mice first. LFP groups never filter by cell type.
+   In this tab, uncheck **Full heatmap time range** to set start/end seconds
+   relative to first infusion onset. Vm and LFP each have automatic/manual color
+   limits on a signed linear z-score scale. Auto limits are symmetric about zero
+   using visible data; manual limits may be negative. Heatmap **Display Δf** is
+   independently editable per signal, default **1 Hz**, and must be at least native
+   FFT spacing. It averages density over frequency bands before PRE normalization;
+   it does not change the Hann window or integrated comparison power. Display
+   edits redraw without re-analysis and apply to exports. Infusion-fraction and
+   N-valid auxiliary panels have been removed throughout the group figures.
+5. **Pre/post SD:** compare within-window population SD (`ddof=0`) of spike-removed
+   Vm (mV) or filtered LFP (µV). This is trace variability, not the SEM error bars
+   across cells/mice. Average complete recording-level SD pairs within units;
+   never pool samples or pair a PRE-only recording with another's POST-only data.
+   Edit PRE/POST start/end directly in this tab, then **Apply / recalculate SD**.
+   These windows affect SD only; other comparisons and interval baselines retain
+   step 1's windows. Defaults are PRE=-60..0 from first infusion onset and
+   POST=0..60 from final infusion offset. SD-specific bounds and coverage are exported.
+6. **Ramp rheobase:** inspect saved reviewed PRE/POST means in pA, accepted/expected
+   sweep counts and eligibility reasons. Default: at least one accepted sweep and
+   a finite mean on each side. **Require all three accepted ramp sweeps per side**
+   switches to strict 3/3 PRE and POST. Missing ramps only exclude this comparison.
+   Ramp-only selection works without usable continuous Vm/LFP; the statistical
+   unit is mouse/date/raw-cell, grouped by treatment/dose/Whole-cell region/type.
+   Thresholds are not recalculated and step rheobase is never substituted.
+   Select a **Ramp raw sweeps** recording entry and load it, then select PRE/POST
+   and a sweep. Vm is above measured current, with injection shading, the saved
+   threshold marker, acceptance and exclusion reason. Every native sample is
+   retained. Missing ramps show an unavailable message. Figure export includes
+   each recorded PRE/POST sweep, including rejected sweeps with their QC status.
+7. **Vm / LFP traces:** select a recording and click **Load / refresh traces**.
+   Recorded Vm with APs is above filtered LFP, with shared time and independent
+   voltage axes; a single available signal uses one panel. The separate LFP
+   before/after selector choice retains filter diagnostics. Grey is infusion, purple is
+   QC/nonfinite gaps, orange is filter edge guards or segments too short to filter.
+   Uncheck Full recording and enter relative-to-first-onset start/end seconds to
+   inspect a shorter range. Filtering still uses full valid segments; zoom never
+   changes metrics. Every native Vm/LFP sample is plotted, with original time and
+   NaN gaps retained. There is no downsampling or line-path simplification in
+   either previews or exports, including the LFP before/after diagnostic.
+8. **Raw / AP-removed Vm (tab 7):** load a recording with Vm. Raw Vm is above the
+   exact AP-removed analysis input, with shared time and voltage axes. Use full
+   recording or an editable relative time range. Process full finite segments
+   before cropping, retaining every sample and QC gap in previews and exports.
+   LFP-only recordings have no Vm entry; LFP is never AP-cleaned.
+9. **Save new group-analysis run:** select the output parent and whether to save
+   PNG/SVG figures. Parameter/selection changes invalidate prior results until
+   recalculated. Every save creates a new `Infusion_Group/run_NNN`.
+   Heatmap display-only edits retain numerical results; display_settings.json
+   and the HDF5 preserve the applied display choices.
+
+Successful analysis settings and valid heatmap settings are remembered between
+launches in user-local Qt settings (`Sippylab/InfusionGroup`, `setup_v1`). Dataset
+paths/selections are not stored there. **Reset analysis and display defaults**
+restores factory settings; invalid saved groups of controls fall back to defaults.
+
+All calculations use saved exclusion-aware signals. AP removal is the existing
+cell-type-aware method on finite contiguous Vm segments; LFP is not spike-cleaned.
+When enabled, LFP filtering is fourth-order Butterworth SOS forward/backward
+(zero phase), separately in each finite segment. Drop `3 / low_cutoff` seconds
+at BOTH ends of every segment (3 s with the default 1 Hz cutoff), a conservative
+edge policy rather than a universal transient guarantee. Too-short segments stay
+unavailable. Validate `0 < low < high < fs/2`; failure excludes only LFP, with a
+reported reason. Filter-disabled LFP SD and power use the unfiltered trace.
+Power near the cutoffs is attenuated, including near the 1 Hz heatmap boundary.
+Exclusions/missing samples are never joined or interpolated across. PRE/POST
+means need 80% of the REQUESTED window by default, not 80% of a shortened recording.
+Unavailable metrics remain NaN with coverage/reasons in the log and output tables.
+
+Spectra default to 2-second Hann-window density-scaled periodograms, constant
+detrending, 0.5-second spacing (75% overlap), native acquisition rate and no padding.
+Window and step are editable, with `0 < step <= window`. Centers lie on a common
+hop grid relative to the first measured onset. Native FFT bin spacing is about
+`1 / window_seconds` (0.5 Hz by default); use that common spacing, not artificial
+0.1 Hz interpolated detail. Only band endpoints and small sample-rounding differences
+need interpolation. Actual native spacing and effective window duration are saved.
+Reject windows crossing
+any missing/excluded sample or boundary. Average eligible PRE/POST periodograms
+only when both sample coverage and complete-window coverage meet the selected
+threshold. This averaging of overlapping modified periodograms is **Welch-style**;
+each heatmap column is one segment's spectrum, not a separate multi-segment Welch
+average. Integrating the chosen band yields power. Absolute PSD (mV²/Hz or µV²/Hz)
+and power (mV² or µV²) remain exported. Displayed spectra and powers use
+`z = (value - PRE mean) / PRE population SD (ddof=0)` across complete PRE spectral
+windows, separately per recording and frequency/band. Normalize before averaging
+repeats and biological units. Missing/insufficient/constant PRE distributions
+produce NaN with reasons; at least two PRE windows are needed. Heatmap band density
+is integrated/averaged before calculating its own PRE reference. Interval power
+uses its own editable band's PRE spectral-window distribution, not interval-bin SD.
+
+Individual grey shading marks actual measured infusion ON intervals, retaining
+their power values. Group shading represents the fraction of contributing units
+infusing, sampled at the selected hop (0.5 s by default); counts/fractions remain
+in numerical exports without auxiliary panels. Time zero is first measured onset. Variable durations and QC gaps are not
+silently aligned to a made-up common infusion end.
+
+Paired two-sided Wilcoxon is reported for Vm means, both signals' SD/band power, and ramp rheobase,
+using cell/mouse units as above. P-values are unadjusted; no between-treatment or
+per-heatmap-pixel testing is performed. N<2 is unavailable; all-zero paired
+differences give p=1. SEM is unavailable for N=1.
+
+Saved output:
+
+```text
+Infusion_Group/run_NNN/
+  parameters.json, selection.json, display_settings.json
+  group_results.h5             # infusion_group_v3; absolute + normalized spectra, units, provenance
+  recordings.csv              # bounds, means, SD, coverage, power, processing, reasons
+  ramps.csv                   # reviewed means, accepted/expected counts, eligibility
+  units.csv, statistics.csv, skipped.csv
+  bins_recordings.csv, bins_units.csv, bins_groups.csv
+  spectral_baselines.csv       # frequency-specific PRE mean/SD/count/reason
+  Whole_cell/<region>/*.png, *.svg
+  LFP/<region>/*.png, *.svg
+  complete.json                # published last; absent on an interrupted export
+```
+
+Native traces are read from the selected intermediate on demand for previews and
+trace-figure exports, not stored again in group results. If a source changes after
+selection, reload/reanalyze before previewing it. Exported trace figures cover the
+full recording; an interactive shorter preview range is display-only.
+
+Group v3 adds these fields without reinterpreting absolute fields:
+
+```text
+records[]/signals/{vm,lfp}/spectrum/
+  psd, psd_zscore, baseline_window_mask, baseline_eligible
+  psd_baseline/{mean,sd,valid_windows,reason}       # frequency arrays
+  comparison_baseline/, interval_baseline/        # integrated-band references
+  pre/post_psd_zscore, pre/post_power_zscore
+  pre/post_comparison_power, coverage, windows, reason
+records[]/signals/{vm,lfp}/bins/
+  power_zscore, power_zscore_reason, baseline_power_sd
+groups[]/
+  psd_zscore, pre/post_psd_zscore, psd_zscore_contributing_units
+  power_zscore_statistics, comparison_power_statistics
+  units[]/power_zscore_pair, comparison_power_pair
+heatmaps/{recordings,groups}/                    # exact exported display grids
+  frequency_edges_hz, frequency_hz, time_s, psd   # PSD field here contains z-scores
+```
+
+Original intermediate schemas v1/v2/v3 are unchanged and remain readable.
+
+Neither missing PRE/POST ramps nor absent Vm in LFP-only sessions blocks this
+analysis. Cell metadata/regions must be available for selected signals. The new
+revision-selection check does not change the deferred source/cache matching bug.
+
+Validation of the group extensions (2026-09-17): **340 tests passed**, six existing
+warnings; compilation and launcher checks passed. Synthetic GUI previews and
+PNG/SVG exports were inspected under `.validation_infusion_group_extensions_views_01`.
+This validates calculations and interactions on synthetic data/test intermediates,
+not the scientific results of a real experimental group. Raw data, previous outputs,
+legacy runners and DLC workflows were not changed.
+
+## Calculations
+
+### Trim bad periods in infusion QC
+
+1. Open the combined QC and click **Edit exclusions (optional)**.
+2. Enter **Start** and **End** in absolute **WaveSurfer seconds**, or enable
+   **Show draggable cyan selection on Vm** (on **LFP** for no-patch recordings)
+   and drag the band/edges. Cyan is only
+   a selection; it does not exclude data until added and applied.
+3. Choose **Vm only** (default), **LFP only**, **Vm + LFP**, or **All aligned signals** and enter
+   a reason. Click **Add interval**. For loss of the cell, click a trace at the
+   loss time, then use **Exclude from cursor to recording end**. Disable the cyan
+   selector first to seek with a Vm trace click; playback also moves the cursor.
+4. Add multiple intervals as needed. Edit table values directly, or select a row,
+   change the fields and choose **Update selected**. **Remove**, **Undo**, and
+   **Reset all** are available. Full cell text is shown in tooltips.
+5. Click **Apply exclusions and recompute affected baselines**, inspect the gaps
+   and sample counts, then accept combined QC. Purple bands mean applied
+   exclusions on the affected panels. The optional grey overlay shows excluded
+   raw values, never values used for analysis. Video playback remains available,
+   with current exclusion status beside the infusion label.
+
+For LFP-only recordings, only **LFP only** (default) and **All aligned signals**
+are offered; unavailable Vm has no trace, mask, sample count or intrinsic values.
+
+All intervals are half-open `[start, end)` within `[0, number_of_WS_samples/fs)`.
+Overlaps are combined independently for each signal. There is no deletion,
+time compression, AVI cutting, frame renumbering, realignment, pulse removal, or
+interpolation across excluded periods. Native arrays, clocks and tracking stay
+unchanged. Analysis-ready values are NaN where unavailable; sample masks and
+counts accompany them. A displacement crossing an excluded period is unavailable
+even when no camera frame lies inside that period. Display lines are also broken
+across between-sample exclusions without deleting otherwise valid samples.
+
+**Vm only** leaves LFP, behavior and piezo normalization unchanged. **LFP only**
+excludes just LFP, leaving Vm, behavior and piezo normalization unchanged. **Vm + LFP**
+leaves behavior/piezo unchanged. **All aligned signals** also masks pupil,
+whisker, face and Harp piezo and recalculates their affected baselines using
+remaining finite samples before the **original first measured WS DO2 onset**:
+
+```python
+baseline_mean = np.mean(valid_pre_first_infusion_values)
+baseline_std = np.std(valid_pre_first_infusion_values, ddof=0)
+z_scores = (values - baseline_mean) / baseline_std
+```
+
+The same baseline normalizes post-infusion values. Excluding the first infusion
+does not move the baseline anchor to a later pulse. Fewer than two valid baseline
+samples or zero SD yields NaN z-scores and a warning; zero finite usable samples
+is also reported and requires explicit confirmation. Characterization, Optopatch,
+MSN resistance and the separate PRE/POST ramp results are unchanged. This update
+does not introduce continuous Vm/firing-rate property calculations.
+
+Closing new-session QC keeps applied exclusions and unapplied table edits in the
+current window's draft and pauses the queue. **Continue queue** restores them.
+Refinement that rebuilds tracking reapplies the saved WS intervals to the new
+values and requires renewed QC; unapplied table edits are also retained. Drafts
+are not saved until applied and accepted.
+
+For existing results, use **Save / reopen → Reopen**, select the cell/session,
+then **Edit exclusions** and **Apply**. Click **Review exclusions and save a NEW
+version** and select the output root. This saves the **whole mouse** in the next
+`run_NNN`, with all other cells/sessions retained and the prior file untouched.
+It does not rerun DLC or alignment or replace an in-progress mouse dataset.
+Closing this editor with unsaved changes asks whether to discard them.
+
+Implementation: `infusion_trimming.py` (validation/masks/baselines),
+`infusion_trim_editor.py` (table/selection), `InfusionQC` (plots/queue), and
+`infusion_saved_qc.py` (isolated versioned editor).
+
+### Characterization peak height and Optopatch typing
+
+The per-cell characterization `peak_height_mV` (default −15 mV) is passed to
+both F-I spike counting and AP-property detection. It does not change the
+independent ramp peak floor/dV/dt settings. Rest/sag and resistance keep their
+established selected-step / MSN-level definitions.
+
+Step rheobase is the lowest positive current with APs also present at the next
+25 pA level. An unconfirmed firing level is unavailable, never a fallback.
+At rheobase, all detected APs across repeated sweeps contribute equally to
+the mean amplitude and half-width when measurable. Amplitude is peak minus
+threshold voltage; half-width is the linearly interpolated width at threshold
+plus half amplitude. The threshold uses the existing smoothed 20 mV/ms convention.
+Incomplete/nonfinite neighborhoods or missing crossings retain explicit reasons
+and unavailable values, with separate amplitude/width counts. The resistance
+review shows the characterization summary; HDF5 saves per-AP measurements under
+`rheobase_AP_properties`, and intrinsic CSVs include means/counts. Older saved
+characterization remains unchanged until rerun. PRE/POST ramp rheobase is separate.
+
+Automatic Optopatch typing applies only to cells initially identified as `MSN`.
+Explicit D1/D2/CIN/FSI/other assignments are preserved. The reviewer confirms
+whether the recorded genotype is eligible positive, negative, or unknown;
+arbitrary '+' characters are not treated as sufficient genotype evidence.
+
+For each file separately, using its included sweeps and finite paired samples:
+
+```python
+light_on = optical_ttl_V > 1.0
+light_off = optical_ttl_V < 1.0  # exactly 1 V is excluded from both states
+delta_mV = mean(vm_mV[light_on]) - mean(vm_mV[light_off])
+candidate = "D2" if delta_mV > 5.0 else "D1"
+```
+
+The 5 mV threshold is editable. With a confirmed eligible positive genotype,
+all accepted valid files must agree; files are not pooled by duration. An
+accepted file without finite ON/OFF samples, missing data, or an unknown genotype
+makes the proposal unavailable. Negative genotype suggests `Undetermined MSN`.
+Conflicting files require manual resolution. Final type is always explicitly
+confirmed; overrides/unavailable evidence require a written reason. Missing
+data never silently becomes D1. A file with all sweeps excluded does not vote.
+Store per-file ON/OFF means/counts, delta, inclusion decisions, thresholds,
+genotype eligibility, proposed/final type and override reasons.
+
+Implementation: `infusion_intrinsic.characterization`, `classify_optopatch`,
+`confirm_optopatch`. GUI queues/input helpers are in `infusion_batch.py`;
+human-facing metadata/overview/type dialogs are in `infusion_reviews.py`.
+
+### MSN membrane resistance
+
+Applies to `MSN`, `D1`, `D2`, and `Undetermined MSN`.
+
+For each accepted complete sweep at −200, −175, −150, −125, −100, −75, −50 or
+−25 pA:
+
+```python
+baseline_mean_mV = mean(vm_mV[500_ms_before_injection])
+injection_mean_mV = mean(vm_mV[full_500_ms_injection])
+resistance_MOhm = 1000 * (injection_mean_mV - baseline_mean_mV) / current_step_pA
+```
+
+The measured plateau-minus-holding current identifies its nominal 25 pA step,
+with a ±5 pA assignment tolerance. The nominal level is the denominator; both the
+measured amplitude and assigned level are stored. Repeated sweeps are averaged
+**within each level first**, then those valid level means receive equal weight.
+Missing/rejected levels are reported; available levels are used; no valid levels
+means NaN. A pooled voltage/current fit or pooled sweep average is not substituted.
+Non-MSN cells retain the selected-step method (including −200 pA fallback when the
+requested step is absent). Resting Vm and sag retain their selected-step definitions.
+
+Implementation: `infusion_intrinsic.membrane_resistance` and
+`legacy_step_properties`. All new intrinsic calculations use the acquisition fs.
+
+### Ramp rheobase
+
+The first AP inside the selected ramp window is located using an AP peak
+neighborhood and the first qualifying dV/dt threshold sample. Defaults are
+20 mV/ms, a −15 mV peak floor, 10 mV prominence, 2 ms peak separation, and ±5 ms
+neighborhoods. Savitzky–Golay smoothing is 11 points/polyorder 3 at 20 kHz,
+approximately 0.55 ms at other rates. The saved voltage and current are the
+**original measured samples at the threshold**, not the smoothed values or AP peak.
+Native nA is converted to pA. Holding current is **not subtracted** from rheobase.
+
+Pre and post means are separate, and separate from step `Rheobase_pA`. Means use
+accepted valid sweeps; `valid_count` versus `expected_count=3` remains visible.
+No valid AP produces NaN and a reason, not a fabricated high rheobase. QC can reject
+sweeps or change their dV/dt threshold; artifacts still require human review.
+
+Implementation: `infusion_intrinsic.first_ap` and `ramp_rheobase`.
+
+### Alignment and z-scores
+
+WaveSurfer sample 0 is time 0 for its behavior sweep. Actual fs comes from the
+header. Channel 1 is Vm (mV), channel 2 is LFP (µV after unit-aware conversion),
+channel 3 is Harp DO3 synchronization (V), and channel 4 is syringe DO2 (V).
+All channel numbers here are human 1-based. Piezo is **not** a WaveSurfer channel.
+In LFP-only mode channel 1 may be disabled, absent, or acquired but unused; no Vm
+is stored or analyzed. Configured channel names (Cell/Vm, LFP, Harp/DO3,
+Syringe/DO2) and `IsAIChannelActive` map required signals to acquired rows, so
+disabling channel 1 does not shift LFP/TTL identities. The example's DAQ terminal
+IDs are **0, 2, 19, 17**, not 0/1/2/3; these hardware IDs/device names are retained
+in provenance, not confused with logical channel numbers. Unnamed full headers
+use the confirmed configured order; a reduced header must explicitly name its
+remaining signals. Each selected channel uses its own native units/calibration;
+ambiguous/missing inputs or incompatible TTL units stop processing. Duration and
+coverage use the common LFP/TTL sample count, never a dummy Vm array.
+
+DO3 rising/falling pulses must be complete, ordered and nonoverlapping. Match
+chronologically only after equal-count validation (at least three pairs). Fit
+`ws_s = slope * session_elapsed_s + offset` robustly from rising edges with a
+1 ms Huber scale. Both rising and falling residuals qualify each pair. Defaults:
+at least 80% accepted, at least three accepted pairs, residuals ≤5 ms per accepted
+pair, accepted-edge RMS ≤2 ms. Missing/extra/inconsistent pulses stop processing
+instead of guessing correspondence. Tolerances are editable and saved.
+
+Infusion onset/offset samples come from **measured WaveSurfer channel 4**.
+Transformed DO2 CSV edges are an independent check; a discrepancy above 5 ms
+requires an explicit QC acceptance note. Changing tolerances does not move the
+measured infusion events. No `sounds.csv` or synthetic auditory events are used.
+
+Camera-relative seconds are computed after subtracting the integer
+`camera_timestamp_ns` origin. Robust camera→PC and DO3 PC→WS transformations are
+composed. Native camera spacings and gaps remain irregular; there is no frame/FPS
+replacement grid. Gap detection uses only camera hardware timestamps, with
+intervals >1.5× the median flagged as potential missing acquisitions. Full decoded
+video, timestamp and tracking counts must match before analysis.
+
+Native Harp `harp_elapsed_s` and `voltage_v` are preserved. Harp elapsed time uses
+the established shared session zero through the DO3 transform. **Limitation:**
+DO3 CSV contains PC timestamps, not hardware Harp pulse timestamps; this is not
+an independent hardware Harp→WS calibration. Camera→PC residuals include PC jitter
+and transport latency. This uncertainty is stored and shown in QC.
+
+Video and piezo retain different sample counts. Their `ws_sample_position` is a
+floating-point correspondence, not resampled data. Samples outside WS coverage
+retain original/raw values but receive unavailable sample positions and z-scores.
+
+For pupil diameter, Whisker_1 displacement, face_2 displacement and Harp voltage:
+
+```python
+z_scores = (values - baseline_mean) / baseline_std
+```
+
+Both statistics come from finite, covered samples before the **first measured
+WS DO2 onset**, with population SD (`ddof=0`). They normalize the entire trace,
+including after infusion. Empty/constant baselines, pupil closure and movement
+across camera gaps remain unavailable/NaN as appropriate. Vm and LFP are always
+shown in physical units, never converted to behavior z-scores.
+
+Implementation: `infusion_alignment.align_clocks` / `build_aligned_session` and
+the shared `video_session.baseline_z`. `qc_video_result` is a display-only adapter;
+it never overwrites native stored timestamps.
+
+## Intermediate HDF5 structure
+
+Output: `<output>/Infusion_Intermediate/MTH146/run_001/MTH146_infusion.h5`.
+New datasets and reopened edits use `infusion_intermediate_v3`. V1 (no user
+exclusions) and v2 (patched sessions with exclusions) remain readable without
+changing their numerical values. A sibling `session_summary.csv` lists **all**
+sessions, recording type, optional raw cell ID, treatment/dose, region and
+intrinsic status. `intrinsic_summary.csv` contains only patched-cell sessions;
+it has headers but no rows for an all-LFP dataset. `complete.json` is published last.
+
+```text
+metadata/
+  schema_version, created_utc, mouse_information, parameters, source_files
+  mouse_information/recording_sheet_import/   # optional values + source/worksheet/Excel row
+  cell_reviews/<raw_cell_id>/        # includes rejected cells and written reasons
+  session_reviews/                  # pairing rows/status; no unfinished numerical drafts
+  revision_source/                  # reopened edit: prior file, cell/session, edit UTC
+cells/<raw_cell_id>/
+  metadata/                         # initial/final type, peak height, regions, QC decisions
+  characterization/recordings/<recording_id>/
+    source, kind, clock_at_run_start
+    sweeps/<sweep_id>/
+      sampling_rate_hz, vm_mV, current_pA, injection_window_s
+      acquisition_timestamp, window_source, provenance
+  optopatch/recordings/<recording_id>/sweeps/<sweep_id>/
+    sampling_rate_hz, vm_mV, optical_stimulation/voltage_V, provenance
+  optopatch/QC_decisions/
+  optopatch/classification/
+    initial_type, genotype, genotype_eligibility, delta_threshold_mV, ttl_threshold_V
+    per_recording/<recording_id>/    # ON/OFF means/counts, delta, validity, proposal
+    status, proposed_type, final_type, override, review_reason, human_confirmed
+  optopatch/skip_reason
+  intrinsic_properties/
+    characterization/
+      step_rheobase/Rheobase_pA, resting_Vm, sag, AP_properties, F_I_curve
+      parameters/peak_height_mV
+    membrane_resistance/
+      mean_MOhm, method, current_levels_pA, resistance_by_level_MOhm
+      valid_level_count, expected_level_count, missing_levels_pA
+      accepted_sweep_count, rejected_sweep_count, outside_range_sweep_count
+      per_sweep_results/<recording__sweep>/
+        current_level_pA, measured_step_pA, resistance_MOhm
+        baseline_samples, injection_samples, baseline_mean_mV, injection_mean_mV
+        accepted, exclusion_reason, QC_decision
+      QC_decisions
+    ramp_by_session/<session_id>/{pre,post}/
+      mean_pA, valid_count, expected_count, method
+  sessions/<acquisition_date_time>/
+    metadata/                       # recording_mode=vm_lfp, treatment, dose, date, region, source pairing
+    wavesurfer/
+      sampling_rate_hz, acquisition_timestamp, provenance
+      vm_mV, lfp_uV, do3_sync_V, do2_syringe_V
+    alignment/
+      parameters, clock_transforms, DO3_matches, DO2_validation
+      coverage/{video,piezo}, QC_status, limitation
+    video/cam0/
+      source_paths, source_identity, local_identity, recording_info
+      frames/{frame_index, camera_timestamp_ns, host_elapsed_s}
+      metrics/
+        frame_index, camera_timestamp_ns, host_elapsed_s
+        ws_time_s, ws_sample_position, in_ws_coverage
+        pupil_px, whisker_px, face_px, pupil_z, whisker_z, face_z
+        eye_closed, acquisition_gap_before, infusion_on
+      tracking/                     # numeric columns + DLC MultiIndex metadata
+      tracking_provenance, baseline_statistics, pupil_settings, gap_QC
+    piezo/
+      source                        # Harp PiezoTrace.csv
+      samples/
+        harp_elapsed_s, voltage_v, ws_time_s, ws_sample_position
+        in_ws_coverage, piezo_z, infusion_on
+      baseline_statistics, gap_QC
+    infusions/
+      measured_WS/{onset_samples, offset_samples, onset_s, offset_s, width_s}
+      original_DO2_CSV_events
+    qc_exclusions/                  # present after applying the trimmer, even after reset
+      intervals/                    # ordered {start_s, end_s, scope, reason} records
+      clock, bounds, duration_s, revision, applied_utc, review_status
+    analysis_data/                  # analysis-ready, native-sized; NaN for excluded values
+      wavesurfer/{vm_mV, lfp_uV}
+      video_metrics/                # aligned frame DataFrame, masked px/z, clocks retained
+      piezo_samples/                # native Harp DataFrame, masked voltage/z, clocks retained
+      included_masks/{vm, lfp, pupil, whisker, face, piezo}
+      sample_counts/<signal>/       # total, included, user_excluded, outside_ws, finite_usable
+      baseline_statistics/{pupil, whisker, face, piezo}
+      warnings
+    ramps/{pre,post}/
+      mean_pA, valid_count, expected_count, method
+      sweeps/<recording__sweep>/
+        sampling_rate_hz, vm_mV, current_pA, injection_window_s, provenance
+        threshold_sample, threshold_time_s, threshold_vm_mV, rheobase_pA
+        peak_sample, peak_vm_mV, dvdt_threshold_mV_ms, smoothing_samples
+        accepted, exclusion_reason, QC_decision
+lfp_sessions/<session_id>/           # same mouse, but NOT attached to a cell
+  metadata/
+    recording_mode=lfp_only, intrinsic_status=not_applicable_no_patch
+    lfp_region, treatment, dose_mg_kg, recording_date, source_recording_id
+    source_pairing                  # no biological raw_cell_id; source filename retained
+  wavesurfer/
+    recording_mode=lfp_only, sampling_rate_hz, acquisition_timestamp
+    lfp_uV, do3_sync_V, do2_syringe_V  # no vm_mV
+    provenance/channel_map/         # configured channel/name, terminal/device, active row, units/scale/factor
+  alignment/, video/cam0/, piezo/, infusions/  # same native/WS-aligned structure as above
+  qc_exclusions/                    # optional; scopes lfp or all
+  analysis_data/                    # optional; present after applying exclusions
+    wavesurfer/lfp_uV
+    video_metrics/, piezo_samples/, baseline_statistics/, warnings
+    included_masks/{lfp, pupil, whisker, face, piezo}
+    sample_counts/<available_signal>/
+  # No characterization, Optopatch, ramps, intrinsic_properties or fake cell type.
+```
+
+Numeric arrays use HDF5 compression; integer camera nanoseconds stay int64.
+DataFrame groups also contain their original `index`; column names/types are
+described in attributes. DLC values are numeric `column_NNN` arrays with explicit
+three-level column metadata, not pickles. Videos are referenced, not embedded.
+
+Raw/untrimmed fields (`wavesurfer`, `video/cam0/metrics`, `piezo/samples`) remain
+available for provenance, not exclusion-aware analysis. Read with the new loader
+and use **`analysis_view`** for downstream calculations:
+
+```python
+from sippylab_analysis.infusion_dataset import load_dataset, iter_sessions
+from sippylab_analysis.infusion_trimming import analysis_view
+
+dataset = load_dataset(path)
+for raw_cell_id, session_id, session in iter_sessions(dataset):
+    # raw_cell_id is None for an unpatched LFP session, never a made-up cell number.
+    usable = analysis_view(session)  # v1/v2/v3-compatible; uses reviewed masks
+    lfp_uV = usable['wavesurfer']['lfp_uV']
+    if 'vm_mV' in usable['wavesurfer']:
+        vm_mV = usable['wavesurfer']['vm_mV']  # patched sessions only
+    piezo = usable['piezo_samples']
+    metrics = usable['video_metrics']
+```
+
+`included_masks` encode coverage and user exclusions (including crossing
+displacements), not all signal-level validity. Existing blink/invalid-tracking
+NaNs remain NaN; use finite values for statistics. The loader/save validator checks
+review state, masks, native clocks, masked values, counts and baseline provenance.
+Do not load this schema through the older intermediate-format reader.
+
+The earlier review/classification fields were additive to v1. Trimming is the
+v2 change; independent no-patch LFP sessions are the v3 change. Untouched legacy
+sessions keep their original numerical results. The
+previous intermediate format remains a separate pipeline.
+
+## Verification performed
+
+Power z-score controls and trace viewers (2026-09-21): 313 distinct tests passed
+against an isolated copy of the staged infusion code and shared dependencies;
+four environment/example-dependent checks skipped. Compilation/import/launcher
+checks passed. Seven-tab GUI screenshots and 27 exported PNG/SVG figure pairs
+were reviewed. Tests cover baseline coverage/constant references, per-frequency
+and band normalization, independent ranges, display binning, unit weighting,
+settings persistence and native ramp/AP-removal previews. The existing AP removal
+algorithm is reused unchanged. Validation outputs remain local and ignored.
+
+Optional ramps and group analysis (2026-09-16): **306 tests passed**, six existing
+warnings; compilation and launcher/CLI checks passed. Synthetic tests cover all ramp
+combinations, full no-ramp acceptance/save/reopen, known Vm shifts, 2/8 Hz PSD and
+physical power units, native rates, exclusions, variable pulses, cell/mouse
+weighting, duplicate revisions, cancellation and Qt background load/analyze/save.
+Rendered synthetic previews are in `.validation_infusion_group_views_02`. Real
+saved group intermediates were not supplied in the example directory; validate
+your selection with the GUI before interpreting experimental group results.
+
+DLC iteration-safety update (2026-09-16): **272 tests passed**, six existing
+warnings. Failure/cancellation tests preserve prior iterations/live config;
+partial runs are skipped on retry. Actual DLC YAML/label merging was checked in
+a fresh subprocess with synthetic model operations. Real 594-row label merging
+was verified using workspace-only copies; source labels/config stayed unchanged.
+No real model training was launched. The next confirmed real run selects 28.
+
+No-patch LFP recording update (2026-09-16): **238 tests passed**, with the same six
+existing warnings. The 36 new tests cover inactive/absent/unused Vm inputs,
+recorded names versus nonsequential DAQ terminals, units/calibration, missing-input
+errors, native alignment without Vm, LFP/all exclusions, empty-cell and mixed
+datasets, v1/v2 compatibility, versioned edits, GUI pairing/queue pause-resume,
+and adding either recording type without resetting existing work. Compilation
+and launcher checks passed. Synthetic Qt previews were inspected under
+`.validation_infusion_lfp_views_01`.
+
+The real `MTH146_4_0042.h5` header/calibration was checked read-only: logical
+Cell/LFP/Harp/Syringe map to terminals 0/2/19/17. Disabled/absent-Vm acquisition
+files were tested synthetically; no real no-patch recording was supplied for
+validation. No experimental datasets or sources were changed, and no DLC
+inference, label extraction or training was launched.
+
+LFP-only scope update (2026-09-16): **202 tests passed**, with six existing
+warnings. Tests cover keeping Vm/behavior/piezo unchanged, LFP-only QC shading,
+dropdown restoration, and HDF5 round-trip of the saved scope.
+
+Trimming update (2026-09-15): **199 tests passed**, with six existing library/
+version/deprecation warnings. Compilation and `run_gui.py --check-launcher`
+passed. Synthetic tests cover native-time interval masks,
+all scopes, overlap/boundaries/tail, baseline loss/constant SD, crossing-frame
+displacements, undo/reset, draft pause/resume, refinement reapplication,
+publication guards and isolated v1→v2 whole-mouse versioned saves. Read-only
+`tests/infusion_trimming_smoke.py` verified the full 72,008-frame existing Cocaine
+tracking and rendered `.validation_infusion_trim_views_01`. Demonstration
+exclusions in those PNGs are **not scientific QC decisions**; no numerical
+experimental dataset was saved, and no DLC job or source modification occurred.
+
+Multi-cell update (2026-09-15): 175 tests passed in `ephys_behavior_analysis`
+(six existing-library/version/deprecation warnings); compilation and
+`run_gui.py --check-launcher` passed. New coverage includes shuffled/duplicate/
+overlapping selections, screenshot metadata regression, rejection/pause/retry,
+late cancellation results, explicit pairing/LFP validation, separate ramp and
+alignment queues, two-cell HDF5 save/reopen, Optopatch edge cases, and per-cell
+peak-height independence. The older preview test now waits for its visible
+dialog instead of assuming a fixed 100 ms opening time; old runners are unchanged.
+
+`tests/infusion_batch_smoke.py` reads the MTH146 workbook and cell-3/cell-4 files
+without writing sources or accepting QC. Reviewed screenshots of the row import,
+cell roster/continuous trace/resistance, Optopatch review, and pairing table are
+in `.validation_infusion_batch_views_04`. No DLC inference/refinement/training
+was run for this update. Actual review/acceptance of the experimental cells
+remains a human decision.
+
+Synthetic tests cover level weighting/rejections, full 500 ms windows, varying
+sample rates, threshold-sample current, pulse mismatch failures, Huber fitting,
+WS coverage, pre-infusion baselines, HDF5 round-trip/native dtypes, versioning,
+QC acceptance guards, and the seven-panel Qt layout/playheads.
+
+Real examples were read without changing acquisitions, labels or models:
+
+| Example | MSN resistance | Pre ramp | Post ramp | DO3 accepted-edge RMS |
+|---|---:|---:|---:|---:|
+| MTH146 raw cell 3, Saline | 107.567 MΩ (8/8 levels) | 400.527 pA (3/3) | 337.501 pA (3/3) | 0.561 ms (38/38 pairs) |
+| MTH146 raw cell 4, Cocaine10 | 49.097 MΩ (8/8 levels) | 520.460 pA (2/3) | 506.535 pA (3/3) | 0.879 ms (37/37 pairs) |
+
+These are automatic candidates, **not human-approved intrinsic results**.
+Cell-4 pre sweep 0039 has maximum ramp dV/dt about 7.16 mV/ms; no qualifying AP
+at the default 20 mV/ms, so it is unavailable. Post-ramp waveforms still need human
+artifact review. Both example DO2 checks are below 1 ms.
+
+The full Cocaine cam0 AVI decoded 72,008 frames, matching timestamps and existing
+cleaned DLC output. Hardware camera-gap estimate was zero, despite 72,004 camera
+pulses; those pulse-count differences do not identify dropped frames. Native piezo
+has three timing gaps. Seven-panel real QC and resistance QC were rendered under
+`.validation_infusion_real/`. No new inference, label extraction or training ran.
+
+Full suite: 129 tests passed (five pre-existing deprecation warnings).
+
+Use `python -m pytest` for tests and
+`python tests/infusion_example_smoke.py --render-qc` for the explicit read-only
+example check. Run within the activated
+analysis environment. The smoke script sets up the same Windows native-library
+initialization as the launcher. GUI-driven human choices, actual refinement and
+fresh full-recording inference remain interactive workflows, not automatically
+approved by these tests.

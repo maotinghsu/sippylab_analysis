@@ -1,0 +1,730 @@
+"""Infusion group calculations, independent of both legacy analysis runners.
+
+Every recording is analyzed on its saved WaveSurfer clock. QC gaps remain gaps.
+Only compact summaries/spectra are retained between files; raw inputs are read-only.
+"""
+from collections import defaultdict
+from dataclasses import asdict, dataclass
+from pathlib import Path
+import re
+
+import h5py
+import numpy as np
+from scipy.signal import periodogram
+from scipy.integrate import trapezoid
+from scipy.stats import wilcoxon
+
+from .ephys_processing import remove_aps_and_interpolate
+from .infusion_dataset import SUPPORTED_SCHEMAS, _read_node, load_dataset, get_session, session_ramp
+from .infusion_group_traces import finite_runs, filter_lfp, check_source, sample_ceiling
+from .infusion_trimming import analysis_view
+from .video_storage import check_cancel
+from .infusion_group_spectral import add_normalization
+
+
+@dataclass(frozen=True)
+class GroupParameters:
+    pre_start_s: float = -60.
+    pre_end_s: float = 0.
+    post_start_s: float = 0.
+    post_end_s: float = 60.
+    min_coverage: float = .8
+    spectral_window_s: float = 2.
+    spectral_step_s: float = .5
+    lfp_filter_enabled: bool = True
+    lfp_low_hz: float = 1.
+    lfp_high_hz: float = 50.
+    ramp_require_three: bool = False
+    bin_power_low_hz: float = 1.
+    bin_power_high_hz: float = 10.
+    interval_s: float = 10.
+    sd_pre_start_s: float = -60.
+    sd_pre_end_s: float = 0.
+    sd_post_start_s: float = 0.
+    sd_post_end_s: float = 60.
+    vm_frequency_low_hz: float = 1.
+    vm_frequency_high_hz: float = 10.
+    lfp_frequency_low_hz: float = 1.
+    lfp_frequency_high_hz: float = 10.
+    comparison_power_low_hz: float = 1.
+    comparison_power_high_hz: float = 4.
+
+    def validate(self):
+        if not np.isfinite(list(asdict(self).values())).all():
+            raise ValueError("Analysis parameters must be finite")
+        if not self.pre_start_s < self.pre_end_s <= 0:
+            raise ValueError("PRE offsets must increase and end at/before first infusion onset")
+        if not 0 <= self.post_start_s < self.post_end_s:
+            raise ValueError("POST offsets must increase and begin at/after final infusion offset")
+        if not 0 < self.min_coverage <= 1:
+            raise ValueError("Minimum coverage must be between 0 and 100%")
+        if not 0 < self.spectral_step_s <= self.spectral_window_s:
+            raise ValueError("Spectral timing requires 0 < step <= window duration")
+        if not 0 < self.lfp_low_hz < self.lfp_high_hz:
+            raise ValueError("LFP cutoffs require 0 < low < high")
+        if not 0 < self.bin_power_low_hz < self.bin_power_high_hz:
+            raise ValueError("Interval power band requires 0 < low < high")
+        if self.interval_s <= 0:
+            raise ValueError("Interval duration must be positive")
+        for prefix in ("vm_frequency", "lfp_frequency", "comparison_power"):
+            if not 0 < getattr(self, prefix+"_low_hz") < getattr(self, prefix+"_high_hz"):
+                raise ValueError(f"{prefix} requires 0 < low < high")
+        if not self.sd_pre_start_s < self.sd_pre_end_s <= 0:
+            raise ValueError("SD PRE offsets must increase and end at/before first infusion onset")
+        if not 0 <= self.sd_post_start_s < self.sd_post_end_s:
+            raise ValueError("SD POST offsets must increase and begin at/after final infusion offset")
+
+    @property
+    def overlap_fraction(self):
+        return 1 - self.spectral_step_s / self.spectral_window_s
+
+    def frequency_grid(self, signal="vm"):
+        """Native-sized bins plus interpolated band endpoints when necessary."""
+        width = self.spectral_window_s
+        low, high = getattr(self, signal+"_frequency_low_hz"), getattr(self, signal+"_frequency_high_hz")
+        bins = np.arange(np.ceil(low*width), np.floor(high*width)+1) / width
+        return np.unique(np.r_[low, bins, high])
+
+    def bin_frequency_grid(self):
+        low, high, width = self.bin_power_low_hz, self.bin_power_high_hz, self.spectral_window_s
+        bins = np.arange(np.ceil(low*width), np.floor(high*width)+1)/width
+        return np.unique(np.r_[low, bins, high])
+
+
+def discover_datasets(folder):
+    """Discover supported infusion files only; never follow raw video inputs."""
+    found = []
+    for path in sorted(Path(folder).rglob("*.h5")):
+        if ".partial." in path.name:
+            continue
+        try:
+            with h5py.File(path, "r") as handle:
+                if handle.attrs.get("schema_version") in SUPPORTED_SCHEMAS:
+                    found.append(str(path.resolve()))
+        except OSError:
+            continue
+    return found
+
+
+def recording_key(row):
+    """Logical acquisition identity for version conflicts, not cache allocation."""
+    return (row["mouse_id"], row["recording_date"], row["source_recording_id"])
+
+
+def read_catalog(paths, log=lambda message: None, cancel=lambda: False):
+    """Read small metadata nodes only; loading the table does not read traces."""
+    rows = []
+    for path in dict.fromkeys(str(Path(p).resolve()) for p in paths):
+        check_cancel(cancel)
+        log(f"Reading intermediate metadata: {path}")
+        with h5py.File(path, "r") as handle:
+            version = handle.attrs.get("schema_version")
+            if version not in SUPPORTED_SCHEMAS:
+                raise ValueError(f"Not a supported infusion intermediate: {path}")
+            meta = _read_node(handle["metadata"])
+            if meta["schema_version"] != version:
+                raise ValueError(f"Inconsistent dataset schema: {path}")
+            owners = [(raw, cell["sessions"], _read_node(cell["metadata"]))
+                      for raw, cell in handle["cells"].items()]
+            if "lfp_sessions" in handle:
+                owners.append((None, handle["lfp_sessions"], {}))
+            for raw, sessions, cell in owners:
+                for session_id, session in sessions.items():
+                    info = _read_node(session["metadata"])
+                    pairing = info.get("source_pairing", {})
+                    date = str(info.get("recording_date", ""))
+                    if not date and re.match(r"\d{4}-\d{2}-\d{2}", session_id):
+                        date = session_id[:10]
+                    source = info.get("source_recording_id") or Path(str(pairing.get("wavesurfer", "")).replace("\\", "/")).stem or session_id
+                    region = cell.get("brain_regions", {})
+                    row = dict(path=path, file_size=Path(path).stat().st_size,
+                        file_mtime_ns=Path(path).stat().st_mtime_ns, schema=version,
+                        mouse_id=str(meta["mouse_information"]["mouse_id"]), raw_cell_id=raw,
+                        session_id=session_id, recording_date=date, source_recording_id=source,
+                        recording_mode="lfp_only" if raw is None else "vm_lfp",
+                        treatment=str(info["treatment"]), dose_mg_kg=format(float(info["dose_mg_kg"]), "g"),
+                        cell_type=str(cell.get("cell_type", "")),
+                        vm_region=str(region.get("whole_cell") or ""),
+                        lfp_region=str(info.get("lfp_region") or region.get("lfp") or ""))
+                    for name in ("vm_region", "lfp_region"):
+                        if row[name].upper() == "RSP":
+                            row[name] = "RSC"
+                    for period in ("pre", "post"):
+                        ramp = session.get(f"ramps/{period}")
+                        row[f"ramp_{period}"] = ("not_applicable" if raw is None else "not_recorded" if ramp is None
+                            else _read_node(ramp["status"]) if "status" in ramp else "recorded")
+                    row["include_vm"] = raw is not None
+                    row["include_lfp"] = True
+                    row["include_ramp"] = raw is not None and any(row["ramp_"+p] == "recorded" for p in ("pre", "post"))
+                    if not np.isfinite(float(row["dose_mg_kg"])) or float(row["dose_mg_kg"]) < 0:
+                        raise ValueError(f"Invalid treatment dose in {path}: {session_id}")
+                    rows.append(row)
+    counts = defaultdict(int)
+    for row in rows:
+        counts[recording_key(row)] += 1
+    for row in rows:
+        row["version_conflict"] = counts[recording_key(row)] > 1
+        if row["version_conflict"]:
+            row["include_vm"] = row["include_lfp"] = row["include_ramp"] = False
+    return rows
+
+
+def validate_selection(rows):
+    selected = [r for r in rows if any(r.get("include_"+s) for s in ("vm", "lfp", "ramp"))]
+    if not selected:
+        raise ValueError("Select at least one recording/signal")
+    seen = set()
+    for row in selected:
+        key = recording_key(row)
+        if key in seen:
+            raise ValueError(f"Select only one saved version of {row['mouse_id']} / {row['source_recording_id']}")
+        seen.add(key)
+        if not row["recording_date"]:
+            raise ValueError(f"Missing acquisition date for {row['session_id']}; update the source metadata before grouping cells")
+        for signal in ("vm", "lfp"):
+            if row.get("include_" + signal) and not row[signal + "_region"]:
+                raise ValueError(f"Missing {signal.upper()} brain region for {row['session_id']}")
+        if row.get("include_vm") or row.get("include_ramp"):
+            if row["raw_cell_id"] is None or not row["cell_type"] or not row["vm_region"]:
+                raise ValueError("Vm/ramp grouping requires a patched cell, reviewed cell type and Whole-cell region")
+    return selected
+
+
+def subthreshold_vm(values, fs, cell_type, cancel=lambda: False, return_peaks=False):
+    """Apply the established AP remover separately to each valid native segment."""
+    if fs < 500:
+        raise ValueError("Cell-type-aware AP removal requires sampling rate >=500 Hz")
+    clean = np.full(len(values), np.nan)
+    peaks = []
+    for start, stop in finite_runs(values):
+        check_cancel(cancel)
+        if stop - start >= 3:
+            try:
+                removed, detected, _, _ = remove_aps_and_interpolate(values[start:stop], fs, cell_type)
+                clean[start:stop] = removed
+                peaks.extend(start+int(p) for p in detected)
+            except ValueError as error:
+                raise ValueError(f"AP removal failed in valid segment {start/fs:g}..{stop/fs:g} s: {error}") from error
+    return (clean, np.unique(peaks).astype(np.int64)) if return_peaks else clean
+
+
+def window_summary(values, fs, bounds, min_coverage):
+    start, stop = bounds
+    lo, hi = max(0, sample_ceiling(start, fs)), min(len(values), sample_ceiling(stop, fs))
+    samples = values[lo:max(lo, hi)]
+    finite = samples[np.isfinite(samples)]
+    count = len(finite)
+    coverage = min(1., count / ((stop-start)*fs))
+    eligible = count > 0 and coverage + 1e-12 >= min_coverage
+    return dict(start_s=float(start), end_s=float(stop), valid_samples=count,
+                valid_duration_s=count/fs, coverage=coverage,
+                mean=float(np.mean(finite)) if eligible else np.nan,
+                sd=float(np.std(finite, ddof=0)) if eligible else np.nan,
+                reason="" if eligible else "Insufficient valid window coverage")
+
+
+def spectral_window_summary(spectrum, fs, onset, bounds, parameters, band=False):
+    """Average complete windows inside arbitrary bounds, including absent coverage."""
+    start, stop = bounds
+    half, step = spectrum["effective_window_s"]/2, parameters.spectral_step_s
+    times = spectrum["time_s"]
+    first = int(np.ceil((start-onset+half)/step-1e-9))
+    last = int(np.floor((stop-onset-half)/step+1e-9))
+    expected = max(0, last-first+1)
+    sample_starts = np.rint((onset+times-half)*fs)
+    selected = ((times >= first*step-1e-9) & (times <= last*step+1e-9)
+                & (sample_starts/fs >= start-1e-9)
+                & ((sample_starts+round(2*half*fs))/fs <= stop+1e-9))
+    psd = spectrum["bin_psd" if band else "psd"]
+    frequency = spectrum["bin_frequency_hz" if band else "frequency_hz"]
+    valid = selected & np.isfinite(psd).all(axis=0)
+    count = int(valid.sum())
+    coverage = count/expected if expected else 0.
+    reason = spectrum.get("bin_power_reason", "") if band else ""
+    if not count or coverage+1e-12 < parameters.min_coverage:
+        reason = reason or "Insufficient complete spectral windows"
+    mean = np.mean(psd[:, valid], axis=1) if not reason else np.full(len(frequency), np.nan)
+    return dict(psd=mean, power=float(trapezoid(mean, frequency)) if not reason else np.nan,
+                spectral_windows=count, spectral_coverage=coverage, spectral_reason=reason)
+
+
+def spectral_series(values, fs, onset, intervals, bounds, parameters, cancel=lambda: False, signal="vm"):
+    """Sliding modified periodograms; PRE/POST averages are Welch-style PSDs.
+
+    Integer hop indices relative to infusion onset keep fractional-second grids
+    identical across recordings. Never pad or bridge invalid samples.
+    """
+    parameters.validate()
+    if not np.isfinite(fs) or fs/2 <= getattr(parameters, signal+"_frequency_high_hz"):
+        raise ValueError("Spectral frequency range must be below Nyquist")
+    width = parameters.spectral_window_s
+    step = parameters.spectral_step_s
+    count = round(width*fs)
+    if count < 2 or step*fs < 1:
+        raise ValueError("Spectral window needs at least two samples and step at least one sample")
+    half = count/fs/2
+    def grid_indices(start, stop):
+        first = int(np.ceil((start-onset+half)/step - 1e-9))
+        last = int(np.floor((stop-onset-half)/step + 1e-9))
+        return np.arange(first, last+1, dtype=np.int64)
+    indices = grid_indices(0, len(values)/fs)
+    times = indices*step
+    frequencies = parameters.frequency_grid(signal)
+    low, high = parameters.comparison_power_low_hz, parameters.comparison_power_high_hz
+    comparison_frequencies = np.unique(np.r_[low, np.arange(np.ceil(low*width), np.floor(high*width)+1)/width, high])
+    comparison_psd = np.full((len(comparison_frequencies), len(times)), np.nan)
+    psd = np.full((len(frequencies), len(times)), np.nan)
+    bin_reason = "" if parameters.bin_power_high_hz < fs/2 else "Interval power band must be below Nyquist"
+    bin_frequencies = (parameters.bin_frequency_grid() if not bin_reason
+                       else np.array([parameters.bin_power_low_hz, parameters.bin_power_high_hz]))
+    bin_psd = np.full((len(bin_frequencies), len(times)), np.nan)
+    for i, relative in enumerate(times):
+        check_cancel(cancel)
+        start = round((onset+relative-half)*fs)
+        segment = values[start:start+count] if start >= 0 else []
+        if len(segment) != count or not np.isfinite(segment).all():
+            continue
+        frequency, power = periodogram(segment, fs=fs, window="hann", detrend="constant", scaling="density")
+        psd[:, i] = np.interp(frequencies, frequency, power)
+        if not bin_reason:
+            bin_psd[:, i] = np.interp(bin_frequencies, frequency, power)
+        if high < fs/2:
+            comparison_psd[:, i] = np.interp(comparison_frequencies, frequency, power)
+    infusion = np.zeros(len(times), dtype=float)
+    for start, stop in intervals:
+        infusion[(times >= start-onset) & (times < stop-onset)] = 1.
+    result = dict(frequency_hz=frequencies, time_s=times, psd=psd, infusion_fraction=infusion,
+                  bin_frequency_hz=bin_frequencies, bin_psd=bin_psd, bin_power_reason=bin_reason,
+                  window_s=width, step_s=step, overlap_fraction=parameters.overlap_fraction,
+                  native_frequency_spacing_hz=fs/count, effective_window_s=count/fs,
+                  comparison_frequency_hz=comparison_frequencies, comparison_psd=comparison_psd,
+                  comparison_power_low_hz=low, comparison_power_high_hz=high,
+                  method="Hann modified periodogram; constant detrend; density; mean of eligible windows (Welch-style)")
+    for period, (start, stop) in bounds.items():
+        result.update({period+"_"+key: value for key, value in
+                       spectral_window_summary(result, fs, onset, (start, stop), parameters).items()})
+    add_normalization(result, bounds, onset, fs, parameters)
+    return result
+
+
+def interval_bins(values, fs, onset, intervals, spectrum, parameters, raw_vm=None, peaks=None, cancel=lambda: False):
+    """Native-sample means/rates and Welch-style band power on a fixed onset grid."""
+    duration = parameters.interval_s
+    if duration*fs < 1:
+        raise ValueError("Interval duration must include at least one native sample")
+    edges = np.arange(int(np.floor(-onset/duration+1e-9)), int(np.ceil((len(values)/fs-onset)/duration-1e-9))+1)*duration
+    starts, ends = edges[:-1], edges[1:]
+    result = dict(start_s=starts, end_s=ends, time_s=starts+duration/2, interval_s=duration,
+                  power_low_hz=parameters.bin_power_low_hz, power_high_hz=parameters.bin_power_high_hz)
+    fields = ("mean", "power", "coverage", "valid_duration_s", "spectral_coverage", "spectral_windows", "infusion_fraction")
+    if raw_vm is not None:
+        fields += ("firing_rate", "spike_count", "vm_valid_duration_s", "firing_rate_coverage")
+    for name in fields:
+        result[name] = np.full(len(starts), np.nan)
+    for name in ("mean_reason", "power_reason") + (("firing_rate_reason",) if raw_vm is not None else ()):
+        result[name] = []
+    peak_samples = np.unique(np.asarray(peaks if peaks is not None else [], dtype=np.int64))
+    for i, relative in enumerate(starts):
+        check_cancel(cancel)
+        start, stop = onset+relative, onset+ends[i]
+        summary = window_summary(values, fs, (start, stop), parameters.min_coverage)
+        for name in ("mean", "coverage", "valid_duration_s"):
+            result[name][i] = summary[name]
+        result["mean_reason"].append(summary["reason"])
+        power = spectral_window_summary(spectrum, fs, onset, (start, stop), parameters, band=True)
+        reason = power["spectral_reason"] or summary["reason"]
+        if not reason:
+            result["power"][i] = power["power"]
+        result["spectral_windows"][i], result["spectral_coverage"][i] = power["spectral_windows"], power["spectral_coverage"]
+        result["power_reason"].append(reason)
+        result["infusion_fraction"][i] = sum(max(0., min(stop, b)-max(start, a)) for a, b in intervals)/duration
+        if raw_vm is not None:
+            raw = window_summary(raw_vm, fs, (start, stop), parameters.min_coverage)
+            # Assign by integer sample bounds, as with the half-open means.
+            lo, hi = sample_ceiling(start, fs), sample_ceiling(stop, fs)
+            count = int(np.count_nonzero((peak_samples >= lo) & (peak_samples < hi)))
+            result["spike_count"][i] = count
+            result["vm_valid_duration_s"][i] = raw["valid_duration_s"]
+            result["firing_rate_coverage"][i] = raw["coverage"]
+            result["firing_rate_reason"].append(raw["reason"])
+            if not raw["reason"]:
+                result["firing_rate"][i] = count/raw["valid_duration_s"]
+    baseline_bounds = (onset+parameters.pre_start_s, onset+parameters.pre_end_s)
+    baseline = window_summary(values, fs, baseline_bounds, parameters.min_coverage)
+    result.update({"baseline_"+k: v for k, v in baseline.items() if k != "sd"})
+    result["baseline_mean_reason"] = baseline["reason"]
+    power = spectral_window_summary(spectrum, fs, onset, baseline_bounds, parameters, band=True)
+    result.update({"baseline_"+k: v for k, v in power.items() if k != "psd"})
+    result["baseline_power_reason"] = power["spectral_reason"] or baseline["reason"]
+    if result["baseline_power_reason"]:
+        result["baseline_power"] = np.nan
+    metrics = ["mean", "power"]
+    if raw_vm is not None:
+        raw = window_summary(raw_vm, fs, baseline_bounds, parameters.min_coverage)
+        lo, hi = (sample_ceiling(t, fs) for t in baseline_bounds)
+        count = int(np.count_nonzero((peak_samples >= lo) & (peak_samples < hi)))
+        result.update(baseline_spike_count=count, baseline_vm_valid_duration_s=raw["valid_duration_s"],
+                      baseline_firing_rate_coverage=raw["coverage"], baseline_firing_rate_reason=raw["reason"],
+                      baseline_firing_rate=count/raw["valid_duration_s"] if not raw["reason"] else np.nan)
+        metrics.append("firing_rate")
+    for metric in metrics:
+        result[metric+"_delta"] = result[metric]-result["baseline_"+metric]
+        result[metric+"_delta_reason"] = ["Baseline: "+result["baseline_"+metric+"_reason"]
+            if result["baseline_"+metric+"_reason"] else reason for reason in result[metric+"_reason"]]
+    reference = spectrum["interval_baseline"]
+    result.update(baseline_power_sd=float(reference["sd"]), baseline_power_zscore_reason=reference["reason"],
+                  baseline_power_zscore_windows=int(reference["valid_windows"]))
+    result["power_zscore"] = ((result["power"]-float(reference["mean"]))/float(reference["sd"])
+        if not reference["reason"] and not result["baseline_power_reason"] else np.full(len(starts), np.nan))
+    result["power_zscore_reason"] = [reference["reason"] or result["baseline_power_reason"] or r for r in result["power_reason"]]
+    return result
+
+
+# Backward-compatible entry point; duration now comes from GroupParameters.
+ten_second_bins = interval_bins
+
+
+def ramp_summary(session, parameters):
+    """Read human-reviewed ramp means; never substitute step rheobase."""
+    periods = {}
+    for period in ("pre", "post"):
+        saved = session_ramp(session, period)
+        mean = float(saved.get("mean_pA", np.nan))
+        count, expected = int(saved.get("valid_count", 0)), int(saved.get("expected_count", 0))
+        reason = ""
+        if saved["status"] != "recorded":
+            reason = "Ramp not recorded"
+        elif not np.isfinite(mean) or count < 1:
+            reason = "No accepted finite ramp mean"
+        elif parameters.ramp_require_three and (count != 3 or expected != 3):
+            reason = "Requires three accepted sweeps per side"
+        periods[period] = dict(mean_pA=mean, valid_count=count, expected_count=expected,
+                               status=saved["status"], method=saved.get("method", ""),
+                               eligible=not reason, reason=reason)
+    eligible = all(p["eligible"] for p in periods.values())
+    return dict(periods=periods, pair=np.array([periods[p]["mean_pA"] for p in ("pre", "post")])
+                if eligible else np.full(2, np.nan), require_three=parameters.ramp_require_three,
+                reason="; ".join(p.upper()+": "+d["reason"] for p, d in periods.items() if d["reason"]))
+
+
+def infusion_bounds(session, parameters):
+    """Half-open comparison bounds on the uncompressed WaveSurfer clock."""
+    events = session["infusions"]["measured_WS"]
+    starts, stops = np.asarray(events["onset_s"], float), np.asarray(events["offset_s"], float)
+    if not len(starts) or len(starts) != len(stops) or not np.isfinite(np.r_[starts, stops]).all() or np.any(stops <= starts):
+        raise ValueError("Pre/post analysis requires complete measured WaveSurfer infusion intervals")
+    if np.any(starts[1:] < stops[:-1]):
+        raise ValueError("Measured infusion intervals overlap or are not ordered")
+    onset, offset = float(starts[0]), float(stops[-1])
+    bounds = dict(pre=(onset+parameters.pre_start_s, onset+parameters.pre_end_s),
+                  post=(offset+parameters.post_start_s, offset+parameters.post_end_s))
+    return starts, stops, bounds
+
+
+def analyze_recording(session, row, parameters, cancel=lambda: False):
+    parameters.validate()
+    result = dict(metadata=dict(row), infusion_intervals_s=np.empty((0, 2)),
+                  qc_exclusions=session.get("qc_exclusions", {}), signals={}, issues=[])
+    if row.get("include_ramp") and row["raw_cell_id"] is not None:
+        result["ramp"] = ramp_summary(session, parameters)
+    if not any(row.get("include_"+s) for s in ("vm", "lfp")):
+        return result
+    try:
+        starts, stops, bounds = infusion_bounds(session, parameters)
+    except ValueError as error:
+        if "ramp" not in result:
+            raise
+        result["issues"].append(dict(signal="continuous", reason=str(error)))
+        return result
+    onset = float(starts[0])
+    sd_bounds = dict(pre=(onset+parameters.sd_pre_start_s, onset+parameters.sd_pre_end_s),
+                     post=(float(stops[-1])+parameters.sd_post_start_s, float(stops[-1])+parameters.sd_post_end_s))
+    result["infusion_intervals_s"] = np.column_stack([starts-onset, stops-onset])
+    ws = analysis_view(session)["wavesurfer"]
+    fs = float(session["wavesurfer"]["sampling_rate_hz"])
+    result["available_signals"] = [signal for signal, field in (("vm", "vm_mV"), ("lfp", "lfp_uV")) if field in ws]
+    for signal, field in (("vm", "vm_mV"), ("lfp", "lfp_uV")):
+        if not row.get("include_" + signal):
+            continue
+        if field not in ws:
+            result["issues"].append(dict(signal=signal, reason=f"No saved {signal.upper()} trace"))
+            continue
+        try:
+            values = np.asarray(ws[field], float)
+            raw_vm, peaks = None, None
+            filter_info = {}
+            if signal == "vm":
+                raw_vm = values
+                values, peaks = subthreshold_vm(values, fs, row["cell_type"], cancel, return_peaks=True)
+            else:
+                values, filter_info = filter_lfp(values, fs, parameters, cancel)
+            summaries = {period: window_summary(values, fs, span, parameters.min_coverage) for period, span in bounds.items()}
+            sd_summaries = {period: window_summary(values, fs, span, parameters.min_coverage) for period, span in sd_bounds.items()}
+            spectrum = spectral_series(values, fs, onset, zip(starts, stops), bounds, parameters, cancel, signal)
+            bins = interval_bins(values, fs, onset, list(zip(starts, stops)), spectrum, parameters, raw_vm, peaks, cancel)
+            # Retain compact per-bin results, not a second full spectral matrix.
+            spectrum.pop("bin_psd")
+        except ValueError as error:
+            result["issues"].append(dict(signal=signal, reason=str(error)))
+            continue
+        for period in bounds:
+            if summaries[period]["reason"]:
+                spectrum[period + "_psd"][:] = np.nan
+                spectrum[period + "_power"] = np.nan
+                spectrum[period + "_spectral_reason"] = summaries[period]["reason"]
+        result["signals"][signal] = dict(windows=summaries, sd_windows=sd_summaries, spectrum=spectrum, filter=filter_info, bins=bins)
+    return result
+
+
+def mean_finite(values, axis=0):
+    values = np.asarray(values, float)
+    count = np.isfinite(values).sum(axis=axis)
+    return np.divide(np.where(np.isfinite(values), values, 0.).sum(axis=axis), count,
+                     out=np.full(np.shape(count), np.nan), where=count > 0)
+
+
+def paired_statistics(pairs):
+    pairs = np.asarray(pairs, float).reshape(-1, 2)
+    pairs = pairs[np.isfinite(pairs).all(axis=1)]
+    count = len(pairs)
+    delta = pairs[:, 1]-pairs[:, 0]
+    sem = np.std(pairs, axis=0, ddof=1)/np.sqrt(count) if count > 1 else np.full(2, np.nan)
+    result = dict(n=count, mean=np.mean(pairs, axis=0) if count else np.full(2, np.nan), sem=sem,
+        delta_mean=float(np.mean(delta)) if count else np.nan,
+        delta_sem=float(np.std(delta, ddof=1)/np.sqrt(count)) if count > 1 else np.nan,
+        p_value=np.nan, test="two-sided paired Wilcoxon", test_status="Insufficient pairs (need at least 2)")
+    if count >= 2:
+        result.update(p_value=1. if np.all(delta == 0) else float(wilcoxon(pairs[:, 0], pairs[:, 1], alternative="two-sided").pvalue),
+                      test_status="All paired differences are zero" if np.all(delta == 0) else "ok")
+    return result
+
+
+def build_bin_groups(units, signal):
+    """Metric-specific repeat means, followed by equally weighted unit summaries."""
+    members = [r for repeats in units.values() for r in repeats if "bins" in r["signals"][signal]]
+    if not members:
+        return {}
+    starts = np.unique(np.concatenate([r["signals"][signal]["bins"]["start_s"] for r in members]))
+    duration = members[0]["signals"][signal]["bins"]["interval_s"]
+    if any(r["signals"][signal]["bins"]["interval_s"] != duration for r in members):
+        raise ValueError("Cannot group different interval durations")
+    absolute_metrics = ("mean", "power", "firing_rate") if signal == "vm" else ("mean", "power")
+    metrics = absolute_metrics + tuple(m+"_delta" for m in absolute_metrics) + ("power_zscore",)
+    results = []
+    for unit, repeats in sorted(units.items()):
+        item = dict(unit=list(unit), metrics={})
+        for metric in metrics:
+            values, shades = [], []
+            for record in repeats:
+                bins = record["signals"][signal].get("bins")
+                if bins is None:
+                    continue
+                positions = np.searchsorted(starts, bins["start_s"])
+                value, shade = np.full(len(starts), np.nan), np.full(len(starts), np.nan)
+                # Historical absolute-only results must never masquerade as differences.
+                measurement = bins.get(metric, np.full(len(positions), np.nan))
+                value[positions] = measurement
+                shade[positions] = np.where(np.isfinite(measurement), bins["infusion_fraction"], np.nan)
+                values.append(value)
+                shades.append(shade)
+            if not values:
+                values = [np.full(len(starts), np.nan)]
+                shades = [np.full(len(starts), np.nan)]
+            item["metrics"][metric] = dict(values=mean_finite(values),
+                contributing_recordings=np.isfinite(values).sum(axis=0), infusion_fraction=mean_finite(shades))
+        results.append(item)
+    summary = {}
+    for metric in metrics:
+        values = np.asarray([u["metrics"][metric]["values"] for u in results])
+        count = np.isfinite(values).sum(axis=0)
+        mean = mean_finite(values)
+        squared = np.where(np.isfinite(values), (values-mean)**2, 0.).sum(axis=0)
+        sem = np.sqrt(np.divide(squared, count*(count-1), out=np.full(len(starts), np.nan), where=count > 1))
+        summary[metric] = dict(mean=mean, sem=sem, contributing_units=count,
+            infusion_fraction=mean_finite([u["metrics"][metric]["infusion_fraction"] for u in results]))
+    first = members[0]["signals"][signal]["bins"]
+    return dict(start_s=starts, end_s=starts+duration, time_s=starts+duration/2, interval_s=duration, units=results, metrics=summary,
+                power_low_hz=first["power_low_hz"], power_high_hz=first["power_high_hz"])
+
+
+def build_groups(records):
+    """Average repeats within units before giving each cell/mouse equal weight."""
+    grouped = defaultdict(list)
+    for record in records:
+        meta = record["metadata"]
+        for signal in record["signals"]:
+            group_key = (signal, meta["treatment"], meta["dose_mg_kg"], meta[signal+"_region"],
+                         meta["cell_type"] if signal == "vm" else "")
+            grouped[group_key].append(record)
+    groups = []
+    for key, members in sorted(grouped.items()):
+        signal = key[0]
+        units = defaultdict(list)
+        for record in members:
+            meta = record["metadata"]
+            unit = (meta["mouse_id"], meta["recording_date"], meta["raw_cell_id"]) if signal == "vm" else (meta["mouse_id"],)
+            units[unit].append(record)
+        all_times = [r["signals"][signal]["spectrum"]["time_s"] for r in members]
+        times = np.unique(np.concatenate(all_times))
+        unit_results = []
+        for unit, repeats in sorted(units.items()):
+            matrices, shades, mean_pairs, sd_pairs, power_pairs, pre_psd, post_psd = [], [], [], [], [], [], []
+            frequency = members[0]["signals"][signal]["spectrum"]["frequency_hz"]
+            for record in repeats:
+                item = record["signals"][signal]
+                spec = item["spectrum"]
+                if not np.array_equal(spec["frequency_hz"], frequency):
+                    raise ValueError("Cannot group spectra calculated with different frequency grids")
+                matrix = np.full((len(frequency), len(times)), np.nan)
+                shade = np.full(len(times), np.nan)
+                index = np.searchsorted(times, spec["time_s"])
+                matrix[:, index] = spec["psd"]
+                shade[index] = np.where(np.isfinite(spec["psd"]).all(axis=0), spec["infusion_fraction"], np.nan)
+                matrices.append(matrix)
+                shades.append(shade)
+                vm_pair = [item["windows"][p]["mean"] for p in ("pre", "post")]
+                if np.isfinite(vm_pair).all():
+                    mean_pairs.append(vm_pair)
+                sd_pair = [item.get("sd_windows", item["windows"])[p]["sd"] for p in ("pre", "post")]
+                if np.isfinite(sd_pair).all():
+                    sd_pairs.append(sd_pair)
+                power_pair = [spec[p+"_power"] for p in ("pre", "post")]
+                if np.isfinite(power_pair).all():
+                    power_pairs.append(power_pair)
+                    pre_psd.append(spec["pre_psd"])
+                    post_psd.append(spec["post_psd"])
+            unit_results.append(dict(unit=list(unit), mouse_id=unit[0], recordings=len(repeats),
+                mean_pair=np.mean(mean_pairs, axis=0) if mean_pairs else np.full(2, np.nan),
+                sd_pair=np.mean(sd_pairs, axis=0) if sd_pairs else np.full(2, np.nan),
+                power_pair=np.mean(power_pairs, axis=0) if power_pairs else np.full(2, np.nan),
+                paired_recordings=dict(mean=len(mean_pairs), sd=len(sd_pairs), power=len(power_pairs)),
+                pre_psd=np.mean(pre_psd, axis=0) if pre_psd else np.full(len(frequency), np.nan),
+                post_psd=np.mean(post_psd, axis=0) if post_psd else np.full(len(frequency), np.nan),
+                psd=mean_finite(matrices), infusion_fraction=mean_finite(shades)))
+        psds = np.asarray([u["psd"] for u in unit_results])
+        groups.append(dict(signal=signal, treatment=key[1], dose_mg_kg=key[2], region=key[3], cell_type=key[4],
+            bins=build_bin_groups(units, signal),
+            unit_type="cell" if signal == "vm" else "mouse", units=unit_results,
+            mouse_count=len({u["mouse_id"] for u in unit_results}),
+            frequency_hz=frequency.copy(), time_s=times, psd=mean_finite(psds),
+            step_s=members[0]["signals"][signal]["spectrum"]["step_s"],
+            contributing_units=np.isfinite(psds).all(axis=1).sum(axis=0),
+            infusion_fraction=mean_finite([u["infusion_fraction"] for u in unit_results]),
+            pre_psd=mean_finite([u["pre_psd"] for u in unit_results]),
+            post_psd=mean_finite([u["post_psd"] for u in unit_results]),
+            mean_statistics=paired_statistics([u["mean_pair"] for u in unit_results]),
+            sd_statistics=paired_statistics([u["sd_pair"] for u in unit_results]),
+            power_statistics=paired_statistics([u["power_pair"] for u in unit_results])))
+        group = groups[-1]
+        for unit_result, (_, repeats) in zip(unit_results, sorted(units.items())):
+            normalized, pairs, pre, post, absolute = [], [], [], [], []
+            for record in repeats:
+                spec = record["signals"][signal]["spectrum"]
+                matrix = np.full((len(frequency), len(times)), np.nan)
+                matrix[:, np.searchsorted(times, spec["time_s"])] = spec.get("psd_zscore", np.full_like(spec["psd"], np.nan))
+                normalized.append(matrix)
+                pair = [spec.get(p+"_power_zscore", np.nan) for p in ("pre", "post")]
+                if np.isfinite(pair).all():
+                    pairs.append(pair)
+                raw_pair = [spec.get(p+"_comparison_power", np.nan) for p in ("pre", "post")]
+                if np.isfinite(raw_pair).all():
+                    absolute.append(raw_pair)
+                a, b = [spec.get(p+"_psd_zscore", np.full(len(frequency), np.nan)) for p in ("pre", "post")]
+                paired = np.isfinite(a) & np.isfinite(b)
+                pre.append(np.where(paired, a, np.nan))
+                post.append(np.where(paired, b, np.nan))
+            unit_result.update(psd_zscore=mean_finite(normalized), pre_psd_zscore=mean_finite(pre), post_psd_zscore=mean_finite(post),
+                power_zscore_pair=np.mean(pairs, axis=0) if pairs else np.full(2, np.nan),
+                comparison_power_pair=np.mean(absolute, axis=0) if absolute else np.full(2, np.nan))
+            unit_result["paired_recordings"].update(power_zscore=len(pairs), comparison_power=len(absolute))
+        for field in ("psd_zscore", "pre_psd_zscore", "post_psd_zscore"):
+            group[field] = mean_finite([u[field] for u in unit_results])
+        group["psd_zscore_contributing_units"] = np.isfinite([u["psd_zscore"] for u in unit_results]).sum(axis=0)
+        for metric in ("power_zscore", "comparison_power"):
+            group[metric+"_statistics"] = paired_statistics([u[metric+"_pair"] for u in unit_results])
+        first_spec = members[0]["signals"][signal]["spectrum"]
+        group.update(comparison_power_low_hz=first_spec.get("comparison_power_low_hz", 1.),
+                     comparison_power_high_hz=first_spec.get("comparison_power_high_hz", 4.))
+    return groups
+
+
+def build_ramp_groups(records):
+    """Equal cell weights, averaging only complete pairs within each cell."""
+    grouped = defaultdict(list)
+    for record in records:
+        if "ramp" in record:
+            meta = record["metadata"]
+            grouped[(meta["treatment"], meta["dose_mg_kg"], meta["vm_region"], meta["cell_type"])].append(record)
+    groups = []
+    for key, members in sorted(grouped.items()):
+        units = defaultdict(list)
+        for record in members:
+            meta = record["metadata"]
+            units[(meta["mouse_id"], meta["recording_date"], meta["raw_cell_id"])].append(record)
+        results = []
+        for unit, repeats in sorted(units.items()):
+            pairs = [r["ramp"]["pair"] for r in repeats if np.isfinite(r["ramp"]["pair"]).all()]
+            results.append(dict(unit=list(unit), mouse_id=unit[0], recordings=len(repeats),
+                                paired_recordings=dict(rheobase=len(pairs)),
+                                rheobase_pair=np.mean(pairs, axis=0) if pairs else np.full(2, np.nan)))
+        groups.append(dict(signal="ramp", treatment=key[0], dose_mg_kg=key[1], region=key[2], cell_type=key[3],
+                           unit_type="cell", units=results, mouse_count=len({u["mouse_id"] for u in results}),
+                           rheobase_statistics=paired_statistics([u["rheobase_pair"] for u in results])))
+    return groups
+
+
+def analyze_datasets(rows, parameters=None, log=lambda message: None, cancel=lambda: False):
+    parameters = parameters or GroupParameters()
+    parameters.validate()
+    selected = validate_selection(rows)
+    by_path = defaultdict(list)
+    for row in selected:
+        by_path[row["path"]].append(row)
+    records, skipped = [], []
+    for path, file_rows in by_path.items():
+        check_cancel(cancel)
+        for row in file_rows:
+            check_source(row)
+        log(f"Loading saved numerical data: {path}")
+        dataset = load_dataset(path)
+        for row in file_rows:
+            check_cancel(cancel)
+            log(f"Analyzing {row['mouse_id']} / {row['session_id']}")
+            session = get_session(dataset, row["raw_cell_id"], row["session_id"])
+            try:
+                record = analyze_recording(session, row, parameters, cancel)
+                records.append(record)
+                for issue in record["issues"]:
+                    log(f"{issue['signal']} / {row['session_id']}: {issue['reason']}")
+                    skipped.append(dict(metadata=dict(row), **issue))
+                if "ramp" in record and record["ramp"]["reason"]:
+                    log(f"Ramp / {row['session_id']}: {record['ramp']['reason']}")
+                for signal, item in record["signals"].items():
+                    if item["filter"].get("enabled"):
+                        info = item["filter"]
+                        log(f"LFP filter / {row['session_id']}: {info['valid_samples_after']}/{info['valid_samples_before']} "
+                            f"finite samples retained; {info['edge_guard_s']:g} s edge guards; {len(info['short_segments'])} short segments")
+                    for period in ("pre", "post"):
+                        reason = item["windows"][period]["reason"] or item["spectrum"][period+"_spectral_reason"]
+                        if reason:
+                            log(f"{signal.upper()} {period.upper()} / {row['session_id']}: {reason} "
+                                f"(sample coverage {item['windows'][period]['coverage']:.1%})")
+            except ValueError as error:
+                log(f"Skipped: {error}")
+                skipped.append(dict(metadata=dict(row), signal="continuous", reason=str(error)))
+        del dataset
+    check_cancel(cancel)
+    return dict(parameters=asdict(parameters), selection=rows, records=records,
+                skipped=skipped, groups=build_groups(records)+build_ramp_groups(records),
+                methods=dict(sd="Within-window population SD, ddof=0; paired repeats averaged within biological units",
+                    power_normalization="Per recording (power - selected PRE mean) / PRE population SD across complete Hann windows; normalize before averaging units",
+                    bins="Editable half-open intervals from first infusion onset; full-duration coverage; metric-specific equal-unit means/SEM",
+                    baseline="Selected PRE window per recording; differences calculated before repeat/unit averaging; original units",
+                    sd_windows="Independent SD PRE relative to first onset / POST relative to final offset",
+                    bin_power="Mean complete Hann PSD windows within each bin, then trapezoidal integration over selected band",
+                    firing_rate="Unique peaks from existing cell-type-aware dV/dt detector on finite original Vm segments / valid seconds; CIN 10 mV/ms, other types 15 mV/ms; 2 ms upstroke spacing",
+                    spectrum="Mean Hann modified periodograms; constant detrend; density; complete windows only",
+                    overlap_fraction=parameters.overlap_fraction, nominal_frequency_spacing_hz=1/parameters.spectral_window_s,
+                    frequency_alignment="Common 1/window_s bins; linear interpolation for band endpoints and native rounding only",
+                    filter="Fourth-order Butterworth SOS forward/backward; edge guard 3/low_hz seconds",
+                    ramp="Saved reviewed first-AP threshold current; not characterization step rheobase"))

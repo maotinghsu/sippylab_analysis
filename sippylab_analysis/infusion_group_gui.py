@@ -1,0 +1,655 @@
+"""Read-only group analysis, including on-demand LFP filter inspection."""
+from copy import deepcopy
+from dataclasses import asdict
+from pathlib import Path
+
+from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg, NavigationToolbar2QT
+from PyQt5.QtCore import Qt
+from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QTabWidget,
+    QLabel, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QFileDialog,
+    QMessageBox, QDoubleSpinBox, QComboBox, QPlainTextEdit, QCheckBox)
+
+from .video_gui import Task
+from .infusion_group import GroupParameters, read_catalog, discover_datasets, analyze_datasets, validate_selection
+from .infusion_group_plots import figure_choices, make_figure, save_group_results, HeatmapDisplay
+from .infusion_group_traces import load_lfp_preview, load_ap_preview, load_ramp_preview
+from .infusion_group_settings import GroupSettings
+
+
+class InfusionGroupWindow(QWidget):
+    def __init__(self, settings=None):
+        super().__init__()
+        self.setWindowTitle("Infusion group analysis — saved intermediates")
+        self.resize(1300, 880)
+        self.rows, self.paths, self.result = [], [], None
+        self.worker = None
+        self._rendering = False
+        self.figures = {}
+        self.settings = GroupSettings(settings)
+        self._applied_parameters, restored_display = self.settings.load()
+        self._restoring = False
+        self.ramp_data = None
+        self.display_settings = dict(heatmaps={s: asdict(HeatmapDisplay()) for s in ("vm", "lfp")})
+        self._display_valid = True
+        self._return_tab = None
+        root = QVBoxLayout(self)
+        self.tabs = QTabWidget()
+        root.addWidget(self.tabs, 1)
+        self.pages = {}
+        for key, title in (("datasets", "1 Datasets"), ("vm", "2 Vm / interval summaries"), ("power", "3 Power / heatmaps"),
+                           ("variability", "4 Pre/post SD"), ("ramp", "5 Ramp rheobase"), ("traces", "6 Vm / LFP traces"),
+                           ("ap_traces", "7 Raw / AP-removed Vm")):
+            widget = QWidget()
+            self.tabs.addTab(widget, title)
+            self.pages[key] = QVBoxLayout(widget)
+        datasets = self.pages["datasets"]
+        datasets.addWidget(QLabel("Select saved infusion HDF5s, not raw WaveSurfer files.\n"
+            "Vm uses cells; LFP uses mice. Duplicate revisions start unchecked: select ONE version of each recording."))
+        buttons = QHBoxLayout()
+        datasets.addLayout(buttons)
+        self.edit_controls = []
+        for text, action in (("Add intermediate files…", self.add_files), ("Discover folder…", self.add_folder), ("Clear selection", self.clear)):
+            button = QPushButton(text)
+            button.clicked.connect(action)
+            buttons.addWidget(button)
+            self.edit_controls.append(button)
+        self.table = QTableWidget(0, 14)
+        self.table.setHorizontalHeaderLabels(["Vm", "LFP", "Ramp", "Mouse", "Date", "Cell", "Type", "Treatment / dose", "Vm / LFP region", "PRE ramp", "POST ramp", "Recording", "Version conflict", "Source file"])
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.itemChanged.connect(self.invalidate)
+        datasets.addWidget(self.table, 1)
+        parameter_columns = QHBoxLayout()
+        datasets.addLayout(parameter_columns)
+        parameters, processing = QFormLayout(), QFormLayout()
+        parameter_columns.addLayout(parameters)
+        parameter_columns.addLayout(processing)
+        defaults = GroupParameters()
+        self.spins = {}
+        for key, label, limits in (
+                ("pre_start_s", "PRE start (seconds from FIRST infusion onset)", (-86400, 0)),
+                ("pre_end_s", "PRE end (seconds from FIRST infusion onset)", (-86400, 0)),
+                ("post_start_s", "POST start (seconds from FINAL infusion end)", (0, 86400)),
+                ("post_end_s", "POST end (seconds from FINAL infusion end)", (0, 86400)),
+                ("min_coverage", "Minimum valid coverage (fraction 0–1)", (.01, 1)),
+                ("spectral_window_s", "Hann window (s)", (.1, 600)),
+                ("spectral_step_s", "Spectral step (s)", (.01, 600)),
+                ("lfp_low_hz", "LFP low cutoff (Hz)", (.01, 10000)),
+                ("lfp_high_hz", "LFP high cutoff (Hz)", (.02, 10000)),
+                ("bin_power_low_hz", "Interval power band low (Hz)", (.01, 10000)),
+                ("bin_power_high_hz", "Interval power band high (Hz)", (.02, 10000))):
+            spin = QDoubleSpinBox()
+            spin.setRange(*limits)
+            spin.setDecimals(2)
+            spin.setValue(getattr(defaults, key))
+            spin.valueChanged.connect(self.invalidate)
+            (parameters if key in {"pre_start_s", "pre_end_s", "post_start_s", "post_end_s", "min_coverage"} else processing).addRow(label, spin)
+            self.spins[key] = spin
+            self.edit_controls.append(spin)
+        self.filter_enabled = QCheckBox("Enable LFP band-pass (zero phase)")
+        self.filter_enabled.setChecked(True)
+        self.ramp_require_three = QCheckBox("Require all three accepted ramp sweeps per side")
+        for control in (self.filter_enabled, self.ramp_require_three):
+            control.toggled.connect(self.invalidate)
+            datasets.addWidget(control)
+            self.edit_controls.append(control)
+        self.method_label = QLabel()
+        self.method_label.setWordWrap(True)
+        datasets.addWidget(self.method_label)
+        for key in ("spectral_window_s", "spectral_step_s", "lfp_low_hz", "lfp_high_hz", "bin_power_low_hz", "bin_power_high_hz"):
+            self.spins[key].valueChanged.connect(self.update_method_label)
+        self.filter_enabled.toggled.connect(self.update_method_label)
+        self.update_method_label()
+        self.run_button = QPushButton("Analyze selected recordings — Vm, LFP, SD and ramps")
+        self.run_button.clicked.connect(self.analyze)
+        datasets.addWidget(self.run_button)
+        self.edit_controls.extend([self.table, self.run_button])
+        reset = QPushButton("Reset analysis and display defaults")
+        reset.clicked.connect(self.reset_defaults)
+        datasets.addWidget(reset)
+        self.edit_controls.append(reset)
+        self.selectors, self.preview_layouts = {}, {}
+        self.trace_controls = {}
+        for key in ("vm", "power", "variability", "ramp", "traces", "ap_traces"):
+            layout = self.pages[key]
+            if key == "vm":
+                controls = QHBoxLayout()
+                layout.addLayout(controls)
+                controls.addWidget(QLabel("Interval duration (s)"))
+                self.add_analysis_spin(controls, "interval_s", .1, 86400)
+                button = QPushButton("Apply / recalculate intervals")
+                button.clicked.connect(lambda: self.recalculate("vm"))
+                controls.addWidget(button)
+                self.edit_controls.append(button)
+                note = QLabel("Power uses PRE-reference z-scores. Mean voltage and firing rate show differences from PRE (step 1). "
+                              "Absolute values and baselines are exported. Bins align to first infusion onset.")
+                note.setWordWrap(True)
+                layout.addWidget(note)
+            if key == "variability":
+                controls = QHBoxLayout()
+                layout.addLayout(controls)
+                for name, label, limits in (("sd_pre_start_s", "PRE start", (-86400, 0)),
+                        ("sd_pre_end_s", "PRE end", (-86400, 0)),
+                        ("sd_post_start_s", "POST start", (0, 86400)),
+                        ("sd_post_end_s", "POST end", (0, 86400))):
+                    controls.addWidget(QLabel(label + " (s)"))
+                    self.add_analysis_spin(controls, name, *limits)
+                button = QPushButton("Apply / recalculate SD")
+                button.clicked.connect(lambda: self.recalculate("variability"))
+                controls.addWidget(button)
+                self.edit_controls.append(button)
+                layout.addWidget(QLabel("SD only: PRE is relative to FIRST infusion onset; POST is relative to FINAL infusion end. "
+                                       "Other comparisons keep step 1's windows."))
+            if key == "power":
+                for prefix, label in (("vm_frequency", "Vm frequency range"), ("lfp_frequency", "LFP frequency range"),
+                                      ("comparison_power", "Shared PRE / POST power band")):
+                    controls = QHBoxLayout()
+                    layout.addLayout(controls)
+                    controls.addWidget(QLabel(label + " (Hz)"))
+                    for suffix in ("low_hz", "high_hz"):
+                        self.add_analysis_spin(controls, prefix+"_"+suffix, .01, 10000)
+                button = QPushButton("Apply / recalculate spectra and power")
+                button.clicked.connect(lambda: self.recalculate("power"))
+                layout.addWidget(button)
+                self.edit_controls.append(button)
+                self.add_heatmap_controls(layout)
+            if key == "ramp":
+                self.ramp_table = QTableWidget(0, 8)
+                self.ramp_table.setHorizontalHeaderLabels(["Mouse / cell", "Session", "PRE (pA)", "PRE accepted", "POST (pA)", "POST accepted", "Paired eligible", "Reason"])
+                self.ramp_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+                self.ramp_table.horizontalHeader().setStretchLastSection(True)
+                self.ramp_table.setMaximumHeight(180)
+                layout.addWidget(self.ramp_table)
+                controls = QHBoxLayout()
+                layout.addLayout(controls)
+                self.ramp_period, self.ramp_sweep = QComboBox(), QComboBox()
+                self.ramp_period.addItems(["PRE", "POST"])
+                controls.addWidget(self.ramp_period)
+                controls.addWidget(self.ramp_sweep, 1)
+                self.ramp_load = QPushButton("Load selected recording's ramp sweeps")
+                controls.addWidget(self.ramp_load)
+                self.ramp_load.clicked.connect(self.load_ramps)
+                self.ramp_period.currentIndexChanged.connect(self.ramp_period_changed)
+                self.ramp_sweep.currentIndexChanged.connect(self.draw_ramp)
+                self.edit_controls.extend([self.ramp_period, self.ramp_sweep, self.ramp_load])
+            selector = QComboBox()
+            selector.setMinimumContentsLength(50)
+            selector.currentIndexChanged.connect(lambda index, tab=key: self.preview(tab))
+            layout.addWidget(selector)
+            self.selectors[key] = selector
+            self.edit_controls.append(selector)
+            if key == "traces":
+                controls = QHBoxLayout()
+                layout.addLayout(controls)
+                self.trace_all = QCheckBox("Full recording")
+                self.trace_all.setChecked(True)
+                controls.addWidget(self.trace_all)
+                self.trace_start, self.trace_end = QDoubleSpinBox(), QDoubleSpinBox()
+                for label, spin, initial in (("Start (s)", self.trace_start, -10), ("End (s)", self.trace_end, 10)):
+                    spin.setRange(-86400, 86400)
+                    spin.setDecimals(3)
+                    spin.setValue(initial)
+                    controls.addWidget(QLabel(label))
+                    controls.addWidget(spin)
+                self.trace_button = QPushButton("Load / refresh traces")
+                self.trace_button.clicked.connect(self.load_trace)
+                controls.addWidget(self.trace_button)
+                layout.addWidget(QLabel("Range is relative to first infusion onset. Zooming here does not change analysis windows.\n"
+                    "Every native sample is plotted. Enter a shorter range and reload for detail. "
+                    "Filtering always uses the full valid segments."))
+                self.edit_controls.extend([self.trace_all, self.trace_start, self.trace_end, self.trace_button])
+                self.trace_controls[key] = (self.trace_all, self.trace_start, self.trace_end)
+            if key == "ap_traces":
+                controls = QHBoxLayout()
+                layout.addLayout(controls)
+                full, start, end = QCheckBox("Full recording"), QDoubleSpinBox(), QDoubleSpinBox()
+                full.setChecked(True)
+                controls.addWidget(full)
+                for label, spin, value in (("Start (s)", start, -10), ("End (s)", end, 10)):
+                    spin.setRange(-86400, 86400)
+                    spin.setDecimals(3)
+                    spin.setValue(value)
+                    controls.addWidget(QLabel(label))
+                    controls.addWidget(spin)
+                button = QPushButton("Load / refresh AP-removed Vm")
+                button.clicked.connect(lambda: self.load_trace(tab="ap_traces"))
+                controls.addWidget(button)
+                self.trace_controls[key] = (full, start, end)
+                self.edit_controls.extend([full, start, end, button])
+                layout.addWidget(QLabel("Raw Vm above AP-removed Vm; every native sample, matching voltage scales.\n"
+                    "Time is relative to first infusion onset. AP removal uses full finite segments before cropping. Vm is unavailable for LFP-only recordings."))
+            preview = QVBoxLayout()
+            layout.addLayout(preview, 1)
+            self.preview_layouts[key] = preview
+        self.status = QLabel("Load intermediate datasets to begin.")
+        self.status.setWordWrap(True)
+        root.addWidget(self.status)
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMaximumHeight(105)
+        root.addWidget(self.log)
+        controls = QHBoxLayout()
+        root.addLayout(controls)
+        self.save_figures = QCheckBox("Save PNG + SVG figures")
+        self.save_figures.setChecked(True)
+        controls.addWidget(self.save_figures)
+        self.save_button = QPushButton("Save new group-analysis run…")
+        self.save_button.clicked.connect(self.save)
+        self.save_button.setEnabled(False)
+        controls.addWidget(self.save_button)
+        self.stop_button = QPushButton("Stop current operation")
+        self.stop_button.clicked.connect(self.stop)
+        self.stop_button.setEnabled(False)
+        controls.addWidget(self.stop_button)
+        self.update_method_label()
+        self.restore_controls(self._applied_parameters, restored_display)
+
+    def restore_controls(self, parameters, display):
+        self._restoring = True
+        for control in self.edit_controls:
+            control.blockSignals(True)
+        try:
+            for key, spin in self.spins.items():
+                spin.setValue(parameters[key])
+            self.filter_enabled.setChecked(parameters["lfp_filter_enabled"])
+            self.ramp_require_three.setChecked(parameters["ramp_require_three"])
+            common = display["heatmaps"]["vm"]
+            self.heatmap_full.setChecked(common["full_range"])
+            self.heatmap_start.setValue(common["start_s"])
+            self.heatmap_end.setValue(common["end_s"])
+            for signal, colors in self.heatmap_colors.items():
+                config = display["heatmaps"][signal]
+                colors["auto"].setChecked(config["auto_color"])
+                colors["low"].setValue(config["color_min"])
+                colors["high"].setValue(config["color_max"])
+                colors["bin"].setValue(config["frequency_bin_hz"])
+        finally:
+            for control in self.edit_controls:
+                control.blockSignals(False)
+        self.update_heatmap_display()
+        self.update_method_label()
+        self._restoring = False
+
+    def reset_defaults(self):
+        self.settings.reset()
+        self._applied_parameters, display = self.settings.load()
+        self.restore_controls(self._applied_parameters, display)
+        self.invalidate()
+
+    def remember_settings(self):
+        if not self._restoring and self._display_valid:
+            self.settings.save(self._applied_parameters, self.display_settings)
+
+    def add_analysis_spin(self, layout, key, low, high):
+        spin = QDoubleSpinBox()
+        spin.setRange(low, high)
+        spin.setDecimals(2)
+        spin.setValue(getattr(GroupParameters(), key))
+        spin.valueChanged.connect(self.invalidate)
+        if key == "interval_s":
+            spin.valueChanged.connect(self.update_method_label)
+        layout.addWidget(spin)
+        self.spins[key] = spin
+        self.edit_controls.append(spin)
+
+    def recalculate(self, tab):
+        self._return_tab = tab
+        self.analyze()
+
+    def add_heatmap_controls(self, layout):
+        time = QHBoxLayout()
+        layout.addLayout(time)
+        self.heatmap_full = QCheckBox("Full heatmap time range")
+        self.heatmap_full.setChecked(True)
+        time.addWidget(self.heatmap_full)
+        self.heatmap_start, self.heatmap_end = QDoubleSpinBox(), QDoubleSpinBox()
+        for label, spin, value in (("Start (s)", self.heatmap_start, -60), ("End (s)", self.heatmap_end, 60)):
+            spin.setRange(-86400, 86400)
+            spin.setDecimals(3)
+            spin.setValue(value)
+            time.addWidget(QLabel(label))
+            time.addWidget(spin)
+        self.heatmap_colors = {}
+        for signal, units in (("vm", "z-score"), ("lfp", "z-score")):
+            row = QHBoxLayout()
+            layout.addLayout(row)
+            row.addWidget(QLabel(f"{signal.upper()} colors ({units})"))
+            auto = QCheckBox("Automatic limits")
+            auto.setChecked(True)
+            scale = QComboBox()
+            scale.addItem("Linear", "linear")
+            width = QDoubleSpinBox()
+            width.setRange(.01, 10000)
+            width.setDecimals(3)
+            width.setValue(1.)
+            row.addWidget(QLabel("Display Δf (Hz)"))
+            row.addWidget(width)
+            row.addWidget(auto)
+            row.addWidget(scale)
+            low, high = QDoubleSpinBox(), QDoubleSpinBox()
+            for label, spin, value in (("Minimum", low, -3.), ("Maximum", high, 3.)):
+                spin.setRange(-1e12, 1e12)
+                spin.setDecimals(8)
+                spin.setValue(value)
+                row.addWidget(QLabel(label))
+                row.addWidget(spin)
+            self.heatmap_colors[signal] = dict(auto=auto, scale=scale, low=low, high=high, bin=width)
+        layout.addWidget(QLabel("Heatmaps only: time is relative to first infusion onset. Auto colors use visible data. "
+                               "Display Δf combines native frequency bins; it does not change the Hann window or band power."))
+        controls = [self.heatmap_full, self.heatmap_start, self.heatmap_end]
+        controls += [widget for colors in self.heatmap_colors.values() for widget in colors.values()]
+        self.edit_controls.extend(controls)
+        for control in controls:
+            if isinstance(control, QCheckBox):
+                control.toggled.connect(self.update_heatmap_display)
+            elif isinstance(control, QComboBox):
+                control.currentIndexChanged.connect(self.update_heatmap_display)
+            else:
+                control.valueChanged.connect(self.update_heatmap_display)
+        self.heatmap_control_state()
+
+    def heatmap_control_state(self):
+        enabled = self.worker is None
+        for spin in (self.heatmap_start, self.heatmap_end):
+            spin.setEnabled(enabled and not self.heatmap_full.isChecked())
+        for colors in self.heatmap_colors.values():
+            for key in ("low", "high"):
+                colors[key].setEnabled(enabled and not colors["auto"].isChecked())
+
+    def update_heatmap_display(self, *_):
+        self.heatmap_control_state()
+        try:
+            settings = {}
+            for signal, colors in self.heatmap_colors.items():
+                config = HeatmapDisplay(full_range=self.heatmap_full.isChecked(), start_s=self.heatmap_start.value(),
+                    end_s=self.heatmap_end.value(), auto_color=colors["auto"].isChecked(),
+                    color_min=colors["low"].value(), color_max=colors["high"].value(), scale=colors["scale"].currentData(),
+                    frequency_bin_hz=colors["bin"].value())
+                config.validate()
+                window = self.result["parameters"]["spectral_window_s"] if self.result is not None else self.spins["spectral_window_s"].value()
+                if config.frequency_bin_hz + 1e-9 < 1/window:
+                    raise ValueError(f"Display Δf must be at least the native spacing ({1/window:g} Hz)")
+                settings[signal] = asdict(config)
+        except ValueError as error:
+            self._display_valid = False
+            self.save_button.setEnabled(False)
+            self.status.setText(str(error))
+            return
+        self._display_valid = True
+        self.display_settings = dict(heatmaps=settings)
+        self.remember_settings()
+        if self.result is not None:
+            self.result["display_settings"] = deepcopy(self.display_settings)
+            choice = self.selectors["power"].currentData()
+            if choice is not None and choice["kind"] in {"heatmap", "individual"}:
+                self.preview("power")
+            self.save_button.setEnabled(self.worker is None)
+            self.status.setText("Heatmap display updated; numerical results are unchanged.")
+
+    def update_method_label(self, *_):
+        window, step = self.spins["spectral_window_s"].value(), self.spins["spectral_step_s"].value()
+        overlap = f"{100*(1-step/window):g}% overlap" if step <= window else "INVALID: step exceeds window"
+        filtering = (f"LFP edge guard: {3/self.spins['lfp_low_hz'].value():g} s per segment end; power near cutoffs is attenuated."
+                     if self.filter_enabled.isChecked() else "LFP filter disabled: SD/power use unfiltered LFP.")
+        self.method_label.setText(f"Power: Hann {window:g} s / step {step:g} s; {overlap}; frequency spacing ≈ {1/window:g} Hz.\n"
+            "PRE/POST power uses the selected band and PRE-reference z-scores. Vm uses existing AP removal.\n"
+            f"{self.spins['interval_s'].value() if 'interval_s' in self.spins else 10:g}-second intervals: means, Vm firing rate (AP count / valid seconds), and "
+            f"{self.spins['bin_power_low_hz'].value():g}–{self.spins['bin_power_high_hz'].value():g} Hz power. "
+            "Power is standardized to PRE; voltage/rate differences use PRE means.\n" + filtering)
+
+    def parameters(self):
+        return GroupParameters(**{key: spin.value() for key, spin in self.spins.items()},
+            lfp_filter_enabled=self.filter_enabled.isChecked(), ramp_require_three=self.ramp_require_three.isChecked())
+
+    def invalidate(self, *_):
+        if self._rendering:
+            return
+        self.result = None
+        self.save_button.setEnabled(False)
+        self.ramp_table.setRowCount(0)
+        self.ramp_data = None
+        self.ramp_sweep.clear()
+        for key in self.selectors:
+            self.selectors[key].clear()
+            self.clear_preview(key)
+        self.status.setText("Selection/parameters changed. Analyze to refresh results.")
+
+    def clear_preview(self, key):
+        layout = self.preview_layouts[key]
+        while layout.count():
+            widget = layout.takeAt(0).widget()
+            if widget is not None:
+                widget.close()
+                widget.deleteLater()
+        if key in self.figures:
+            self.figures.pop(key).clear()
+
+    def task(self, function, completed):
+        if self.worker is not None:
+            return
+        for control in self.edit_controls:
+            control.setEnabled(False)
+        self.save_button.setEnabled(False)
+        self.stop_button.setEnabled(True)
+        worker = Task(function, self)
+        self.worker = worker
+        worker.log.connect(self.log.appendPlainText)
+        worker.result.connect(completed)
+        worker.error.connect(self.show_error)
+        worker.finished.connect(self.finished)
+        worker.start()
+
+    def finished(self):
+        worker, self.worker = self.worker, None
+        for control in self.edit_controls:
+            control.setEnabled(True)
+        self.heatmap_control_state()
+        self.stop_button.setEnabled(False)
+        self.save_button.setEnabled(self.result is not None and self._display_valid)
+        if worker is not None:
+            worker.deleteLater()
+
+    def show_error(self, text):
+        self.log.appendPlainText(text)
+        self.status.setText(text.splitlines()[-1])
+        if "Cancelled" not in text:
+            QMessageBox.warning(self, "Group analysis needs attention", text)
+
+    def add_files(self):
+        paths, _ = QFileDialog.getOpenFileNames(self, "Select infusion intermediate datasets", "", "HDF5 (*.h5)")
+        if paths:
+            self.load_paths(paths)
+
+    def add_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "Discover saved infusion datasets")
+        if folder:
+            current = list(self.paths)
+            self.task(lambda log, cancel: read_catalog(current + discover_datasets(folder), log, cancel), self.catalog_ready)
+
+    def load_paths(self, paths):
+        combined = list(dict.fromkeys(self.paths + list(paths)))
+        self.task(lambda log, cancel: read_catalog(combined, log, cancel), self.catalog_ready)
+
+    def catalog_ready(self, rows):
+        previous = {(row["path"], row["raw_cell_id"], row["session_id"]):
+                    [self.table.item(i, col).checkState() == Qt.Checked for col in (0, 1, 2)]
+                    for i, row in enumerate(self.rows)}
+        for row in rows:
+            key = (row["path"], row["raw_cell_id"], row["session_id"])
+            if key in previous and not row["version_conflict"]:
+                row["include_vm"], row["include_lfp"], row["include_ramp"] = previous[key]
+        self.invalidate()
+        self.rows = rows
+        self.paths = list(dict.fromkeys(row["path"] for row in rows))
+        self._rendering = True
+        self.table.setRowCount(len(rows))
+        for index, row in enumerate(rows):
+            for col, signal in enumerate(("vm", "lfp", "ramp")):
+                item = QTableWidgetItem()
+                item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable if signal == "lfp" or row["raw_cell_id"] is not None else Qt.NoItemFlags)
+                item.setCheckState(Qt.Checked if row.get("include_"+signal, False) else Qt.Unchecked)
+                self.table.setItem(index, col, item)
+            values = [row["mouse_id"], row["recording_date"], row["raw_cell_id"] or "—", row["cell_type"] or "LFP only",
+                f"{row['treatment']} / {row['dose_mg_kg']} mg/kg", f"{row['vm_region'] or '—'} / {row['lfp_region']}",
+                row["ramp_pre"], row["ramp_post"], row["session_id"], "Choose one revision" if row["version_conflict"] else "", row["path"]]
+            for col, value in enumerate(values, 3):
+                item = QTableWidgetItem(str(value))
+                item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                item.setToolTip(str(value))
+                self.table.setItem(index, col, item)
+        self._rendering = False
+        self.status.setText(f"Loaded {len(rows)} recordings from {len(self.paths)} files. Review independent Vm/LFP/ramp selections.")
+
+    def clear(self):
+        self.catalog_ready([])
+
+    def analyze(self):
+        try:
+            parameters = self.parameters()
+            parameters.validate()
+            self.update_heatmap_display()
+            if not self._display_valid:
+                raise ValueError("Correct the heatmap display controls before analysis")
+            rows = deepcopy(self.rows)
+            for index, row in enumerate(rows):
+                for col, signal in enumerate(("vm", "lfp", "ramp")):
+                    row["include_"+signal] = self.table.item(index, col).checkState() == Qt.Checked
+            validate_selection(rows)
+        except ValueError as error:
+            self.show_error(str(error))
+            return
+        self.invalidate()
+        self.status.setText("Analyzing saved data; no tracking or training will run.")
+        self.task(lambda log, cancel: analyze_datasets(rows, parameters, log, cancel), self.analysis_ready)
+
+    def analysis_ready(self, result):
+        self.result = result
+        self._applied_parameters = result["parameters"]
+        self.remember_settings()
+        self.result["display_settings"] = deepcopy(self.display_settings)
+        self.ramp_table.setRowCount(0)
+        for record in result["records"]:
+            if "ramp" not in record:
+                continue
+            meta, ramp = record["metadata"], record["ramp"]
+            pre, post = ramp["periods"]["pre"], ramp["periods"]["post"]
+            values = [f"{meta['mouse_id']} / {meta['raw_cell_id']}", meta["session_id"],
+                      f"{pre['mean_pA']:.3g}", f"{pre['valid_count']}/{pre['expected_count']}",
+                      f"{post['mean_pA']:.3g}", f"{post['valid_count']}/{post['expected_count']}",
+                      "Yes" if not ramp["reason"] else "No", ramp["reason"]]
+            index = self.ramp_table.rowCount()
+            self.ramp_table.insertRow(index)
+            for col, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                item.setToolTip(value)
+                self.ramp_table.setItem(index, col, item)
+        for selector in self.selectors.values():
+            selector.clear()
+        for choice in figure_choices(result):
+            self.selectors[choice["tab"]].addItem(choice["title"], choice)
+        self.status.setText(f"Analyzed {len(result['records'])} recordings; {len(result['groups'])} separate signal/condition groups; "
+                            f"{len(result['skipped'])} skipped. Coverage, reasons and statistics are included in exports.")
+        self.save_button.setEnabled(self.worker is None and self._display_valid)
+        if self._return_tab is not None:
+            self.tabs.setCurrentIndex(list(self.pages).index(self._return_tab))
+            self._return_tab = None
+            return
+        for key in ("vm", "power", "variability", "ramp", "traces"):
+            if self.selectors[key].count():
+                self.tabs.setCurrentIndex(list(self.pages).index(key))
+                break
+
+    def preview(self, tab):
+        self.clear_preview(tab)
+        choice = self.selectors[tab].currentData()
+        if self.result is None or choice is None:
+            return
+        if tab == "ramp":
+            self.ramp_data = None
+            self.ramp_sweep.clear()
+        try:
+            self.show_figure(tab, make_figure(self.result, choice))
+        except ValueError as error:
+            self.status.setText(str(error))
+
+    def show_figure(self, tab, fig):
+        self.clear_preview(tab)
+        self.figures[tab] = fig
+        canvas = FigureCanvasQTAgg(fig)
+        self.preview_layouts[tab].addWidget(NavigationToolbar2QT(canvas, self))
+        self.preview_layouts[tab].addWidget(canvas)
+        canvas.draw_idle()
+
+    def load_trace(self, checked=False, tab="traces"):
+        choice = self.selectors[tab].currentData()
+        if self.result is None or choice is None or self.worker is not None:
+            return
+        full, start, end = self.trace_controls[tab]
+        bounds = None if full.isChecked() else (start.value(), end.value())
+        if bounds is not None and bounds[0] >= bounds[1]:
+            self.show_error("Trace start must be before trace end")
+            return
+        result = self.result
+        row = result["records"][choice["index"]]["metadata"]
+        self.status.setText("Loading and processing full finite segments at native sampling rate…")
+        def ready(data):
+            self.show_figure(tab, make_figure(result, choice, data))
+            self.status.setText("Trace preview loaded at native sampling rate; gaps retained.")
+        loader = load_ap_preview if tab == "ap_traces" else load_lfp_preview
+        self.task(lambda log, cancel: loader(row, GroupParameters(**result["parameters"]), bounds, cancel), ready)
+
+    def load_ramps(self):
+        choice = self.selectors["ramp"].currentData()
+        if self.result is None or choice is None or self.worker is not None:
+            return
+        if choice["kind"] != "ramp_trace":
+            self.status.setText("Choose a recording's Ramp raw sweeps entry before loading.")
+            return
+        row = self.result["records"][choice["index"]]["metadata"]
+        def ready(data):
+            self.ramp_data = data
+            self.ramp_period_changed()
+            self.status.setText("Saved ramp sweeps loaded; reviewed thresholds retained.")
+        self.task(lambda log, cancel: load_ramp_preview(row, cancel), ready)
+
+    def ramp_period_changed(self, *_):
+        self.ramp_sweep.blockSignals(True)
+        self.ramp_sweep.clear()
+        if self.ramp_data is not None:
+            period = self.ramp_period.currentText().lower()
+            self.ramp_sweep.addItems(list(self.ramp_data[period].get("sweeps", {})))
+        self.ramp_sweep.blockSignals(False)
+        self.draw_ramp()
+
+    def draw_ramp(self, *_):
+        if self.ramp_data is None or self.result is None:
+            return
+        choice = self.selectors["ramp"].currentData()
+        if choice is None or choice["kind"] != "ramp_trace":
+            return
+        choice = dict(choice, period=self.ramp_period.currentText().lower(), sweep=self.ramp_sweep.currentText() or None)
+        self.show_figure("ramp", make_figure(self.result, choice, self.ramp_data))
+
+    def save(self):
+        if self.result is None or not self._display_valid:
+            return
+        folder = QFileDialog.getExistingDirectory(self, "Choose group-analysis output root")
+        if folder:
+            result, figures = self.result, self.save_figures.isChecked()
+            self.task(lambda log, cancel: save_group_results(result, folder, figures, cancel, log),
+                      lambda path: self.status.setText(f"Saved new group-analysis run: {path}"))
+
+    def stop(self):
+        if self.worker is not None:
+            self.worker.requestInterruption()
+            self.status.setText("Stopping after the current read/calculation; partial saves remain incomplete.")
+
+    def closeEvent(self, event):
+        if self.worker is not None:
+            self.stop()
+            event.ignore()
+            return
+        for key in self.preview_layouts:
+            self.clear_preview(key)
+        event.accept()

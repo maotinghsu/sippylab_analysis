@@ -1,0 +1,114 @@
+"""Isolated DLC worker, launched with DEEPLABCUT/python.exe by the video GUI.
+
+Never import sippylab_analysis here: its Qt/scientific environment is separate.
+Input: one JSON request file. Success: complete.json in a unique output folder.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+
+# Import shared filesystem helpers without importing the analysis package/Qt.
+sys.path.insert(0, str(Path(__file__).parent / "sippylab_analysis"))
+from video_storage import cache_lock
+from video_dlc import dlc_config_path
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("request", type=Path)
+    args = parser.parse_args()
+    request = json.loads(args.request.read_text(encoding="utf-8"))
+    if request.get("config"):
+        os.environ["WHISKER_DLC_CONFIG"] = request["config"]
+    if request.get("shuffle") is not None:
+        os.environ["WHISKER_DLC_SHUFFLE"] = str(request["shuffle"])
+    print(f"Tracking interpreter: {sys.executable}", flush=True)
+    if request.get("cache_dir"):
+        with cache_lock(request["cache_dir"]):
+            track_video(request)
+    else:
+        track_video(request)  # also supports the existing short smoke-test CLI
+
+
+def track_video(request):
+    """Infer, filter, and clean one local cam0 video using the existing model."""
+    # Import the user's existing cleanup, without its destructive temp-directory runner.
+    tracking_repo = Path(request.get("tracking_repo", Path(__file__).parent.parent / "Pupil_whisker_tracking"))
+    sys.path.insert(0, str(tracking_repo))
+    print("Loading the existing DeepLabCut environment and trained model...", flush=True)
+    import pandas as pd
+    import numpy as np
+    import deeplabcut
+    import yaml
+    from whisker_dlc import config
+    from whisker_dlc.tracking import clean_dlc_tracking
+
+    video = Path(request["video"]).resolve()
+    destination = Path(request["destination"]).resolve()
+    destination.mkdir(parents=True, exist_ok=True)
+    if any(destination.iterdir()):
+        raise ValueError(f"Tracking destination must be an empty reserved run: {destination}")
+    model_path = Path(request.get("config") or config.CONFIG_PATH)
+    model_text = model_path.read_text(encoding="utf-8")
+    project = yaml.safe_load(model_text)
+    shuffle = int(request.get("shuffle", config.SHUFFLE))
+    if project.get("engine", "pytorch") != "pytorch":
+        raise ValueError("This workflow expects the existing PyTorch DLC project.")
+    print(f"Model: {model_path}; iteration {project['iteration']}; shuffle {shuffle}", flush=True)
+    # A previous run's saved config may be selected after cancelled retraining.
+    # Keep it immutable and prevent DLC from relocating its project into outputs.
+    with dlc_config_path(model_path, project["project_path"]) as active_config:
+        deeplabcut.analyze_videos(str(active_config), [str(video)], videotype=".avi",
+                                  save_as_csv=False, shuffle=shuffle,
+                                  destfolder=str(destination))
+        deeplabcut.filterpredictions(str(active_config), [str(video)], videotype=".avi",
+                                     save_as_csv=False, shuffle=shuffle,
+                                     destfolder=str(destination))
+    filtered = list(destination.glob(video.stem + "*_filtered.h5"))
+    if len(filtered) != 1:
+        raise ValueError(f"Expected one filtered tracking file; found {len(filtered)}.")
+    raw = [p for p in destination.glob(video.stem + "*.h5") if p not in filtered]
+    if len(raw) != 1:
+        raise ValueError(f"Expected one raw tracking file; found {len(raw)}.")
+    cleaned = destination / "cleaned.h5"
+    shutil.copy2(filtered[0], cleaned)
+    clean_dlc_tracking(str(cleaned), bounds=request["bounds"])
+    data = pd.read_hdf(cleaned)
+    expected_n = request["frames"]
+    if len(data) != expected_n or not np.array_equal(data.index, np.arange(expected_n)):
+        raise ValueError(f"DLC produced {len(data)} frames; expected {expected_n}. No completion marker saved.")
+    bodyparts = ("Pupil_up", "Pupil_down", "Pupil_left", "Pupil_right",
+                 "face_1", "face_2", "face_3", "Whisker_1")
+    scorer = data.columns[0][0]
+    for bp in bodyparts:
+        for coord in ("x", "y", "likelihood"):
+            if (scorer, bp, coord) not in data.columns:
+                raise ValueError(f"Model output missing {bp}/{coord}")
+    metadata = dict(schema=1, video_identity=request["video_identity"],
+                    processing_video=str(video), interpreter=sys.executable,
+                    cleaned_file=cleaned.name, raw_file=raw[0].name,
+                    filtered_file=filtered[0].name, frames=len(data),
+                    scorer=str(scorer), config=str(model_path),
+                    config_sha256=hashlib.sha256(model_text.encode()).hexdigest(),
+                    iteration=project["iteration"], shuffle=shuffle,
+                    project_config=request.get("project_config", str(model_path)),
+                    snapshotindex=project.get("snapshotindex"),
+                    deeplabcut_version=deeplabcut.__version__, bounds=request["bounds"],
+                    cleanup=dict(p_cutoff=config.P_CUTOFF, jump_threshold=config.JUMP_THRESHOLD,
+                                 pupil_close_p=config.PUPIL_CLOSE_P,
+                                 pupil_min_open=config.PUPIL_MIN_OPEN_POINTS,
+                                 pupil_close_min_frames=config.PUPIL_CLOSE_MIN_FRAMES))
+    # Keep the exact inference configuration as provenance without modifying the model.
+    (destination / "model_config.yaml").write_text(model_text, encoding="utf-8")
+    temp = destination / "complete.json.tmp"
+    temp.write_text(json.dumps(metadata, indent=2, allow_nan=False), encoding="utf-8")
+    os.replace(temp, destination / "complete.json")
+    print(f"Tracking complete: {cleaned}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -152,3 +152,6 @@ secrets.json
 credentials.json
 config.local.py
 *_local.py
+
+# Local infusion validation artifacts
+.validation_infusion_*/

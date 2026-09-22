@@ -1,0 +1,542 @@
+"""Infusion group figures and versioned exports; plotting never changes analysis."""
+from pathlib import Path
+from collections import defaultdict
+from dataclasses import dataclass, asdict
+import csv
+import json
+
+import h5py
+import numpy as np
+from matplotlib.figure import Figure
+from matplotlib.colors import LogNorm, Normalize
+from matplotlib.patches import Patch
+
+from .analysis_helpers import save_figure_multi
+from .infusion_dataset import _write_node
+from .infusion_group import GroupParameters
+from .infusion_group_spectral import binned_heatmap, finite_mean
+from .infusion_group_traces import load_lfp_preview, load_ap_preview, load_ramp_preview
+from .video_storage import atomic_json, reserve_run, check_cancel, safe_component
+
+
+@dataclass(frozen=True)
+class HeatmapDisplay:
+    full_range: bool = True
+    start_s: float = -60.
+    end_s: float = 60.
+    auto_color: bool = True
+    color_min: float = -3.
+    color_max: float = 3.
+    scale: str = "linear"
+    frequency_bin_hz: float = 1.
+
+    def validate(self):
+        if self.scale != "linear":
+            raise ValueError("Power z-scores require a signed linear color scale")
+        if not np.isfinite(self.frequency_bin_hz) or self.frequency_bin_hz <= 0:
+            raise ValueError("Heatmap frequency bin width must be positive")
+        if not self.full_range and (not np.isfinite([self.start_s, self.end_s]).all() or self.start_s >= self.end_s):
+            raise ValueError("Heatmap time start must be before end")
+        if not self.auto_color:
+            if not np.isfinite([self.color_min, self.color_max]).all() or self.color_min >= self.color_max:
+                raise ValueError("Heatmap color minimum must be below maximum")
+
+
+def heatmap_settings(result, signal):
+    settings = HeatmapDisplay(**result.get("display_settings", {}).get("heatmaps", {}).get(signal, {}))
+    settings.validate()
+    return settings
+
+
+def group_title(group):
+    return (f"{group['signal'].upper()} | {group['treatment']} {group['dose_mg_kg']} mg/kg | "
+            f"{group['region']}" + (f" | {group['cell_type']}" if group["cell_type"] else ""))
+
+
+def figure_choices(result):
+    """Stable figure descriptors shared by GUI previews and batch saving."""
+    choices = []
+    for index, group in enumerate(result["groups"]):
+        title = group_title(group)
+        if group["signal"] == "ramp":
+            choices.append(dict(tab="ramp", kind="rheobase", index=index, title=title + " | Pre/post ramp rheobase"))
+            continue
+        if group["signal"] == "vm":
+            choices.append(dict(tab="vm", kind="mean", index=index, title=title + " | Pre/post Vm"))
+        if group.get("bins"):
+            for metric in ("mean", "power", "firing_rate") if group["signal"] == "vm" else ("mean", "power"):
+                choices.append(dict(tab="vm", kind="bins", metric=metric, index=index,
+                    title=title + f" | {group['bins']['interval_s']:g}-second Δ" + metric.replace("_", " ")))
+                if metric == "power":
+                    choices[-1]["title"] = title + f" | {group['bins']['interval_s']:g}-second power z-score"
+        choices.append(dict(tab="variability", kind="sd", index=index, title=title + " | Pre/post trace SD"))
+        for kind, label in (("power", f"Pre/post {group.get('comparison_power_low_hz', 1):g}–{group.get('comparison_power_high_hz', 4):g} Hz power z-score"), ("psd", "Pre/post PSD z-score"), ("heatmap", "Group heatmap")):
+            choices.append(dict(tab="power", kind=kind, index=index, title=title + " | " + label))
+    for index, record in enumerate(result["records"]):
+        meta = record["metadata"]
+        for signal in record["signals"]:
+            choices.append(dict(tab="power", kind="individual", index=index, signal=signal,
+                title=f"{meta['mouse_id']} / {meta['session_id']} | {signal.upper()} | Individual heatmap"))
+            bins = record["signals"][signal].get("bins")
+            if bins is not None:
+                for metric in (("mean", "power", "firing_rate") if signal == "vm" else ("mean", "power")):
+                    choices.append(dict(tab="vm", kind="individual_bins", metric=metric, index=index, signal=signal,
+                        title=f"{meta['mouse_id']} / {meta['session_id']} | {signal.upper()} | {bins['interval_s']:g}-second Δ{metric.replace('_', ' ')}"))
+                    if metric == "power":
+                        choices[-1]["title"] = choices[-1]["title"].replace("Δpower", "power z-score")
+        available = record.get("available_signals", list(record["signals"]))
+        if "vm" in available:
+            choices.append(dict(tab="ap_traces", kind="trace", view="ap_removed", index=index, signal="vm",
+                title=f"{meta['mouse_id']} / {meta['session_id']} | Raw / AP-removed Vm"))
+        if meta.get("raw_cell_id") is not None:
+            choices.append(dict(tab="ramp", kind="ramp_trace", index=index, signal="vm",
+                title=f"{meta['mouse_id']} / {meta['session_id']} | Ramp raw sweeps"))
+        if available:
+            label = " / ".join("Vm" if s == "vm" else "LFP" for s in ("vm", "lfp") if s in available)
+            choices.append(dict(tab="traces", kind="trace", view="signals", index=index,
+                signal="vm" if "vm" in available else "lfp",
+                title=f"{meta['mouse_id']} / {meta['session_id']} | {label} traces"))
+        if "lfp" in available:
+            choices.append(dict(tab="traces", kind="trace", view="lfp_filter", index=index, signal="lfp",
+                title=f"{meta['mouse_id']} / {meta['session_id']} | LFP before / after filtering"))
+    return choices
+
+
+def _paired_figure(group, metric):
+    fig = Figure(figsize=(10, 6), constrained_layout=True)
+    ax, delta_ax = fig.subplots(1, 2)
+    pairs = np.asarray([u[metric + "_pair"] for u in group["units"]])
+    valid = np.isfinite(pairs).all(axis=1)
+    pairs = pairs[valid]
+    stats = group[metric + "_statistics"]
+    for pair in pairs:
+        ax.plot([0, 1], pair, "o-", color="0.65", linewidth=.8, markersize=4)
+    if len(pairs):
+        ax.errorbar([0, 1], stats["mean"], yerr=stats["sem"] if len(pairs) > 1 else None,
+                    fmt="ko-", capsize=4, label="Mean ± SEM" if len(pairs) > 1 else "Mean (N=1)")
+        delta = pairs[:, 1]-pairs[:, 0]
+        delta_ax.scatter(np.zeros(len(delta)), delta, c="0.55")
+        delta_ax.errorbar([.2], [stats["delta_mean"]], yerr=[stats["delta_sem"]] if len(pairs) > 1 else None,
+                          fmt="ko", capsize=4)
+        ax.legend()
+    unit = "pA" if metric == "rheobase" else "mV" if group["signal"] == "vm" else "µV"
+    if metric == "power_zscore":
+        unit = "z-score"
+    label = dict(mean="Subthreshold Vm", power_zscore=f"{group.get('comparison_power_low_hz', 1):g}–{group.get('comparison_power_high_hz', 4):g} Hz power", sd="Within-window SD (ddof=0)", rheobase="Reviewed ramp rheobase")[metric]
+    ax.set(xticks=[0, 1], xticklabels=["PRE", "POST"], ylabel=label + f" ({unit})")
+    delta_ax.axhline(0, color="0.5", linestyle="--", linewidth=.7)
+    delta_ax.set(xticks=[0], xticklabels=["POST − PRE"], ylabel=f"Change ({unit})", xlim=(-.4, .6))
+    mouse_count = len({u["mouse_id"] for u, accepted in zip(group["units"], valid) if accepted})
+    p = f"p={stats['p_value']:.4g}" if np.isfinite(stats["p_value"]) else stats["test_status"]
+    fig.suptitle(f"{group_title(group)}\nPaired N={stats['n']} {group['unit_type']}s; {mouse_count} mice | Wilcoxon: {p}")
+    return fig
+
+
+def _heatmap(data, title, signal, intervals=None, display=None):
+    display = display or HeatmapDisplay()
+    display.validate()
+    fig = Figure(figsize=(11, 6), constrained_layout=True)
+    ax = fig.subplots()
+    times, frequency, psd = data["time_s"], data["frequency_hz"], data["psd"]
+    valid = np.isfinite(psd)
+    visible = np.ones(len(times), dtype=bool) if display.full_range else ((times >= display.start_s) & (times <= display.end_s))
+    candidates = psd[valid & visible[np.newaxis, :]]
+    units = "mV²/Hz" if signal == "vm" else "µV²/Hz"
+    if len(times) and (len(candidates) or not display.auto_color):
+        if display.auto_color:
+            high = max(float(np.max(np.abs(candidates))), 1e-12)
+            low = -high
+        else:
+            low, high = display.color_min, display.color_max
+        norm = Normalize(vmin=low, vmax=high)
+        if "frequency_edges_hz" in data:
+            time_edges = np.r_[times-data["step_s"]/2, times[-1]+data["step_s"]/2]
+            mesh = ax.pcolormesh(time_edges, data["frequency_edges_hz"], np.ma.masked_where(~valid, psd),
+                                 shading="flat", cmap="RdBu_r", norm=norm, rasterized=True)
+        else:
+            mesh = ax.pcolormesh(times, frequency, np.ma.masked_where(~valid, psd), shading="nearest", cmap="RdBu_r", norm=norm, rasterized=True)
+        fig.colorbar(mesh, ax=ax, label="Power z-score (PRE reference)")
+    else:
+        ax.text(.5, .5, "No valid PSD in the displayed time range", ha="center", transform=ax.transAxes)
+    if intervals is not None:
+        for start, stop in intervals:
+            ax.axvspan(start, stop, color="grey", alpha=.3)
+        ax.legend(handles=[Patch(color="grey", alpha=.3, label="Measured infusion TTL ON (data retained)")], loc="upper right")
+    else:
+        # Each hop reflects equal-weight units, not pooled recordings.
+        for time, fraction in zip(times, data["infusion_fraction"]):
+            if np.isfinite(fraction) and fraction > 0:
+                ax.axvspan(time, time+data["step_s"], color="grey", alpha=.35*fraction, linewidth=0)
+        ax.legend(handles=[Patch(color="grey", alpha=.35, label="Infusion shading ∝ fraction of contributing units")], loc="upper right")
+    ax.axvline(0, color="white", linestyle="--", linewidth=.7)
+    edges = data.get("frequency_edges_hz", frequency)
+    ax.set(ylabel="Frequency (Hz)", ylim=(edges[0], edges[-1]), title=title,
+           xlabel="Seconds from first measured infusion onset")
+    if not display.full_range:
+        ax.set_xlim(display.start_s, display.end_s)
+    return fig
+
+
+def bin_figure(result, choice):
+    metric = choice["metric"]
+    field = "power_zscore" if metric == "power" else metric+"_delta"
+    individual = choice["kind"] == "individual_bins"
+    if individual:
+        record = result["records"][choice["index"]]
+        signal = choice["signal"]
+        data = record["signals"][signal]["bins"]
+        mean, sem = data.get(field, np.full(len(data["time_s"]), np.nan)), None
+        count = np.isfinite(mean).astype(int)
+        fraction = data["infusion_fraction"]
+    else:
+        group = result["groups"][choice["index"]]
+        signal, data = group["signal"], group["bins"]
+        summary = data["metrics"][field]
+        mean, sem, count = summary["mean"], summary["sem"], summary["contributing_units"]
+        fraction = summary["infusion_fraction"]
+    fig = Figure(figsize=(11, 7), constrained_layout=True)
+    ax = fig.subplots()
+    time = data["time_s"]
+    if not individual:
+        for unit in data["units"]:
+            ax.plot(time, unit["metrics"][field]["values"], color=".7", linewidth=.8, alpha=.6)
+    label = "Recording" if individual else "Group mean ± SEM (N > 1)" if np.any(count > 1) else "Group mean (N ≤ 1)"
+    ax.plot(time, mean, "o-", color="black", markersize=3, label=label)
+    if sem is not None:
+        ax.fill_between(time, mean-sem, mean+sem, color="black", alpha=.15)
+    if individual:
+        for start, stop in record["infusion_intervals_s"]:
+            ax.axvspan(start, stop, color="grey", alpha=.25)
+    else:
+        for start, stop, amount in zip(data["start_s"], data["end_s"], fraction):
+            if np.isfinite(amount) and amount > 0:
+                ax.axvspan(start, stop, color="grey", alpha=.35*amount, linewidth=0)
+    units = "mV" if signal == "vm" else "µV"
+    label = f"Δ mean {'subthreshold Vm' if signal == 'vm' else 'LFP'} ({units})"
+    if metric == "power":
+        label = f"{data['power_low_hz']:g}–{data['power_high_hz']:g} Hz power (z-score)"
+    elif metric == "firing_rate":
+        label = "Δ Vm firing rate (Hz)"
+    ax.set(ylabel=label, title=choice["title"])
+    ax.axvline(0, color=".5", linestyle="--", linewidth=.7)
+    ax.axhline(0, color=".5", linestyle=":", linewidth=.7)
+    ax.legend(fontsize="small")
+    ax.set_xlabel("Seconds from first measured infusion onset")
+    return fig
+
+
+def trace_figure(preview, title, view="signals"):
+    fig = Figure(figsize=(11, 6), constrained_layout=True)
+    if preview is None:
+        ax = fig.subplots()
+        ax.axis("off")
+        ax.text(.5, .5, "Select a recording and click Load / refresh traces.\n"
+                "Native data are read on demand; saved inputs remain unchanged.", ha="center", transform=ax.transAxes)
+        return fig
+    if view == "ap_removed":
+        panels = [preview["signals"]["vm"], preview["cleaned_vm"]]
+    elif view == "lfp_filter":
+        panels = [dict(preview["signals"]["lfp"], line=preview["raw"], label="Before LFP filtering (QC gaps retained)"),
+                  preview["signals"]["lfp"]]
+    else:
+        panels = [preview["signals"][s] for s in ("vm", "lfp") if s in preview["signals"]]
+    axes = fig.subplots(len(panels), 1, sharex=True, sharey=view in {"lfp_filter", "ap_removed"}, squeeze=False).ravel()
+    for ax, panel in zip(axes, panels):
+        line = panel["line"]
+        artist, = ax.plot(line["time_s"], line["values"], color="black", linewidth=.6)
+        artist.get_path().should_simplify = False
+        for start, stop in preview["infusion_intervals_s"]:
+            ax.axvspan(start, stop, color="grey", alpha=.3)
+        for start, stop in panel["gaps_s"]:
+            ax.axvspan(start, stop, color="purple", alpha=.2)
+        for start, stop in panel["edge_intervals_s"]:
+            ax.axvspan(start, stop, color="orange", alpha=.2)
+        ax.set(ylabel=f"Voltage ({panel['units']})", title=panel["label"], xlim=preview["bounds_s"])
+    axes[-1].set_xlabel("Seconds from first measured infusion onset")
+    axes[0].legend(handles=[Patch(color="grey", alpha=.3, label="Infusion TTL ON"),
+                           Patch(color="purple", alpha=.2, label="QC / nonfinite gap"),
+                           Patch(color="orange", alpha=.2, label="Filter edge guard / too short")], fontsize="small", loc="upper right")
+    fig.suptitle(title + "\nEvery native sample; no trace downsampling")
+    return fig
+
+
+def method_caption(result, choice):
+    p = GroupParameters(**result["parameters"])
+    if choice["kind"] == "ramp_trace":
+        return "Saved reviewed ramp sweeps; every native sample; thresholds are not recalculated"
+    if choice["kind"] == "rheobase":
+        return "Reviewed means; " + ("three accepted sweeps required per side" if p.ramp_require_three else "at least one accepted sweep per side; counts exported")
+    if choice["kind"] == "sd":
+        return (f"SD windows: PRE {p.sd_pre_start_s:g}…{p.sd_pre_end_s:g} s from first onset; "
+                f"POST {p.sd_post_start_s:g}…{p.sd_post_end_s:g} s from final offset; ddof=0")
+    if choice["kind"] == "trace":
+        if choice.get("view") == "ap_removed":
+            return "Raw / existing cell-type-aware AP removal; complete finite segments before cropping; every native sample"
+        record = result["records"][choice["index"]]
+        available = record.get("available_signals", list(record["signals"]))
+        descriptions = []
+        if "vm" in available and choice.get("view") != "lfp_filter":
+            descriptions.append("Recorded Vm with APs")
+        if "lfp" in available:
+            descriptions.append(f"LFP: {p.lfp_low_hz:g}–{p.lfp_high_hz:g} Hz, zero phase; {3/p.lfp_low_hz:g} s edge guards"
+                                if p.lfp_filter_enabled else "LFP: filter disabled")
+        return "; ".join(descriptions) + "; signal-specific gaps retained"
+    signal = choice.get("signal") or result["groups"][choice["index"]]["signal"]
+    if choice.get("metric") == "firing_rate":
+        text = "Unique AP peaks on recorded Vm; cell-type-aware dV/dt detection; AP count / valid seconds"
+    else:
+        text = "Vm: existing AP removal" if signal == "vm" else (
+            f"LFP: {p.lfp_low_hz:g}–{p.lfp_high_hz:g} Hz Butterworth, zero phase; edges {3/p.lfp_low_hz:g} s excluded"
+            if p.lfp_filter_enabled else "LFP: unfiltered")
+    if choice["kind"] in {"power", "psd", "heatmap", "individual"} or choice.get("metric") == "power":
+        text += f"\nHann {p.spectral_window_s:g} s; step {p.spectral_step_s:g} s ({p.overlap_fraction:.0%} overlap); Δf ≈ {1/p.spectral_window_s:g} Hz"
+    if signal == "lfp" and p.lfp_filter_enabled:
+        text += "\nPower near filter cutoffs is attenuated."
+    if choice["kind"] in {"bins", "individual_bins"}:
+        text += f"\n{p.interval_s:g}-second intervals; coverage ≥ {p.min_coverage:.0%}"
+        if choice["metric"] == "power":
+            text += f"; integrated {p.bin_power_low_hz:g}–{p.bin_power_high_hz:g} Hz power"
+        if choice["metric"] != "power":
+            text += f"\nΔ = interval − recording PRE baseline ({p.pre_start_s:g}…{p.pre_end_s:g} s from first onset)"
+    if choice["kind"] in {"power", "psd", "heatmap", "individual"} or choice.get("metric") == "power":
+        text += f"\nz = (power − PRE mean) / PRE SD; PRE {p.pre_start_s:g}…{p.pre_end_s:g} s; normalize each recording before group averaging"
+    if choice["kind"] in {"heatmap", "individual"}:
+        text += f"; display bins {heatmap_settings(result, signal).frequency_bin_hz:g} Hz"
+    return text
+
+
+def make_figure(result, choice, trace_data=None):
+    fig = _make_figure(result, choice, trace_data)
+    original = fig._suptitle.get_text() if fig._suptitle else ""
+    fig.suptitle((original + "\n" if original else "") + method_caption(result, choice), fontsize=11)
+    return fig
+
+
+def _make_figure(result, choice, trace_data=None):
+    if choice["kind"] == "ramp_trace":
+        return ramp_trace_figure(trace_data, choice)
+    if choice["kind"] == "trace":
+        return trace_figure(trace_data, choice["title"], choice.get("view", "signals"))
+    if choice["kind"] in {"bins", "individual_bins"}:
+        return bin_figure(result, choice)
+    if choice["kind"] == "individual":
+        record = result["records"][choice["index"]]
+        display = heatmap_settings(result, choice["signal"])
+        return _heatmap(binned_heatmap(record["signals"][choice["signal"]]["spectrum"], display.frequency_bin_hz),
+                        choice["title"], choice["signal"], record["infusion_intervals_s"], display)
+    group = result["groups"][choice["index"]]
+    if choice["kind"] in {"mean", "power", "sd", "rheobase"}:
+        return _paired_figure(group, "power_zscore" if choice["kind"] == "power" else choice["kind"])
+    if choice["kind"] == "heatmap":
+        display = heatmap_settings(result, group["signal"])
+        return _heatmap(group_heatmap(result, group, display), choice["title"] + f" | {group['unit_type']}-weighted",
+                        group["signal"], display=display)
+    fig = Figure(figsize=(8, 5), constrained_layout=True)
+    ax = fig.subplots()
+    for period, color in (("pre", "black"), ("post", "red")):
+        values = group[period+"_psd_zscore"]
+        ax.plot(group["frequency_hz"], values, color=color, label=period.upper())
+    units = "mV²/Hz" if group["signal"] == "vm" else "µV²/Hz"
+    ax.axhline(0, color=".5", linestyle=":")
+    ax.set(xlabel="Frequency (Hz)", ylabel="PSD z-score (PRE reference)",
+           xlim=(group["frequency_hz"][0], group["frequency_hz"][-1]), title=choice["title"])
+    ax.legend()
+    return fig
+
+
+def group_heatmap(result, group, display):
+    units = defaultdict(list)
+    signal, times = group["signal"], group["time_s"]
+    last = None
+    for record in result["records"]:
+        meta = record["metadata"]
+        if signal not in record["signals"] or any(meta[k] != group[k] for k in ("treatment", "dose_mg_kg")):
+            continue
+        if meta[signal+"_region"] != group["region"] or (signal == "vm" and meta["cell_type"] != group["cell_type"]):
+            continue
+        last = binned_heatmap(record["signals"][signal]["spectrum"], display.frequency_bin_hz)
+        values = np.full((len(last["frequency_hz"]), len(times)), np.nan)
+        values[:, np.searchsorted(times, last["time_s"])] = last["psd"]
+        unit = (meta["mouse_id"], meta["recording_date"], meta["raw_cell_id"]) if signal == "vm" else (meta["mouse_id"],)
+        units[unit].append(values)
+    values = [finite_mean(repeats) for repeats in units.values()]
+    return dict(last, time_s=times, psd=finite_mean(values), infusion_fraction=group["infusion_fraction"],
+                contributing_units=np.isfinite(values).sum(axis=0))
+
+
+def ramp_trace_figure(data, choice):
+    fig = Figure(figsize=(11, 6), constrained_layout=True)
+    period, key = choice.get("period", "pre"), choice.get("sweep")
+    sweeps = (data or {}).get(period, {}).get("sweeps", {})
+    if key is None and sweeps:
+        key = next(iter(sweeps))
+    if key not in sweeps:
+        ax = fig.subplots()
+        ax.axis("off")
+        ax.text(.5, .5, f"{period.upper()}: no saved raw ramp sweep" if data is not None else
+                "Select a recording and load ramp sweeps.", ha="center", transform=ax.transAxes)
+        return fig
+    sweep = sweeps[key]
+    fs = float(sweep["sampling_rate_hz"])
+    axes = fig.subplots(2, 1, sharex=True)
+    for ax, field, label in zip(axes, ("vm_mV", "current_pA"), ("Vm (mV)", "Current (pA)")):
+        values = np.asarray(sweep[field])
+        artist, = ax.plot(np.arange(len(values))/fs, values, color="black", linewidth=.6)
+        artist.get_path().should_simplify = False
+        if "injection_window_s" in sweep:
+            ax.axvspan(*sweep["injection_window_s"], color="orange", alpha=.15)
+        threshold = int(sweep.get("threshold_sample", -1))
+        if 0 <= threshold < len(values):
+            ax.axvline(threshold/fs, color="red", linestyle="--", linewidth=.7)
+            ax.plot([threshold/fs], [values[threshold]], "ro", markersize=4)
+        ax.set_ylabel(label)
+    axes[-1].set_xlabel("Seconds from sweep start")
+    state = "Accepted" if sweep.get("accepted") else "Rejected"
+    axes[0].set_title(f"{period.upper()} / {key} | {state} | rheobase {sweep.get('rheobase_pA', np.nan):g} pA\n"
+                      + sweep.get("exclusion_reason", ""))
+    return fig
+
+
+def export_tables(result):
+    recordings, units, statistics, ramps, baselines = [], [], [], [], []
+    for record in result["records"]:
+        meta = record["metadata"]
+        for signal, data in record["signals"].items():
+            row = {k: meta[k] for k in ("path", "mouse_id", "recording_date", "raw_cell_id", "session_id", "treatment", "dose_mg_kg", "cell_type", "vm_region", "lfp_region")}
+            row["signal"] = signal
+            spec = data["spectrum"]
+            for prefix in ("comparison", "interval"):
+                row.update({prefix+"_baseline_"+k: v for k,v in spec[prefix+"_baseline"].items()})
+            for i, frequency in enumerate(spec["frequency_hz"]):
+                baselines.append(dict(path=meta["path"], session_id=meta["session_id"], signal=signal,
+                    frequency_hz=frequency, **{k: v[i] for k,v in spec["psd_baseline"].items()}))
+            row.update({k: data["spectrum"][k] for k in ("window_s", "effective_window_s", "step_s", "overlap_fraction", "native_frequency_spacing_hz", "method")})
+            row.update({"filter_"+k: v for k, v in data["filter"].items() if not isinstance(v, list)})
+            for period in ("pre", "post"):
+                row.update({period+"_"+k: v for k, v in data["windows"][period].items()})
+                sd = data.get("sd_windows", data["windows"])[period]
+                row[period+"_sd"] = sd["sd"]
+                row.update({"sd_"+period+"_"+key: value for key, value in sd.items() if key != "mean"})
+                row.update({period+"_"+k: data["spectrum"][period+"_"+k] for k in ("power", "spectral_coverage", "spectral_windows", "spectral_reason")})
+                row.update({period+"_"+k: spec[period+"_"+k] for k in ("power_zscore", "comparison_power", "comparison_coverage", "comparison_windows", "comparison_reason")})
+            row.update(comparison_power_low_hz=spec["comparison_power_low_hz"], comparison_power_high_hz=spec["comparison_power_high_hz"])
+            recordings.append(row)
+        if "ramp" in record:
+            row = {k: meta[k] for k in ("path", "mouse_id", "recording_date", "raw_cell_id", "session_id", "treatment", "dose_mg_kg", "cell_type", "vm_region")}
+            row.update(require_three=record["ramp"]["require_three"], paired_eligible=bool(np.isfinite(record["ramp"]["pair"]).all()), reason=record["ramp"]["reason"])
+            for period, data in record["ramp"]["periods"].items():
+                row.update({period+"_"+k: v for k, v in data.items()})
+            ramps.append(row)
+    for group in result["groups"]:
+        identity = {k: group[k] for k in ("signal", "treatment", "dose_mg_kg", "region", "cell_type", "unit_type")}
+        if group["signal"] != "ramp":
+            p = GroupParameters(**result["parameters"])
+            identity.update({key: getattr(p, key) for key in ("sd_pre_start_s", "sd_pre_end_s", "sd_post_start_s", "sd_post_end_s")})
+        metrics = ("rheobase",) if group["signal"] == "ramp" else ("mean", "sd", "power") if group["signal"] == "vm" else ("sd", "power")
+        if group["signal"] != "ramp":
+            metrics += ("comparison_power", "power_zscore")
+            identity.update(comparison_power_low_hz=group["comparison_power_low_hz"], comparison_power_high_hz=group["comparison_power_high_hz"])
+        for unit in group["units"]:
+            row = dict(identity, unit=json.dumps(unit["unit"]), mouse_id=unit["mouse_id"], recordings=unit["recordings"])
+            for metric in metrics:
+                pair = unit[metric+"_pair"]
+                row.update({"pre_"+metric: pair[0], "post_"+metric: pair[1], "delta_"+metric: pair[1]-pair[0],
+                            "paired_recordings_"+metric: unit["paired_recordings"][metric]})
+            units.append(row)
+        for metric in metrics:
+            stats = group[metric+"_statistics"]
+            mice = {u["mouse_id"] for u in group["units"] if np.isfinite(u[metric+"_pair"]).all()}
+            statistics.append(dict(identity, metric=metric, n=stats["n"], mouse_count=len(mice), pre_mean=stats["mean"][0],
+                post_mean=stats["mean"][1], pre_sem=stats["sem"][0], post_sem=stats["sem"][1],
+                **{k: stats[k] for k in ("delta_mean", "delta_sem", "p_value", "test", "test_status")}))
+    skipped = [dict(path=r["metadata"]["path"], session_id=r["metadata"]["session_id"], signal=r.get("signal", ""), reason=r["reason"]) for r in result["skipped"]]
+    return dict(recordings=recordings, ramps=ramps, units=units, statistics=statistics, skipped=skipped, spectral_baselines=baselines,
+                **export_bin_tables(result))
+
+
+def export_bin_tables(result):
+    recordings, units, groups = [], [], []
+    for record in result["records"]:
+        meta = record["metadata"]
+        for signal, item in record["signals"].items():
+            bins = item.get("bins")
+            if bins is None:
+                continue
+            for i in range(len(bins["time_s"])):
+                row = {key: meta[key] for key in ("path", "mouse_id", "recording_date", "raw_cell_id", "session_id",
+                                                 "treatment", "dose_mg_kg", "cell_type", "vm_region", "lfp_region")}
+                row.update(signal=signal)
+                row.update({key: value[i] if isinstance(value, (list, np.ndarray)) else value for key, value in bins.items()})
+                recordings.append(row)
+    for group in result["groups"]:
+        bins = group.get("bins")
+        if not bins:
+            continue
+        identity = {key: group[key] for key in ("signal", "treatment", "dose_mg_kg", "region", "cell_type", "unit_type")}
+        for metric, summary in bins["metrics"].items():
+            for i, start in enumerate(bins["start_s"]):
+                base = dict(identity, metric=metric, start_s=start, end_s=bins["end_s"][i],
+                            interval_s=bins["interval_s"],
+                            power_low_hz=bins["power_low_hz"], power_high_hz=bins["power_high_hz"])
+                groups.append(dict(base, **{key: value[i] for key, value in summary.items()}))
+                for unit in bins["units"]:
+                    units.append(dict(base, unit=" / ".join(str(v) for v in unit["unit"]),
+                                      **{key: value[i] for key, value in unit["metrics"][metric].items()}))
+    return dict(bins_recordings=recordings, bins_units=units, bins_groups=groups)
+
+
+def save_group_results(result, output_root, save_figures=True, cancel=lambda: False, log=lambda message: None):
+    """Publish completion last; cancelled/failed exports never replace old runs."""
+    settings = {signal: asdict(heatmap_settings(result, signal)) for signal in ("vm", "lfp")}
+    result = dict(result, display_settings=dict(heatmaps=settings))
+    result["heatmaps"] = dict(recordings={str(i): {s: binned_heatmap(d["spectrum"], settings[s]["frequency_bin_hz"])
+        for s,d in r["signals"].items()} for i,r in enumerate(result["records"])},
+        groups={str(i): group_heatmap(result, g, HeatmapDisplay(**settings[g["signal"]]))
+                for i,g in enumerate(result["groups"]) if g["signal"] != "ramp"})
+    folder = reserve_run(Path(output_root) / "Infusion_Group")
+    check_cancel(cancel)
+    atomic_json(folder / "parameters.json", result["parameters"])
+    atomic_json(folder / "selection.json", result["selection"])
+    atomic_json(folder / "display_settings.json", result["display_settings"])
+    with h5py.File(folder / "group_results.h5", "x") as handle:
+        handle.attrs["schema_version"] = "infusion_group_v3"
+        for key, value in result.items():
+            check_cancel(cancel)
+            _write_node(handle, key, value)
+    for name, rows in export_tables(result).items():
+        columns = list(dict.fromkeys(key for row in rows for key in row)) if rows else ["status"]
+        with (folder / (name + ".csv")).open("x", newline="", encoding="utf-8-sig") as stream:
+            writer = csv.DictWriter(stream, fieldnames=columns)
+            writer.writeheader()
+            writer.writerows(rows)
+    if save_figures:
+        for index, choice in enumerate(figure_choices(result)):
+            check_cancel(cancel)
+            log(f"Saving figure {index+1}: {choice['title']}")
+            trace_data = None
+            if choice["kind"] == "trace":
+                loader = load_ap_preview if choice.get("view") == "ap_removed" else load_lfp_preview
+                trace_data = loader(result["records"][choice["index"]]["metadata"], GroupParameters(**result["parameters"]), cancel=cancel)
+            elif choice["kind"] == "ramp_trace":
+                trace_data = load_ramp_preview(result["records"][choice["index"]]["metadata"], cancel)
+            fig = make_figure(result, choice, trace_data)
+            if choice["kind"] in {"individual", "individual_bins", "trace", "ramp_trace"}:
+                signal = choice["signal"]
+                region = result["records"][choice["index"]]["metadata"][signal+"_region"]
+            else:
+                group = result["groups"][choice["index"]]
+                signal, region = group["signal"], group["region"]
+            figure_folder = folder / ("LFP" if signal == "lfp" else "Whole_cell") / safe_component(region, "Brain region")
+            figure_folder.mkdir(parents=True, exist_ok=True)
+            save_figure_multi(fig, str(figure_folder), f"Fig{index+1:03d}_{choice['kind']}")
+            fig.clear()
+            if choice["kind"] == "ramp_trace":
+                for period, ramp in trace_data.items():
+                    for sweep_index, sweep in enumerate(ramp.get("sweeps", {})):
+                        check_cancel(cancel)
+                        fig = make_figure(result, dict(choice, period=period, sweep=sweep), trace_data)
+                        save_figure_multi(fig, str(figure_folder), f"Fig{index+1:03d}_ramp_{period}_{sweep_index+1:03d}")
+                        fig.clear()
+    check_cancel(cancel)
+    atomic_json(folder / "complete.json", dict(schema="infusion_group_v3", dataset="group_results.h5"))
+    return folder

@@ -32,6 +32,13 @@ import contextlib
 
 import numpy as np
 
+# Initialize SciPy's native LAPACK before OpenCV loads its Windows DLLs. On this
+# workstation the opposite order can terminate python.exe during Savitzky–Golay
+# filtering (a native error, not a catchable Python exception). No env is changed.
+if sys.platform == "win32":
+    from scipy.linalg import lstsq as _initialize_lapack
+    _initialize_lapack(np.eye(2), np.ones(2))
+
 # Force the NON-interactive Agg backend: matplotlib must NOT open its own figure
 # windows. Previews are rendered into Qt windows by MatplotlibPreviewPatch, and
 # saving goes through save_figure_multi. With an interactive backend (Qt5Agg) +
@@ -2852,6 +2859,21 @@ class MainWindow(QMainWindow):
 
 
 def main():
+    import argparse
+    parser = argparse.ArgumentParser(description="sippylab analysis GUI")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--videos-only", action="store_true")
+    modes.add_argument("--wavesurfer", action="store_true")
+    modes.add_argument("--infusion-wavesurfer", action="store_true")
+    modes.add_argument("--infusion-group", action="store_true")
+    parser.add_argument("--check-launcher", action="store_true",
+                        help="Check GUI dependencies and interpreter, then exit")
+    args = parser.parse_args()
+    if args.check_launcher:
+        import sippylab_analysis
+        from sippylab_analysis.video_gui import VideoWindow
+        print(f"GUI launcher OK: {sys.executable}")
+        return
     app = QApplication.instance() or QApplication(sys.argv)
     # Bump the global app font ~+2pt for readability (tabs, labels, buttons).
     _f = app.font()
@@ -2862,7 +2884,22 @@ def main():
     app.setQuitOnLastWindowClosed(True)
     # NOTE: no plt.ion() — the Agg backend is non-interactive on purpose, so
     # matplotlib never opens its own figure windows; previews are Qt-only.
-    win = MainWindow()
+    from sippylab_analysis.video_gui import ModeDialog, VideoWindow
+    mode = ("video" if args.videos_only else "wavesurfer" if args.wavesurfer else "infusion" if args.infusion_wavesurfer
+            else "infusion_group" if args.infusion_group else None)
+    if mode is None:
+        chooser = ModeDialog()
+        if chooser.exec_() != QDialog.Accepted:
+            return
+        mode = chooser.mode
+    if mode == "infusion_group":
+        from sippylab_analysis.infusion_group_gui import InfusionGroupWindow
+        win = InfusionGroupWindow()
+    elif mode == "infusion":
+        from sippylab_analysis.infusion_gui import InfusionWindow
+        win = InfusionWindow()
+    else:
+        win = VideoWindow() if mode == "video" else MainWindow()
     win.show()
     rc = app.exec_()
     # Hard-exit so any lingering Qt/matplotlib state or non-daemon helper can't
