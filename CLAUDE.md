@@ -279,8 +279,9 @@ absolute values remain. Persist absolute/baseline/delta values, reasons and
 coverage. Independent SD-window controls in step 4 default to -60..0 relative
 to first onset / 0..60 relative to final offset; they affect only SD comparisons.
 Store sd_windows and export their absolute boundaries/coverage separately from
-other PRE/POST results. Heatmap time range and per-signal signed linear color limits
-redraw without analysis; auto limits are symmetric around zero using visible z-scores. Display settings
+other PRE/POST results. Heatmap time range and per-signal linear color limits
+redraw without analysis; Vm auto limits start at zero in mV²/Hz, while LFP limits
+are symmetric around zero using visible z-scores. Display settings
 are saved in display_settings.json and HDF5 and applied to exported figures.
 
 Validation of editable controls/native traces: 236 relevant regression tests
@@ -309,15 +310,18 @@ compilation/import and offscreen GUI checks passed. Synthetic HDF5/CSV and all
 screenshots were inspected in `.validation_infusion_bins_views_01`. Existing
 WaveSurfer-version warning remains. No source datasets were overwritten.
 
-Power plots now use selected-PRE z-scores, separately per recording and frequency
+LFP power plots use selected-PRE z-scores, separately per recording and frequency
 or integrated band. PRE population SD (ddof=0) uses complete Hann spectral windows,
 including for interval power. At least two windows, adequate coverage and nonconstant
 PRE power are required; invalid references produce NaN/reasons. Preserve absolute
 PSD/power and add explicitly named z-score fields and baseline mean/SD/counts.
-Normalize recordings before averaging repeats and biological units. Heatmap display
+Normalize LFP recordings before averaging repeats and biological units. Vm power
+stays absolute: spectra/heatmaps in mV²/Hz and interval/PRE-POST band power in mV².
+Do not calculate Vm z-scores or require a variable PRE baseline for Vm power.
+Heatmap display
 band width defaults to 1 Hz independently of the retained 2 s Hann window / .5 s hop;
 never use display bins finer than native FFT spacing. Integrate/average density over
-display bands before their own PRE normalization; comparison power is independent
+display bands before LFP-only PRE normalization; comparison power is independent
 of display binning. Remove fraction/N auxiliary panels while exporting counts.
 Individual shading uses actual DO2 ON intervals; group shading
 is proportional to the fraction of contributing units infusing, preserving
@@ -326,7 +330,7 @@ figures (also SD/rheobase) show paired units, means/SEM and unadjusted two-sided
 (N<2 unavailable, all-zero differences p=1). No between-condition or heatmap-pixel
 tests. Figures preview in Qt with navigation; output is a NEW
 Infusion_Group/run_NNN with selection/parameters JSON, numerical group_results.h5
-(group schema v3), recordings/ramps/units/statistics/skipped/bins/spectral-baselines CSVs and optional SVG/PNG. Figure folders use
+(group schema v4), recordings/ramps/units/statistics/skipped/bins/spectral-baselines CSVs and optional SVG/PNG. Figure folders use
 Whole_cell/<region> or LFP/<region>. Completion is published last; cancellations
 leave incomplete runs rather than overwriting old ones. Parameter/selection edits
 invalidate displayed results, preventing stale exports.
@@ -338,7 +342,17 @@ input at native rate, shared time/voltage axes, full/custom range and retained Q
 gaps. Remove APs on full finite segments before cropping. Missing ramps/Vm remain
 explicitly unavailable, including LFP-only sessions. Applied parameters and valid
 heatmap display settings persist in user-local Qt settings (Sippylab/InfusionGroup,
-setup_v1); reset and validation fallbacks are supported. Tests use isolated stores.
+setup_v2); reset and validation fallbacks are supported. Migrate setup_v1 while
+retaining parameters, time ranges, frequency bins and LFP colors; reset only Vm
+colors to automatic nonnegative PSD limits. Z-score/baseline-distribution fields
+are LFP-only in v4; heatmap exports identify their units and normalization.
+Tests use isolated stores.
+
+Vm/LFP units correction validated 2026-09-22: 251 tests passed against the staged
+code; two local-example checks skipped. Compilation and GUI launcher checks passed.
+Vm interval power and Vm/LFP heatmaps were visually inspected; 27 PNG/SVG figure
+pairs exported. Tests verify physical Vm power with constant/missing PRE, LFP-only
+z-score fields, v4 export units, and migration of existing settings.
 
 Power/viewer update validated 2026-09-21: 313 distinct tests passed against an
 isolated copy of the staged infusion workflow and required shared components;

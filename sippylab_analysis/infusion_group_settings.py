@@ -12,9 +12,10 @@ class GroupSettings:
 
     def load(self):
         defaults = asdict(GroupParameters())
-        display = {s: asdict(HeatmapDisplay()) for s in ("vm", "lfp")}
+        display = {s: asdict(HeatmapDisplay.for_signal(s)) for s in ("vm", "lfp")}
+        legacy = not self.store.contains("setup_v2")
         try:
-            saved = json.loads(self.store.value("setup_v1", "{}"))
+            saved = json.loads(self.store.value("setup_v1" if legacy else "setup_v2", "{}"))
         except (TypeError, ValueError):
             saved = {}
         if not isinstance(saved, dict):
@@ -45,7 +46,10 @@ class GroupSettings:
             try:
                 config = incoming.get("heatmaps", {}).get(signal, {})
                 candidate = {k: config.get(k,v) for k,v in display[signal].items()}
-                HeatmapDisplay(**candidate).validate()
+                if legacy and signal == "vm":
+                    # Old Vm limits were z-scores; keep time/bin settings but reset colors.
+                    candidate.update(auto_color=True, color_min=0., color_max=1., scale="linear")
+                HeatmapDisplay(**candidate).validate(signal)
                 display[signal] = candidate
             except (AttributeError, TypeError, ValueError):
                 pass
@@ -54,11 +58,12 @@ class GroupSettings:
 
     def save(self, parameters, display_settings):
         GroupParameters(**parameters).validate()
-        for config in display_settings["heatmaps"].values():
-            HeatmapDisplay(**config).validate()
-        self.store.setValue("setup_v1", json.dumps(dict(parameters=parameters, display_settings=display_settings)))
+        for signal, config in display_settings["heatmaps"].items():
+            HeatmapDisplay(**config).validate(signal)
+        self.store.setValue("setup_v2", json.dumps(dict(parameters=parameters, display_settings=display_settings)))
         self.store.sync()
 
     def reset(self):
         self.store.remove("setup_v1")
+        self.store.remove("setup_v2")
         self.store.sync()

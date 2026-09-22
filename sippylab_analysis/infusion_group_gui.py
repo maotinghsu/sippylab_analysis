@@ -29,7 +29,7 @@ class InfusionGroupWindow(QWidget):
         self._applied_parameters, restored_display = self.settings.load()
         self._restoring = False
         self.ramp_data = None
-        self.display_settings = dict(heatmaps={s: asdict(HeatmapDisplay()) for s in ("vm", "lfp")})
+        self.display_settings = dict(heatmaps={s: asdict(HeatmapDisplay.for_signal(s)) for s in ("vm", "lfp")})
         self._display_valid = True
         self._return_tab = None
         root = QVBoxLayout(self)
@@ -121,7 +121,7 @@ class InfusionGroupWindow(QWidget):
                 button.clicked.connect(lambda: self.recalculate("vm"))
                 controls.addWidget(button)
                 self.edit_controls.append(button)
-                note = QLabel("Power uses PRE-reference z-scores. Mean voltage and firing rate show differences from PRE (step 1). "
+                note = QLabel("Vm power uses mV²; LFP power uses PRE-reference z-scores. Mean voltage and firing rate show differences from PRE (step 1). "
                               "Absolute values and baselines are exported. Bins align to first infusion onset.")
                 note.setWordWrap(True)
                 layout.addWidget(note)
@@ -310,7 +310,7 @@ class InfusionGroupWindow(QWidget):
             time.addWidget(QLabel(label))
             time.addWidget(spin)
         self.heatmap_colors = {}
-        for signal, units in (("vm", "z-score"), ("lfp", "z-score")):
+        for signal, units in (("vm", "mV²/Hz"), ("lfp", "z-score")):
             row = QHBoxLayout()
             layout.addLayout(row)
             row.addWidget(QLabel(f"{signal.upper()} colors ({units})"))
@@ -327,8 +327,9 @@ class InfusionGroupWindow(QWidget):
             row.addWidget(auto)
             row.addWidget(scale)
             low, high = QDoubleSpinBox(), QDoubleSpinBox()
-            for label, spin, value in (("Minimum", low, -3.), ("Maximum", high, 3.)):
-                spin.setRange(-1e12, 1e12)
+            defaults = HeatmapDisplay.for_signal(signal)
+            for label, spin, value in (("Minimum", low, defaults.color_min), ("Maximum", high, defaults.color_max)):
+                spin.setRange(0 if signal == "vm" else -1e12, 1e12)
                 spin.setDecimals(8)
                 spin.setValue(value)
                 row.addWidget(QLabel(label))
@@ -365,7 +366,7 @@ class InfusionGroupWindow(QWidget):
                     end_s=self.heatmap_end.value(), auto_color=colors["auto"].isChecked(),
                     color_min=colors["low"].value(), color_max=colors["high"].value(), scale=colors["scale"].currentData(),
                     frequency_bin_hz=colors["bin"].value())
-                config.validate()
+                config.validate(signal)
                 window = self.result["parameters"]["spectral_window_s"] if self.result is not None else self.spins["spectral_window_s"].value()
                 if config.frequency_bin_hz + 1e-9 < 1/window:
                     raise ValueError(f"Display Δf must be at least the native spacing ({1/window:g} Hz)")
@@ -392,10 +393,10 @@ class InfusionGroupWindow(QWidget):
         filtering = (f"LFP edge guard: {3/self.spins['lfp_low_hz'].value():g} s per segment end; power near cutoffs is attenuated."
                      if self.filter_enabled.isChecked() else "LFP filter disabled: SD/power use unfiltered LFP.")
         self.method_label.setText(f"Power: Hann {window:g} s / step {step:g} s; {overlap}; frequency spacing ≈ {1/window:g} Hz.\n"
-            "PRE/POST power uses the selected band and PRE-reference z-scores. Vm uses existing AP removal.\n"
+            "PRE/POST power: Vm in mV²; LFP in PRE-reference z-scores. Vm uses existing AP removal.\n"
             f"{self.spins['interval_s'].value() if 'interval_s' in self.spins else 10:g}-second intervals: means, Vm firing rate (AP count / valid seconds), and "
             f"{self.spins['bin_power_low_hz'].value():g}–{self.spins['bin_power_high_hz'].value():g} Hz power. "
-            "Power is standardized to PRE; voltage/rate differences use PRE means.\n" + filtering)
+            "LFP power is standardized to PRE; Vm power is absolute; voltage/rate differences use PRE means.\n" + filtering)
 
     def parameters(self):
         return GroupParameters(**{key: spin.value() for key, spin in self.spins.items()},

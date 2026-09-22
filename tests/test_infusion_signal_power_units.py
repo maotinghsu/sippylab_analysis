@@ -1,0 +1,108 @@
+"""Vm retains physical power units; only LFP is PRE standardized."""
+from dataclasses import asdict
+import json
+
+import h5py
+import numpy as np
+from PyQt5.QtCore import QSettings
+
+from sippylab_analysis.infusion_group import GroupParameters, analyze_recording, build_groups, spectral_series, interval_bins
+from sippylab_analysis.infusion_group_spectral import binned_heatmap
+from sippylab_analysis.infusion_group_plots import figure_choices, make_figure, export_tables, save_group_results, HeatmapDisplay
+from sippylab_analysis.infusion_group_settings import GroupSettings
+from sippylab_analysis.infusion_dataset import _read_node
+from test_infusion_group import numerical_session, metadata
+
+
+def result_with_constant_pre():
+    p = GroupParameters(lfp_filter_enabled=False)
+    record = analyze_recording(numerical_session(), metadata(), p)
+    return dict(parameters=asdict(p), selection=[], records=[record], groups=build_groups([record]), skipped=[])
+
+
+def test_vm_no_zscores_and_absolute_interval_power():
+    result = result_with_constant_pre()
+    vm = result["records"][0]["signals"]["vm"]
+    assert "psd_zscore" not in vm["spectrum"] and "power_zscore" not in vm["bins"]
+    assert vm["spectrum"]["normalization"] == "none"
+    assert vm["spectrum"]["pre_comparison_reason"] == ""
+    assert np.isclose(vm["spectrum"]["pre_comparison_power"], .02)
+    np.testing.assert_allclose(vm["bins"]["power"], .02, atol=1e-10)
+    choices = [c for c in figure_choices(result) if c.get("metric") == "power" and
+               (c.get("signal") == "vm" or (c["kind"] == "bins" and result["groups"][c["index"]]["signal"] == "vm"))]
+    assert len(choices) == 2
+    for choice in choices:
+        fig = make_figure(result, choice)
+        values = next(line.get_ydata() for line in fig.axes[0].lines if line.get_label().startswith(("Recording", "Group mean")))
+        np.testing.assert_allclose(values, .02, atol=1e-10)
+        assert "mV²" in fig.axes[0].get_ylabel() and "z-score" not in choice["title"]
+        fig.clear()
+
+
+def test_vm_step3_spectra_heatmaps_and_comparison_use_physical_units():
+    result = result_with_constant_pre()
+    for choice in figure_choices(result):
+        signal = choice.get("signal") or result["groups"][choice["index"]]["signal"]
+        if choice["tab"] != "power" or signal != "vm":
+            continue
+        fig = make_figure(result, choice)
+        assert "z =" not in fig._suptitle.get_text()
+        if choice["kind"] in {"individual", "heatmap"}:
+            assert "mV²/Hz" in fig.axes[-1].get_ylabel()
+            assert fig.axes[0].collections[0].norm.vmin == 0
+        elif choice["kind"] == "psd":
+            assert fig.axes[0].get_ylabel() == "PSD (mV²/Hz)"
+            np.testing.assert_equal(fig.axes[0].lines[0].get_ydata(), result["groups"][choice["index"]]["pre_psd"])
+        elif choice["kind"] == "power":
+            assert "mV²" in fig.axes[0].get_ylabel()
+            np.testing.assert_allclose(fig.axes[0].lines[0].get_ydata(), [.02,.02], atol=1e-10)
+        fig.clear()
+
+
+def test_vm_missing_pre_keeps_post_heatmap_and_power():
+    fs = 1000
+    t = np.arange(40000)/fs
+    values = 2*np.sin(2*np.pi*2*t)
+    values[:20000] = np.nan
+    p = GroupParameters(lfp_filter_enabled=False, pre_start_s=-20, post_end_s=18)
+    spec = spectral_series(values, fs, 20, [(20,22)], dict(pre=(0,20),post=(22,40)), p, signal="vm")
+    heatmap = binned_heatmap(spec, 1, "vm")
+    np.testing.assert_equal(binned_heatmap(spec, 1)["psd"], heatmap["psd"])
+    assert heatmap["units"] == "mV²/Hz" and "baseline" not in heatmap
+    assert np.isfinite(heatmap["psd"][:,heatmap["time_s"] > 2]).all()
+    assert np.isclose(spec["post_comparison_power"], 2.)
+    bins = interval_bins(values, fs, 20, [(20,22)], spec, p)
+    np.testing.assert_allclose(bins["power"][-2:], 2., atol=1e-10)
+
+
+def test_exports_signal_units_and_lfp_only_normalized_fields(tmp_path):
+    result = result_with_constant_pre()
+    tables = export_tables(result)
+    assert {r["signal"] for r in tables["spectral_baselines"]} == {"lfp"}
+    assert all(r["signal"] == "lfp" for r in tables["statistics"] if r["metric"] == "power_zscore")
+    assert all(r["signal"] == "lfp" for r in tables["bins_groups"] if r["metric"] == "power_zscore")
+    folder = save_group_results(result, tmp_path, save_figures=False)
+    with h5py.File(folder/"group_results.h5") as handle:
+        assert handle.attrs["schema_version"] == "infusion_group_v4"
+        maps = _read_node(handle["heatmaps"])["recordings"]["0"]
+        assert maps["vm"]["units"] == "mV²/Hz" and maps["vm"]["normalization"] == "none"
+        assert maps["lfp"]["units"] == "z-score" and maps["lfp"]["normalization"] == "pre_zscore"
+        stored = _read_node(handle["records"])[0]["signals"]
+        assert "psd_zscore" not in stored["vm"]["spectrum"]
+        assert "psd_zscore" in stored["lfp"]["spectrum"]
+
+
+def test_legacy_settings_migrate_only_vm_colors(tmp_path):
+    store = QSettings(str(tmp_path/"legacy.ini"), QSettings.IniFormat)
+    old_display = dict(heatmaps={s:asdict(HeatmapDisplay(auto_color=False, color_min=-5, color_max=9,
+        frequency_bin_hz=2, full_range=False, start_s=-30, end_s=45)) for s in ("vm","lfp")})
+    params = asdict(GroupParameters(interval_s=7.5, comparison_power_high_hz=6))
+    store.setValue("setup_v1",json.dumps(dict(parameters=params,display_settings=old_display)))
+    settings = GroupSettings(store)
+    restored, display = settings.load()
+    assert restored == params and display["heatmaps"]["lfp"] == old_display["heatmaps"]["lfp"]
+    assert display["heatmaps"]["vm"] == dict(old_display["heatmaps"]["vm"], auto_color=True,color_min=0.,color_max=1.)
+    settings.save(restored,display)
+    assert settings.load() == (restored,display)
+    settings.reset()
+    assert settings.load()[0] == asdict(GroupParameters())

@@ -154,7 +154,7 @@ def test_heatmap_auto_visible_limits_and_manual_linear_scale():
     display = HeatmapDisplay(full_range=False, start_s=-1, end_s=1)
     fig = _heatmap(data, "test", "vm", display=display)
     norm = fig.axes[0].collections[0].norm
-    assert isinstance(norm, Normalize) and (norm.vmin, norm.vmax) == (-6, 6)
+    assert isinstance(norm, Normalize) and (norm.vmin, norm.vmax) == (0, 6)
     assert fig.axes[0].get_xlim() == (-1, 1)
     assert len(fig.axes) == 2  # heatmap + colorbar, no count/fraction panels
     fig.clear()

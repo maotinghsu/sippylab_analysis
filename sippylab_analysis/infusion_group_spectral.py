@@ -29,16 +29,22 @@ def baseline_zscore(values, selected, eligible=True):
     return dict(values=z, mean=mean, sd=sd, valid_windows=count, reason=reason.tolist())
 
 
-def add_normalization(spectrum, bounds, onset, fs, parameters):
+def add_normalization(spectrum, bounds, onset, fs, parameters, signal):
+    """Keep Vm absolute; only LFP receives PRE-reference normalization."""
+    normalize = signal == "lfp"
+    spectrum["normalization"] = "pre_zscore" if normalize else "none"
     pre = window_mask(spectrum, bounds["pre"], onset, fs)
     spectrum["baseline_window_mask"] = pre
     eligible = not spectrum["pre_spectral_reason"]
-    norm = baseline_zscore(spectrum["psd"], pre, eligible)
-    spectrum["psd_zscore"] = norm.pop("values")
-    spectrum["psd_baseline"] = norm
+    if normalize:
+        norm = baseline_zscore(spectrum["psd"], pre, eligible)
+        spectrum["psd_zscore"] = norm.pop("values")
+        spectrum["psd_baseline"] = norm
     spectrum["baseline_eligible"] = eligible
     for prefix, key, frequency in (("comparison", "comparison_psd", "comparison_frequency_hz"),
                                    ("interval", "bin_psd", "bin_frequency_hz")):
+        if not normalize:
+            continue
         power = trapezoid(spectrum[key], spectrum[frequency], axis=0)
         valid_pre = pre & np.isfinite(power)
         half = spectrum["effective_window_s"]/2
@@ -53,8 +59,9 @@ def add_normalization(spectrum, bounds, onset, fs, parameters):
         mask = window_mask(spectrum, span, onset, fs)
         valid = mask & np.isfinite(spectrum["psd"]).all(axis=0)
         period_ok = not spectrum[period+"_spectral_reason"]
-        spectrum[period+"_psd_zscore"] = (finite_mean(spectrum["psd_zscore"][:, valid], axis=1)
-            if period_ok else np.full(len(spectrum["frequency_hz"]), np.nan))
+        if normalize:
+            spectrum[period+"_psd_zscore"] = (finite_mean(spectrum["psd_zscore"][:, valid], axis=1)
+                if period_ok else np.full(len(spectrum["frequency_hz"]), np.nan))
         power = trapezoid(spectrum["comparison_psd"], spectrum["comparison_frequency_hz"], axis=0)
         valid = mask & np.isfinite(power)
         # Comparison eligibility is independent of the displayed spectrum range.
@@ -65,10 +72,11 @@ def add_normalization(spectrum, bounds, onset, fs, parameters):
         coverage = valid.sum()/expected if expected else 0.
         ok = valid.any() and coverage+1e-12 >= parameters.min_coverage
         spectrum[period+"_comparison_power"] = float(np.mean(power[valid])) if ok else np.nan
-        spectrum[period+"_power_zscore"] = float(finite_mean(spectrum["comparison_power_zscore"][valid])) if ok else np.nan
+        if normalize:
+            spectrum[period+"_power_zscore"] = float(finite_mean(spectrum["comparison_power_zscore"][valid])) if ok else np.nan
         spectrum[period+"_comparison_coverage"] = coverage
         spectrum[period+"_comparison_windows"] = int(valid.sum())
-        spectrum[period+"_comparison_reason"] = (spectrum["comparison_baseline"]["reason"] if ok
+        spectrum[period+"_comparison_reason"] = ((spectrum["comparison_baseline"]["reason"] if normalize else "") if ok
             else "Insufficient complete comparison-band windows")
     spectrum.pop("comparison_psd")
 
@@ -80,8 +88,9 @@ def finite_mean(values, axis=0):
                      out=np.full(count.shape, np.nan), where=count > 0)
 
 
-def binned_heatmap(spectrum, width):
-    """Integrate native density before PRE normalization; no FFT interpolation grid."""
+def binned_heatmap(spectrum, width, signal=None):
+    """Average native density; Vm stays mV²/Hz and LFP uses PRE z-scores."""
+    signal = signal or ("vm" if spectrum.get("normalization") == "none" else "lfp")
     frequency = spectrum["frequency_hz"]
     native = spectrum.get("native_frequency_spacing_hz", 1/spectrum["window_s"])
     if not np.isfinite(width) or width + 1e-9 < native:
@@ -101,7 +110,12 @@ def binned_heatmap(spectrum, width):
                 weight = (value-frequency[right-1])/(frequency[right]-frequency[right-1])
                 rows.append((1-weight)*spectrum["psd"][right-1]+weight*spectrum["psd"][right])
         power.append(trapezoid(rows, grid, axis=0)/(high-low))
-    norm = baseline_zscore(power, spectrum["baseline_window_mask"], spectrum["baseline_eligible"])
-    return dict(time_s=spectrum["time_s"], frequency_hz=(edges[:-1]+edges[1:])/2,
-                frequency_edges_hz=edges, psd=norm["values"], baseline={k:v for k,v in norm.items() if k != "values"},
-                step_s=spectrum["step_s"], infusion_fraction=spectrum["infusion_fraction"])
+    result = dict(time_s=spectrum["time_s"], frequency_hz=(edges[:-1]+edges[1:])/2,
+                  frequency_edges_hz=edges, psd=np.asarray(power),
+                  normalization="none", units="mV²/Hz",
+                  step_s=spectrum["step_s"], infusion_fraction=spectrum["infusion_fraction"])
+    if signal == "lfp":
+        norm = baseline_zscore(power, spectrum["baseline_window_mask"], spectrum["baseline_eligible"])
+        result.update(psd=norm["values"], baseline={k:v for k,v in norm.items() if k != "values"},
+                      normalization="pre_zscore", units="z-score")
+    return result

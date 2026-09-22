@@ -25,7 +25,7 @@ def changing_spectrum(**options):
     a = 1 + (np.floor(t/2) % 10)/5
     values = a*np.sin(2*np.pi*2*t) + .5*np.sin(2*np.pi*8*t)
     bounds = dict(pre=(0,20), post=(22,42))
-    return values, p, spectral_series(values, fs, 20, [(20,22)], bounds, p)
+    return values, p, spectral_series(values, fs, 20, [(20,22)], bounds, p, signal="lfp")
 
 
 def test_power_zscore_uses_pre_windows_and_own_band():
@@ -53,7 +53,7 @@ def test_constant_missing_and_negative_zscores():
 def test_missing_pre_coverage_preserves_post_absolute_power():
     values, p, _ = changing_spectrum()
     values[:16000] = np.nan
-    spec = spectral_series(values, 1000, 20, [(20,22)], dict(pre=(0,20), post=(22,42)), p)
+    spec = spectral_series(values, 1000, 20, [(20,22)], dict(pre=(0,20), post=(22,42)), p, signal="lfp")
     assert np.isfinite(spec["post_comparison_power"])
     assert np.isnan(spec["post_power_zscore"])
     assert "coverage" in spec["comparison_baseline"]["reason"]
@@ -91,12 +91,12 @@ def test_group_zscore_equal_unit_weights():
     second, third = deepcopy(first), deepcopy(first)
     third["metadata"]["mouse_id"] = "M2"
     for record, value in ((first, 2), (second, 6), (third, 10)):
-        for signal in record["signals"].values():
+        for signal in (record["signals"]["lfp"],):
             spec = signal["spectrum"]
             spec["psd_zscore"][:] = value
             spec["pre_power_zscore"], spec["post_power_zscore"] = 0., value
             signal["bins"]["power_zscore"][:] = value
-    group = next(g for g in build_groups([first,second,third]) if g["signal"] == "vm")
+    group = next(g for g in build_groups([first,second,third]) if g["signal"] == "lfp")
     np.testing.assert_allclose(group["psd_zscore"], 7)
     np.testing.assert_allclose(group["bins"]["metrics"]["power_zscore"]["mean"], 7)
     np.testing.assert_allclose(group["power_zscore_statistics"]["mean"], [0,7])
@@ -141,12 +141,12 @@ def test_settings_roundtrip_and_invalid_fallback(tmp_path):
     store = QSettings(str(tmp_path/"test.ini"), QSettings.IniFormat)
     settings = GroupSettings(store)
     params = asdict(GroupParameters(interval_s=7.5, comparison_power_high_hz=6))
-    display = dict(heatmaps={s: asdict(HeatmapDisplay(color_min=-4, color_max=8, auto_color=False)) for s in ("vm","lfp")})
+    display = dict(heatmaps={s: asdict(HeatmapDisplay(color_min=0 if s == "vm" else -4, color_max=8, auto_color=False)) for s in ("vm","lfp")})
     settings.save(params, display)
     assert settings.load() == (params, display)
-    saved = json.loads(store.value("setup_v1"))
+    saved = json.loads(store.value("setup_v2"))
     saved["parameters"]["pre_start_s"] = 20
-    store.setValue("setup_v1", json.dumps(saved))
+    store.setValue("setup_v2", json.dumps(saved))
     restored, _ = settings.load()
     assert restored["pre_start_s"] == -60 and restored["interval_s"] == 7.5
     settings.reset()
@@ -156,7 +156,7 @@ def test_settings_roundtrip_and_invalid_fallback(tmp_path):
 def test_gui_restores_applied_parameters_and_display(app, tmp_path):
     store = QSettings(str(tmp_path/"restart.ini"), QSettings.IniFormat)
     params = asdict(GroupParameters(interval_s=7.5, vm_frequency_high_hz=20, comparison_power_high_hz=6))
-    display = dict(heatmaps={s: asdict(HeatmapDisplay(frequency_bin_hz=2, auto_color=False, color_min=-5, color_max=7)) for s in ("vm","lfp")})
+    display = dict(heatmaps={s: asdict(HeatmapDisplay(frequency_bin_hz=2, auto_color=False, color_min=0 if s == "vm" else -5, color_max=7)) for s in ("vm","lfp")})
     GroupSettings(store).save(params, display)
     window = InfusionGroupWindow(store)
     try:

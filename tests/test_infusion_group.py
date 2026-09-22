@@ -342,7 +342,7 @@ def test_figures_and_versioned_export(tmp_path):
     assert (first / "complete.json").is_file()
     assert len(pd.read_csv(first / "recordings.csv")) == 2
     with h5py.File(first / "group_results.h5", "r") as handle:
-        assert handle.attrs["schema_version"] == "infusion_group_v3"
+        assert handle.attrs["schema_version"] == "infusion_group_v4"
     with pytest.raises(InterruptedError):
         save_group_results(result, tmp_path, cancel=lambda: True)
     assert not (first.parent / "run_003" / "complete.json").exists()

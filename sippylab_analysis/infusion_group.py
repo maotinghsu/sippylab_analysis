@@ -303,7 +303,7 @@ def spectral_series(values, fs, onset, intervals, bounds, parameters, cancel=lam
     for period, (start, stop) in bounds.items():
         result.update({period+"_"+key: value for key, value in
                        spectral_window_summary(result, fs, onset, (start, stop), parameters).items()})
-    add_normalization(result, bounds, onset, fs, parameters)
+    add_normalization(result, bounds, onset, fs, parameters, signal)
     return result
 
 
@@ -371,12 +371,14 @@ def interval_bins(values, fs, onset, intervals, spectrum, parameters, raw_vm=Non
         result[metric+"_delta"] = result[metric]-result["baseline_"+metric]
         result[metric+"_delta_reason"] = ["Baseline: "+result["baseline_"+metric+"_reason"]
             if result["baseline_"+metric+"_reason"] else reason for reason in result[metric+"_reason"]]
-    reference = spectrum["interval_baseline"]
-    result.update(baseline_power_sd=float(reference["sd"]), baseline_power_zscore_reason=reference["reason"],
-                  baseline_power_zscore_windows=int(reference["valid_windows"]))
-    result["power_zscore"] = ((result["power"]-float(reference["mean"]))/float(reference["sd"])
-        if not reference["reason"] and not result["baseline_power_reason"] else np.full(len(starts), np.nan))
-    result["power_zscore_reason"] = [reference["reason"] or result["baseline_power_reason"] or r for r in result["power_reason"]]
+    result["power_normalization"] = spectrum["normalization"]
+    if spectrum["normalization"] == "pre_zscore":
+        reference = spectrum["interval_baseline"]
+        result.update(baseline_power_sd=float(reference["sd"]), baseline_power_zscore_reason=reference["reason"],
+                      baseline_power_zscore_windows=int(reference["valid_windows"]))
+        result["power_zscore"] = ((result["power"]-float(reference["mean"]))/float(reference["sd"])
+            if not reference["reason"] and not result["baseline_power_reason"] else np.full(len(starts), np.nan))
+        result["power_zscore_reason"] = [reference["reason"] or result["baseline_power_reason"] or r for r in result["power_reason"]]
     return result
 
 
@@ -509,7 +511,9 @@ def build_bin_groups(units, signal):
     if any(r["signals"][signal]["bins"]["interval_s"] != duration for r in members):
         raise ValueError("Cannot group different interval durations")
     absolute_metrics = ("mean", "power", "firing_rate") if signal == "vm" else ("mean", "power")
-    metrics = absolute_metrics + tuple(m+"_delta" for m in absolute_metrics) + ("power_zscore",)
+    metrics = absolute_metrics + tuple(m+"_delta" for m in absolute_metrics)
+    if signal == "lfp":
+        metrics += ("power_zscore",)
     results = []
     for unit, repeats in sorted(units.items()):
         item = dict(unit=list(unit), metrics={})
@@ -620,28 +624,34 @@ def build_groups(records):
             normalized, pairs, pre, post, absolute = [], [], [], [], []
             for record in repeats:
                 spec = record["signals"][signal]["spectrum"]
+                raw_pair = [spec.get(p+"_comparison_power", np.nan) for p in ("pre", "post")]
+                if np.isfinite(raw_pair).all():
+                    absolute.append(raw_pair)
+                if signal != "lfp":
+                    continue
                 matrix = np.full((len(frequency), len(times)), np.nan)
                 matrix[:, np.searchsorted(times, spec["time_s"])] = spec.get("psd_zscore", np.full_like(spec["psd"], np.nan))
                 normalized.append(matrix)
                 pair = [spec.get(p+"_power_zscore", np.nan) for p in ("pre", "post")]
                 if np.isfinite(pair).all():
                     pairs.append(pair)
-                raw_pair = [spec.get(p+"_comparison_power", np.nan) for p in ("pre", "post")]
-                if np.isfinite(raw_pair).all():
-                    absolute.append(raw_pair)
                 a, b = [spec.get(p+"_psd_zscore", np.full(len(frequency), np.nan)) for p in ("pre", "post")]
                 paired = np.isfinite(a) & np.isfinite(b)
                 pre.append(np.where(paired, a, np.nan))
                 post.append(np.where(paired, b, np.nan))
-            unit_result.update(psd_zscore=mean_finite(normalized), pre_psd_zscore=mean_finite(pre), post_psd_zscore=mean_finite(post),
-                power_zscore_pair=np.mean(pairs, axis=0) if pairs else np.full(2, np.nan),
-                comparison_power_pair=np.mean(absolute, axis=0) if absolute else np.full(2, np.nan))
-            unit_result["paired_recordings"].update(power_zscore=len(pairs), comparison_power=len(absolute))
-        for field in ("psd_zscore", "pre_psd_zscore", "post_psd_zscore"):
-            group[field] = mean_finite([u[field] for u in unit_results])
-        group["psd_zscore_contributing_units"] = np.isfinite([u["psd_zscore"] for u in unit_results]).sum(axis=0)
-        for metric in ("power_zscore", "comparison_power"):
+            unit_result["comparison_power_pair"] = np.mean(absolute, axis=0) if absolute else np.full(2, np.nan)
+            unit_result["paired_recordings"]["comparison_power"] = len(absolute)
+            if signal == "lfp":
+                unit_result.update(psd_zscore=mean_finite(normalized), pre_psd_zscore=mean_finite(pre), post_psd_zscore=mean_finite(post),
+                    power_zscore_pair=np.mean(pairs, axis=0) if pairs else np.full(2, np.nan))
+                unit_result["paired_recordings"]["power_zscore"] = len(pairs)
+        if signal == "lfp":
+            for field in ("psd_zscore", "pre_psd_zscore", "post_psd_zscore"):
+                group[field] = mean_finite([u[field] for u in unit_results])
+            group["psd_zscore_contributing_units"] = np.isfinite([u["psd_zscore"] for u in unit_results]).sum(axis=0)
+        for metric in (("power_zscore", "comparison_power") if signal == "lfp" else ("comparison_power",)):
             group[metric+"_statistics"] = paired_statistics([u[metric+"_pair"] for u in unit_results])
+        group["power_normalization"] = "pre_zscore" if signal == "lfp" else "none"
         first_spec = members[0]["signals"][signal]["spectrum"]
         group.update(comparison_power_low_hz=first_spec.get("comparison_power_low_hz", 1.),
                      comparison_power_high_hz=first_spec.get("comparison_power_high_hz", 4.))
@@ -717,7 +727,7 @@ def analyze_datasets(rows, parameters=None, log=lambda message: None, cancel=lam
     return dict(parameters=asdict(parameters), selection=rows, records=records,
                 skipped=skipped, groups=build_groups(records)+build_ramp_groups(records),
                 methods=dict(sd="Within-window population SD, ddof=0; paired repeats averaged within biological units",
-                    power_normalization="Per recording (power - selected PRE mean) / PRE population SD across complete Hann windows; normalize before averaging units",
+                    power_normalization="LFP only: (power - selected PRE mean) / PRE population SD across complete Hann windows, before unit averaging. Vm: absolute PSD (mV²/Hz) and band power (mV²).",
                     bins="Editable half-open intervals from first infusion onset; full-duration coverage; metric-specific equal-unit means/SEM",
                     baseline="Selected PRE window per recording; differences calculated before repeat/unit averaging; original units",
                     sd_windows="Independent SD PRE relative to first onset / POST relative to final offset",

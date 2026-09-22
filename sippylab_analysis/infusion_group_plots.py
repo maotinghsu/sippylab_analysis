@@ -30,7 +30,11 @@ class HeatmapDisplay:
     scale: str = "linear"
     frequency_bin_hz: float = 1.
 
-    def validate(self):
+    @classmethod
+    def for_signal(cls, signal):
+        return cls(color_min=0., color_max=1.) if signal == "vm" else cls()
+
+    def validate(self, signal=None):
         if self.scale != "linear":
             raise ValueError("Power z-scores require a signed linear color scale")
         if not np.isfinite(self.frequency_bin_hz) or self.frequency_bin_hz <= 0:
@@ -40,11 +44,15 @@ class HeatmapDisplay:
         if not self.auto_color:
             if not np.isfinite([self.color_min, self.color_max]).all() or self.color_min >= self.color_max:
                 raise ValueError("Heatmap color minimum must be below maximum")
+            if signal == "vm" and self.color_min < 0:
+                raise ValueError("Vm PSD color limits must be nonnegative (mV²/Hz)")
 
 
 def heatmap_settings(result, signal):
-    settings = HeatmapDisplay(**result.get("display_settings", {}).get("heatmaps", {}).get(signal, {}))
-    settings.validate()
+    config = asdict(HeatmapDisplay.for_signal(signal))
+    config.update(result.get("display_settings", {}).get("heatmaps", {}).get(signal, {}))
+    settings = HeatmapDisplay(**config)
+    settings.validate(signal)
     return settings
 
 
@@ -68,9 +76,12 @@ def figure_choices(result):
                 choices.append(dict(tab="vm", kind="bins", metric=metric, index=index,
                     title=title + f" | {group['bins']['interval_s']:g}-second Δ" + metric.replace("_", " ")))
                 if metric == "power":
-                    choices[-1]["title"] = title + f" | {group['bins']['interval_s']:g}-second power z-score"
+                    unit = "mV²" if group["signal"] == "vm" else "z-score"
+                    choices[-1]["title"] = title + f" | {group['bins']['interval_s']:g}-second power ({unit})"
         choices.append(dict(tab="variability", kind="sd", index=index, title=title + " | Pre/post trace SD"))
-        for kind, label in (("power", f"Pre/post {group.get('comparison_power_low_hz', 1):g}–{group.get('comparison_power_high_hz', 4):g} Hz power z-score"), ("psd", "Pre/post PSD z-score"), ("heatmap", "Group heatmap")):
+        power_units = "mV²" if group["signal"] == "vm" else "z-score"
+        psd_units = "mV²/Hz" if group["signal"] == "vm" else "z-score"
+        for kind, label in (("power", f"Pre/post {group.get('comparison_power_low_hz', 1):g}–{group.get('comparison_power_high_hz', 4):g} Hz power ({power_units})"), ("psd", f"Pre/post PSD ({psd_units})"), ("heatmap", "Group heatmap")):
             choices.append(dict(tab="power", kind=kind, index=index, title=title + " | " + label))
     for index, record in enumerate(result["records"]):
         meta = record["metadata"]
@@ -83,7 +94,8 @@ def figure_choices(result):
                     choices.append(dict(tab="vm", kind="individual_bins", metric=metric, index=index, signal=signal,
                         title=f"{meta['mouse_id']} / {meta['session_id']} | {signal.upper()} | {bins['interval_s']:g}-second Δ{metric.replace('_', ' ')}"))
                     if metric == "power":
-                        choices[-1]["title"] = choices[-1]["title"].replace("Δpower", "power z-score")
+                        unit = "mV²" if signal == "vm" else "z-score"
+                        choices[-1]["title"] = choices[-1]["title"].replace("Δpower", f"power ({unit})")
         available = record.get("available_signals", list(record["signals"]))
         if "vm" in available:
             choices.append(dict(tab="ap_traces", kind="trace", view="ap_removed", index=index, signal="vm",
@@ -122,7 +134,11 @@ def _paired_figure(group, metric):
     unit = "pA" if metric == "rheobase" else "mV" if group["signal"] == "vm" else "µV"
     if metric == "power_zscore":
         unit = "z-score"
-    label = dict(mean="Subthreshold Vm", power_zscore=f"{group.get('comparison_power_low_hz', 1):g}–{group.get('comparison_power_high_hz', 4):g} Hz power", sd="Within-window SD (ddof=0)", rheobase="Reviewed ramp rheobase")[metric]
+    elif metric == "comparison_power":
+        unit += "²"
+    band_label = f"{group.get('comparison_power_low_hz', 1):g}–{group.get('comparison_power_high_hz', 4):g} Hz power"
+    label = dict(mean="Subthreshold Vm", power_zscore=band_label, comparison_power=band_label,
+                 sd="Within-window SD (ddof=0)", rheobase="Reviewed ramp rheobase")[metric]
     ax.set(xticks=[0, 1], xticklabels=["PRE", "POST"], ylabel=label + f" ({unit})")
     delta_ax.axhline(0, color="0.5", linestyle="--", linewidth=.7)
     delta_ax.set(xticks=[0], xticklabels=["POST − PRE"], ylabel=f"Change ({unit})", xlim=(-.4, .6))
@@ -133,29 +149,30 @@ def _paired_figure(group, metric):
 
 
 def _heatmap(data, title, signal, intervals=None, display=None):
-    display = display or HeatmapDisplay()
-    display.validate()
+    display = display or HeatmapDisplay.for_signal(signal)
+    display.validate(signal)
     fig = Figure(figsize=(11, 6), constrained_layout=True)
     ax = fig.subplots()
     times, frequency, psd = data["time_s"], data["frequency_hz"], data["psd"]
-    valid = np.isfinite(psd)
+    valid = np.isfinite(psd) & ((psd >= 0) if signal == "vm" else True)
     visible = np.ones(len(times), dtype=bool) if display.full_range else ((times >= display.start_s) & (times <= display.end_s))
     candidates = psd[valid & visible[np.newaxis, :]]
     units = "mV²/Hz" if signal == "vm" else "µV²/Hz"
     if len(times) and (len(candidates) or not display.auto_color):
         if display.auto_color:
             high = max(float(np.max(np.abs(candidates))), 1e-12)
-            low = -high
+            low = 0. if signal == "vm" else -high
         else:
             low, high = display.color_min, display.color_max
         norm = Normalize(vmin=low, vmax=high)
+        cmap = "viridis" if signal == "vm" else "RdBu_r"
         if "frequency_edges_hz" in data:
             time_edges = np.r_[times-data["step_s"]/2, times[-1]+data["step_s"]/2]
             mesh = ax.pcolormesh(time_edges, data["frequency_edges_hz"], np.ma.masked_where(~valid, psd),
-                                 shading="flat", cmap="RdBu_r", norm=norm, rasterized=True)
+                                 shading="flat", cmap=cmap, norm=norm, rasterized=True)
         else:
-            mesh = ax.pcolormesh(times, frequency, np.ma.masked_where(~valid, psd), shading="nearest", cmap="RdBu_r", norm=norm, rasterized=True)
-        fig.colorbar(mesh, ax=ax, label="Power z-score (PRE reference)")
+            mesh = ax.pcolormesh(times, frequency, np.ma.masked_where(~valid, psd), shading="nearest", cmap=cmap, norm=norm, rasterized=True)
+        fig.colorbar(mesh, ax=ax, label="PSD (mV²/Hz)" if signal == "vm" else "Power z-score (PRE reference)")
     else:
         ax.text(.5, .5, "No valid PSD in the displayed time range", ha="center", transform=ax.transAxes)
     if intervals is not None:
@@ -179,8 +196,9 @@ def _heatmap(data, title, signal, intervals=None, display=None):
 
 def bin_figure(result, choice):
     metric = choice["metric"]
-    field = "power_zscore" if metric == "power" else metric+"_delta"
     individual = choice["kind"] == "individual_bins"
+    signal = choice["signal"] if individual else result["groups"][choice["index"]]["signal"]
+    field = ("power" if signal == "vm" else "power_zscore") if metric == "power" else metric+"_delta"
     if individual:
         record = result["records"][choice["index"]]
         signal = choice["signal"]
@@ -214,7 +232,8 @@ def bin_figure(result, choice):
     units = "mV" if signal == "vm" else "µV"
     label = f"Δ mean {'subthreshold Vm' if signal == 'vm' else 'LFP'} ({units})"
     if metric == "power":
-        label = f"{data['power_low_hz']:g}–{data['power_high_hz']:g} Hz power (z-score)"
+        unit = "mV²" if signal == "vm" else "z-score"
+        label = f"{data['power_low_hz']:g}–{data['power_high_hz']:g} Hz power ({unit})"
     elif metric == "firing_rate":
         label = "Δ Vm firing rate (Hz)"
     ax.set(ylabel=label, title=choice["title"])
@@ -299,7 +318,10 @@ def method_caption(result, choice):
         if choice["metric"] != "power":
             text += f"\nΔ = interval − recording PRE baseline ({p.pre_start_s:g}…{p.pre_end_s:g} s from first onset)"
     if choice["kind"] in {"power", "psd", "heatmap", "individual"} or choice.get("metric") == "power":
-        text += f"\nz = (power − PRE mean) / PRE SD; PRE {p.pre_start_s:g}…{p.pre_end_s:g} s; normalize each recording before group averaging"
+        if signal == "lfp":
+            text += f"\nz = (power − PRE mean) / PRE SD; PRE {p.pre_start_s:g}…{p.pre_end_s:g} s; normalize each recording before group averaging"
+        else:
+            text += "\nVm: absolute PSD (mV²/Hz), integrated band power (mV²)"
     if choice["kind"] in {"heatmap", "individual"}:
         text += f"; display bins {heatmap_settings(result, signal).frequency_bin_hz:g} Hz"
     return text
@@ -322,11 +344,12 @@ def _make_figure(result, choice, trace_data=None):
     if choice["kind"] == "individual":
         record = result["records"][choice["index"]]
         display = heatmap_settings(result, choice["signal"])
-        return _heatmap(binned_heatmap(record["signals"][choice["signal"]]["spectrum"], display.frequency_bin_hz),
+        return _heatmap(binned_heatmap(record["signals"][choice["signal"]]["spectrum"], display.frequency_bin_hz, choice["signal"]),
                         choice["title"], choice["signal"], record["infusion_intervals_s"], display)
     group = result["groups"][choice["index"]]
     if choice["kind"] in {"mean", "power", "sd", "rheobase"}:
-        return _paired_figure(group, "power_zscore" if choice["kind"] == "power" else choice["kind"])
+        power_metric = "comparison_power" if group["signal"] == "vm" else "power_zscore"
+        return _paired_figure(group, power_metric if choice["kind"] == "power" else choice["kind"])
     if choice["kind"] == "heatmap":
         display = heatmap_settings(result, group["signal"])
         return _heatmap(group_heatmap(result, group, display), choice["title"] + f" | {group['unit_type']}-weighted",
@@ -334,11 +357,11 @@ def _make_figure(result, choice, trace_data=None):
     fig = Figure(figsize=(8, 5), constrained_layout=True)
     ax = fig.subplots()
     for period, color in (("pre", "black"), ("post", "red")):
-        values = group[period+"_psd_zscore"]
+        values = group[period+("_psd" if group["signal"] == "vm" else "_psd_zscore")]
         ax.plot(group["frequency_hz"], values, color=color, label=period.upper())
     units = "mV²/Hz" if group["signal"] == "vm" else "µV²/Hz"
     ax.axhline(0, color=".5", linestyle=":")
-    ax.set(xlabel="Frequency (Hz)", ylabel="PSD z-score (PRE reference)",
+    ax.set(xlabel="Frequency (Hz)", ylabel="PSD (mV²/Hz)" if group["signal"] == "vm" else "PSD z-score (PRE reference)",
            xlim=(group["frequency_hz"][0], group["frequency_hz"][-1]), title=choice["title"])
     ax.legend()
     return fig
@@ -354,7 +377,7 @@ def group_heatmap(result, group, display):
             continue
         if meta[signal+"_region"] != group["region"] or (signal == "vm" and meta["cell_type"] != group["cell_type"]):
             continue
-        last = binned_heatmap(record["signals"][signal]["spectrum"], display.frequency_bin_hz)
+        last = binned_heatmap(record["signals"][signal]["spectrum"], display.frequency_bin_hz, signal)
         values = np.full((len(last["frequency_hz"]), len(times)), np.nan)
         values[:, np.searchsorted(times, last["time_s"])] = last["psd"]
         unit = (meta["mouse_id"], meta["recording_date"], meta["raw_cell_id"]) if signal == "vm" else (meta["mouse_id"],)
@@ -405,11 +428,13 @@ def export_tables(result):
             row = {k: meta[k] for k in ("path", "mouse_id", "recording_date", "raw_cell_id", "session_id", "treatment", "dose_mg_kg", "cell_type", "vm_region", "lfp_region")}
             row["signal"] = signal
             spec = data["spectrum"]
-            for prefix in ("comparison", "interval"):
-                row.update({prefix+"_baseline_"+k: v for k,v in spec[prefix+"_baseline"].items()})
-            for i, frequency in enumerate(spec["frequency_hz"]):
-                baselines.append(dict(path=meta["path"], session_id=meta["session_id"], signal=signal,
-                    frequency_hz=frequency, **{k: v[i] for k,v in spec["psd_baseline"].items()}))
+            row["power_normalization"] = "none" if signal == "vm" else "pre_zscore"
+            if signal == "lfp":
+                for prefix in ("comparison", "interval"):
+                    row.update({prefix+"_baseline_"+k: v for k,v in spec[prefix+"_baseline"].items()})
+                for i, frequency in enumerate(spec["frequency_hz"]):
+                    baselines.append(dict(path=meta["path"], session_id=meta["session_id"], signal=signal,
+                        frequency_hz=frequency, **{k: v[i] for k,v in spec["psd_baseline"].items()}))
             row.update({k: data["spectrum"][k] for k in ("window_s", "effective_window_s", "step_s", "overlap_fraction", "native_frequency_spacing_hz", "method")})
             row.update({"filter_"+k: v for k, v in data["filter"].items() if not isinstance(v, list)})
             for period in ("pre", "post"):
@@ -418,7 +443,10 @@ def export_tables(result):
                 row[period+"_sd"] = sd["sd"]
                 row.update({"sd_"+period+"_"+key: value for key, value in sd.items() if key != "mean"})
                 row.update({period+"_"+k: data["spectrum"][period+"_"+k] for k in ("power", "spectral_coverage", "spectral_windows", "spectral_reason")})
-                row.update({period+"_"+k: spec[period+"_"+k] for k in ("power_zscore", "comparison_power", "comparison_coverage", "comparison_windows", "comparison_reason")})
+                fields = ("comparison_power", "comparison_coverage", "comparison_windows", "comparison_reason")
+                if signal == "lfp":
+                    fields += ("power_zscore",)
+                row.update({period+"_"+k: spec[period+"_"+k] for k in fields})
             row.update(comparison_power_low_hz=spec["comparison_power_low_hz"], comparison_power_high_hz=spec["comparison_power_high_hz"])
             recordings.append(row)
         if "ramp" in record:
@@ -434,7 +462,10 @@ def export_tables(result):
             identity.update({key: getattr(p, key) for key in ("sd_pre_start_s", "sd_pre_end_s", "sd_post_start_s", "sd_post_end_s")})
         metrics = ("rheobase",) if group["signal"] == "ramp" else ("mean", "sd", "power") if group["signal"] == "vm" else ("sd", "power")
         if group["signal"] != "ramp":
-            metrics += ("comparison_power", "power_zscore")
+            metrics += ("comparison_power",)
+            if group["signal"] == "lfp":
+                metrics += ("power_zscore",)
+            identity["power_normalization"] = "none" if group["signal"] == "vm" else "pre_zscore"
             identity.update(comparison_power_low_hz=group["comparison_power_low_hz"], comparison_power_high_hz=group["comparison_power_high_hz"])
         for unit in group["units"]:
             row = dict(identity, unit=json.dumps(unit["unit"]), mouse_id=unit["mouse_id"], recordings=unit["recordings"])
@@ -489,7 +520,7 @@ def save_group_results(result, output_root, save_figures=True, cancel=lambda: Fa
     """Publish completion last; cancelled/failed exports never replace old runs."""
     settings = {signal: asdict(heatmap_settings(result, signal)) for signal in ("vm", "lfp")}
     result = dict(result, display_settings=dict(heatmaps=settings))
-    result["heatmaps"] = dict(recordings={str(i): {s: binned_heatmap(d["spectrum"], settings[s]["frequency_bin_hz"])
+    result["heatmaps"] = dict(recordings={str(i): {s: binned_heatmap(d["spectrum"], settings[s]["frequency_bin_hz"], s)
         for s,d in r["signals"].items()} for i,r in enumerate(result["records"])},
         groups={str(i): group_heatmap(result, g, HeatmapDisplay(**settings[g["signal"]]))
                 for i,g in enumerate(result["groups"]) if g["signal"] != "ramp"})
@@ -499,7 +530,7 @@ def save_group_results(result, output_root, save_figures=True, cancel=lambda: Fa
     atomic_json(folder / "selection.json", result["selection"])
     atomic_json(folder / "display_settings.json", result["display_settings"])
     with h5py.File(folder / "group_results.h5", "x") as handle:
-        handle.attrs["schema_version"] = "infusion_group_v3"
+        handle.attrs["schema_version"] = "infusion_group_v4"
         for key, value in result.items():
             check_cancel(cancel)
             _write_node(handle, key, value)
@@ -538,5 +569,5 @@ def save_group_results(result, output_root, save_figures=True, cancel=lambda: Fa
                         save_figure_multi(fig, str(figure_folder), f"Fig{index+1:03d}_ramp_{period}_{sweep_index+1:03d}")
                         fig.clear()
     check_cancel(cancel)
-    atomic_json(folder / "complete.json", dict(schema="infusion_group_v3", dataset="group_results.h5"))
+    atomic_json(folder / "complete.json", dict(schema="infusion_group_v4", dataset="group_results.h5"))
     return folder

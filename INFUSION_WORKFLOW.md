@@ -159,7 +159,8 @@ intermediates, not videos, raw acquisitions, characterization files or DLC.
    PSD over that band (mV² or µV²). Existing minimum coverage applies to full
    selected-duration bins, including partial edges; missing coverage remains a gap.
    Voltage and firing-rate curves show **interval value minus that recording's PRE baseline**.
-   Power curves show **(interval power - PRE mean power) / PRE power SD**.
+   **Vm power remains absolute (mV²)**; LFP power shows
+   **(interval power - PRE mean power) / PRE power SD**.
    PRE is the window selected in step 1. Baselines use native
    processed-sample means, mean PSD integrated over the same selected band, or
    AP count / valid seconds. They are calculated directly from PRE, independently
@@ -171,16 +172,17 @@ intermediates, not videos, raw acquisitions, characterization files or DLC.
    counts, coverage and unavailable-value reasons. Differences are formed within
    recordings before averaging repeats and biological units.
 4. **Power / heatmaps:** choose individual or group heatmaps, pre/post PSD curves
-   or shared editable-band power z-score comparisons (default **1–4 Hz**).
+   or shared editable-band power comparisons (default **1–4 Hz**): absolute mV²
+   for Vm and PRE-reference z-scores for LFP. Vm spectra/heatmaps stay mV²/Hz.
    Vm/LFP frequency ranges are independent, initially **1–10 Hz**. Apply/recalculate
    changes these analysis ranges or the comparison band. Vm uses cells; LFP uses mice, with repeated
    recordings averaged within mice first. LFP groups never filter by cell type.
    In this tab, uncheck **Full heatmap time range** to set start/end seconds
    relative to first infusion onset. Vm and LFP each have automatic/manual color
-   limits on a signed linear z-score scale. Auto limits are symmetric about zero
-   using visible data; manual limits may be negative. Heatmap **Display Δf** is
+   limits on a linear scale. Vm PSD limits are nonnegative; LFP z-score auto limits
+   are symmetric about zero and manual limits may be negative. Heatmap **Display Δf** is
    independently editable per signal, default **1 Hz**, and must be at least native
-   FFT spacing. It averages density over frequency bands before PRE normalization;
+   FFT spacing. It averages density over frequency bands before LFP-only PRE normalization;
    it does not change the Hann window or integrated comparison power. Display
    edits redraw without re-analysis and apply to exports. Infusion-fraction and
    N-valid auxiliary panels have been removed throughout the group figures.
@@ -226,7 +228,9 @@ intermediates, not videos, raw acquisitions, characterization files or DLC.
    and the HDF5 preserve the applied display choices.
 
 Successful analysis settings and valid heatmap settings are remembered between
-launches in user-local Qt settings (`Sippylab/InfusionGroup`, `setup_v1`). Dataset
+launches in user-local Qt settings (`Sippylab/InfusionGroup`, `setup_v2`). Old
+`setup_v1` settings migrate while preserving parameters and display time/bin
+controls; only Vm colors reset to automatic raw-PSD limits. Dataset
 paths/selections are not stored there. **Reset analysis and display defaults**
 restores factory settings; invalid saved groups of controls fall back to defaults.
 
@@ -256,12 +260,13 @@ only when both sample coverage and complete-window coverage meet the selected
 threshold. This averaging of overlapping modified periodograms is **Welch-style**;
 each heatmap column is one segment's spectrum, not a separate multi-segment Welch
 average. Integrating the chosen band yields power. Absolute PSD (mV²/Hz or µV²/Hz)
-and power (mV² or µV²) remain exported. Displayed spectra and powers use
+and power (mV² or µV²) remain exported. Vm displays retain absolute mV²/Hz and mV²,
+without requiring a variable PRE reference. Only displayed LFP spectra/powers use
 `z = (value - PRE mean) / PRE population SD (ddof=0)` across complete PRE spectral
 windows, separately per recording and frequency/band. Normalize before averaging
 repeats and biological units. Missing/insufficient/constant PRE distributions
 produce NaN with reasons; at least two PRE windows are needed. Heatmap band density
-is integrated/averaged before calculating its own PRE reference. Interval power
+is integrated/averaged before calculating its LFP PRE reference. LFP interval power
 uses its own editable band's PRE spectral-window distribution, not interval-bin SD.
 
 Individual grey shading marks actual measured infusion ON intervals, retaining
@@ -280,12 +285,12 @@ Saved output:
 ```text
 Infusion_Group/run_NNN/
   parameters.json, selection.json, display_settings.json
-  group_results.h5             # infusion_group_v3; absolute + normalized spectra, units, provenance
+  group_results.h5             # infusion_group_v4; absolute Vm, normalized LFP, units, provenance
   recordings.csv              # bounds, means, SD, coverage, power, processing, reasons
   ramps.csv                   # reviewed means, accepted/expected counts, eligibility
   units.csv, statistics.csv, skipped.csv
   bins_recordings.csv, bins_units.csv, bins_groups.csv
-  spectral_baselines.csv       # frequency-specific PRE mean/SD/count/reason
+  spectral_baselines.csv       # LFP frequency-specific PRE mean/SD/count/reason
   Whole_cell/<region>/*.png, *.svg
   LFP/<region>/*.png, *.svg
   complete.json                # published last; absent on an interrupted export
@@ -296,23 +301,25 @@ trace-figure exports, not stored again in group results. If a source changes aft
 selection, reload/reanalyze before previewing it. Exported trace figures cover the
 full recording; an interactive shorter preview range is display-only.
 
-Group v3 adds these fields without reinterpreting absolute fields:
+Group v4 keeps absolute fields and restricts normalized fields to LFP:
 
 ```text
 records[]/signals/{vm,lfp}/spectrum/
-  psd, psd_zscore, baseline_window_mask, baseline_eligible
-  psd_baseline/{mean,sd,valid_windows,reason}       # frequency arrays
-  comparison_baseline/, interval_baseline/        # integrated-band references
-  pre/post_psd_zscore, pre/post_power_zscore
+  psd, normalization, baseline_window_mask, baseline_eligible
   pre/post_comparison_power, coverage, windows, reason
-records[]/signals/{vm,lfp}/bins/
+records[]/signals/lfp/spectrum/                   # LFP only
+  psd_zscore, pre/post_psd_zscore, pre/post_power_zscore
+  psd_baseline/{mean,sd,valid_windows,reason}
+  comparison_baseline/, interval_baseline/
+records[]/signals/lfp/bins/                       # LFP only
   power_zscore, power_zscore_reason, baseline_power_sd
 groups[]/
-  psd_zscore, pre/post_psd_zscore, psd_zscore_contributing_units
-  power_zscore_statistics, comparison_power_statistics
-  units[]/power_zscore_pair, comparison_power_pair
+  power_normalization, comparison_power_statistics, units[]/comparison_power_pair
+  psd_zscore, pre/post_psd_zscore, psd_zscore_contributing_units  # LFP only
+  power_zscore_statistics, units[]/power_zscore_pair           # LFP only
 heatmaps/{recordings,groups}/                    # exact exported display grids
-  frequency_edges_hz, frequency_hz, time_s, psd   # PSD field here contains z-scores
+  frequency_edges_hz, frequency_hz, time_s, psd
+  units, normalization                          # Vm: mV²/Hz/none; LFP: z-score/pre_zscore
 ```
 
 Original intermediate schemas v1/v2/v3 are unchanged and remain readable.
@@ -697,6 +704,12 @@ sessions keep their original numerical results. The
 previous intermediate format remains a separate pipeline.
 
 ## Verification performed
+
+Vm/LFP power-units correction (2026-09-22): 251 tests passed against an isolated
+copy of the staged code; two local-example checks skipped. Compilation and launcher
+checks passed, and 27 PNG/SVG figure pairs exported. Vm power remains physical
+with constant/missing PRE references; LFP alone is normalized. GUI displays,
+exported units and settings migration were checked.
 
 Power z-score controls and trace viewers (2026-09-21): 313 distinct tests passed
 against an isolated copy of the staged infusion code and shared dependencies;
