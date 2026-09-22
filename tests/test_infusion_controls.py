@@ -177,7 +177,8 @@ def test_empty_and_zero_heatmap_ranges():
     data = heatmap_data()
     data["psd"][:] = 0
     fig = _heatmap(data, "zero", "lfp", display=HeatmapDisplay(scale="linear"))
-    assert fig.axes[0].collections[0].norm.vmin == -fig.axes[0].collections[0].norm.vmax
+    assert fig.axes[0].collections[0].norm.vmin == 0
+    assert fig.axes[0].collections[0].norm.vmax > 0
     fig.clear()
     fig = _heatmap(data, "outside", "lfp", display=HeatmapDisplay(full_range=False, start_s=20, end_s=30))
     assert "No valid PSD" in fig.axes[0].texts[0].get_text()
@@ -268,14 +269,14 @@ def test_gui_apply_recalculates_and_returns_to_the_requested_tab(app, saved_data
         window.spins["interval_s"].setValue(2.5)
         window.recalculate("vm")
         wait_until(app, lambda: window.worker is None)
-        assert not errors and window.tabs.currentIndex() == 1
+        assert not errors and window.tabs.currentIndex() == list(window.pages).index("vm")
         assert window.result["parameters"]["interval_s"] == 2.5
         before = window.result["records"][0]["signals"]["vm"]["bins"]["mean_delta"].copy()
         window.spins["sd_pre_start_s"].setValue(-5)
         window.spins["sd_post_end_s"].setValue(5)
         window.recalculate("variability")
         wait_until(app, lambda: window.worker is None)
-        assert not errors and window.tabs.currentIndex() == 3
+        assert not errors and window.tabs.currentIndex() == list(window.pages).index("variability")
         assert window.result["parameters"]["pre_start_s"] == -10
         assert window.result["parameters"]["sd_pre_start_s"] == -5
         np.testing.assert_equal(before, window.result["records"][0]["signals"]["vm"]["bins"]["mean_delta"])

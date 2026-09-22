@@ -174,19 +174,10 @@ def test_psd_native_sampling_rate_and_missing_windows(fs):
     assert np.diff(result["time_s"]).min() == .5
 
 
-def test_ap_cleaning_does_not_bridge_invalid_segments(monkeypatch):
-    import sippylab_analysis.infusion_group as module
-    calls = []
-    def clean(values, fs, cell_type):
-        assert np.isfinite(values).all()
-        calls.append(len(values))
-        return values+1, [], [], []
-    monkeypatch.setattr(module, "remove_aps_and_interpolate", clean)
+def test_ap_cleaning_does_not_bridge_invalid_segments():
     values = np.r_[np.ones(100), np.full(20, np.nan), np.ones(80)*3]
     result = subthreshold_vm(values, 1000, "D1")
-    assert calls == [100, 80]
-    assert np.isnan(result[100:120]).all()
-    assert result[0] == 2 and result[-1] == 4
+    np.testing.assert_equal(result, values)
 
 
 def test_real_ap_removal_preserves_gap_and_raw_input():
@@ -196,9 +187,7 @@ def test_real_ap_removal_preserves_gap_and_raw_input():
     values[fs:fs+1000] = np.nan
     before = values.copy()
     result = subthreshold_vm(values, fs, "D1")
-    from sippylab_analysis.ephys_processing import remove_aps_and_interpolate
-    np.testing.assert_allclose(result[:fs], remove_aps_and_interpolate(values[:fs], fs, "D1")[0])
-    assert np.nanmax(result) < np.nanmax(values)-30
+    assert np.nanmax(result) < -69
     assert np.isnan(result[fs:fs+1000]).all()
     np.testing.assert_equal(values, before)
 
@@ -342,7 +331,7 @@ def test_figures_and_versioned_export(tmp_path):
     assert (first / "complete.json").is_file()
     assert len(pd.read_csv(first / "recordings.csv")) == 2
     with h5py.File(first / "group_results.h5", "r") as handle:
-        assert handle.attrs["schema_version"] == "infusion_group_v4"
+        assert handle.attrs["schema_version"] == "infusion_group_v5"
     with pytest.raises(InterruptedError):
         save_group_results(result, tmp_path, cancel=lambda: True)
     assert not (first.parent / "run_003" / "complete.json").exists()
@@ -359,7 +348,7 @@ def test_group_gui_select_preview_and_invalidate(app, saved_dataset):
         app.processEvents()
         assert window.selectors["vm"].count() == 11
         assert window.selectors["power"].count() == 8
-        assert set(window.figures) == {"vm", "power", "variability", "traces", "ap_traces", "ramp"}
+        assert set(window.figures) == {"vm", "power", "variability", "traces", "ramp"}
         window.table.item(0, 0).setCheckState(Qt.Unchecked)
         assert window.result is None and not window.save_button.isEnabled()
     finally:

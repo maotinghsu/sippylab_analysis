@@ -14,7 +14,7 @@ from scipy.signal import periodogram
 from scipy.integrate import trapezoid
 from scipy.stats import wilcoxon
 
-from .ephys_processing import remove_aps_and_interpolate
+from .infusion_group_ap import APRemovalParameters, parameters_for_row, remove_action_potentials
 from .infusion_dataset import SUPPORTED_SCHEMAS, _read_node, load_dataset, get_session, session_ramp
 from .infusion_group_traces import finite_runs, filter_lfp, check_source, sample_ceiling
 from .infusion_trimming import analysis_view
@@ -190,22 +190,14 @@ def validate_selection(rows):
     return selected
 
 
-def subthreshold_vm(values, fs, cell_type, cancel=lambda: False, return_peaks=False):
-    """Apply the established AP remover separately to each valid native segment."""
-    if fs < 500:
-        raise ValueError("Cell-type-aware AP removal requires sampling rate >=500 Hz")
-    clean = np.full(len(values), np.nan)
-    peaks = []
-    for start, stop in finite_runs(values):
-        check_cancel(cancel)
-        if stop - start >= 3:
-            try:
-                removed, detected, _, _ = remove_aps_and_interpolate(values[start:stop], fs, cell_type)
-                clean[start:stop] = removed
-                peaks.extend(start+int(p) for p in detected)
-            except ValueError as error:
-                raise ValueError(f"AP removal failed in valid segment {start/fs:g}..{stop/fs:g} s: {error}") from error
-    return (clean, np.unique(peaks).astype(np.int64)) if return_peaks else clean
+def subthreshold_vm(values, fs, cell_type, cancel=lambda: False, return_peaks=False,
+                    parameters=None, return_info=False):
+    """Use identical configured removal for previews, metrics and spike counts."""
+    parameters = parameters or APRemovalParameters.for_cell_type(cell_type)
+    clean, info = remove_action_potentials(values, fs, parameters, cancel)
+    if return_info:
+        return clean, info
+    return (clean, info["peak_indices"]) if return_peaks else clean
 
 
 def window_summary(values, fs, bounds, min_coverage):
@@ -371,14 +363,8 @@ def interval_bins(values, fs, onset, intervals, spectrum, parameters, raw_vm=Non
         result[metric+"_delta"] = result[metric]-result["baseline_"+metric]
         result[metric+"_delta_reason"] = ["Baseline: "+result["baseline_"+metric+"_reason"]
             if result["baseline_"+metric+"_reason"] else reason for reason in result[metric+"_reason"]]
-    result["power_normalization"] = spectrum["normalization"]
-    if spectrum["normalization"] == "pre_zscore":
-        reference = spectrum["interval_baseline"]
-        result.update(baseline_power_sd=float(reference["sd"]), baseline_power_zscore_reason=reference["reason"],
-                      baseline_power_zscore_windows=int(reference["valid_windows"]))
-        result["power_zscore"] = ((result["power"]-float(reference["mean"]))/float(reference["sd"])
-            if not reference["reason"] and not result["baseline_power_reason"] else np.full(len(starts), np.nan))
-        result["power_zscore_reason"] = [reference["reason"] or result["baseline_power_reason"] or r for r in result["power_reason"]]
+    result["power_normalization"] = "pre_subtraction"
+    result["power_units"] = spectrum["power_units"]
     return result
 
 
@@ -425,6 +411,9 @@ def infusion_bounds(session, parameters):
 
 def analyze_recording(session, row, parameters, cancel=lambda: False):
     parameters.validate()
+    row = dict(row)
+    if row.get("include_vm"):
+        row["ap_removal"] = asdict(parameters_for_row(row))
     result = dict(metadata=dict(row), infusion_intervals_s=np.empty((0, 2)),
                   qc_exclusions=session.get("qc_exclusions", {}), signals={}, issues=[])
     if row.get("include_ramp") and row["raw_cell_id"] is not None:
@@ -454,10 +443,12 @@ def analyze_recording(session, row, parameters, cancel=lambda: False):
         try:
             values = np.asarray(ws[field], float)
             raw_vm, peaks = None, None
-            filter_info = {}
+            filter_info, ap_info = {}, {}
             if signal == "vm":
                 raw_vm = values
-                values, peaks = subthreshold_vm(values, fs, row["cell_type"], cancel, return_peaks=True)
+                values, ap_info = subthreshold_vm(values, fs, row["cell_type"], cancel,
+                    parameters=parameters_for_row(row), return_info=True)
+                peaks = ap_info["peak_indices"]
             else:
                 values, filter_info = filter_lfp(values, fs, parameters, cancel)
             summaries = {period: window_summary(values, fs, span, parameters.min_coverage) for period, span in bounds.items()}
@@ -474,7 +465,11 @@ def analyze_recording(session, row, parameters, cancel=lambda: False):
                 spectrum[period + "_psd"][:] = np.nan
                 spectrum[period + "_power"] = np.nan
                 spectrum[period + "_spectral_reason"] = summaries[period]["reason"]
+                spectrum[period + "_comparison_power"] = np.nan
+                spectrum[period + "_comparison_reason"] = summaries[period]["reason"]
         result["signals"][signal] = dict(windows=summaries, sd_windows=sd_summaries, spectrum=spectrum, filter=filter_info, bins=bins)
+        if signal == "vm":
+            result["signals"][signal]["ap_removal"] = ap_info
     return result
 
 
@@ -512,8 +507,6 @@ def build_bin_groups(units, signal):
         raise ValueError("Cannot group different interval durations")
     absolute_metrics = ("mean", "power", "firing_rate") if signal == "vm" else ("mean", "power")
     metrics = absolute_metrics + tuple(m+"_delta" for m in absolute_metrics)
-    if signal == "lfp":
-        metrics += ("power_zscore",)
     results = []
     for unit, repeats in sorted(units.items()):
         item = dict(unit=list(unit), metrics={})
@@ -621,39 +614,19 @@ def build_groups(records):
             power_statistics=paired_statistics([u["power_pair"] for u in unit_results])))
         group = groups[-1]
         for unit_result, (_, repeats) in zip(unit_results, sorted(units.items())):
-            normalized, pairs, pre, post, absolute = [], [], [], [], []
+            absolute = []
             for record in repeats:
                 spec = record["signals"][signal]["spectrum"]
-                raw_pair = [spec.get(p+"_comparison_power", np.nan) for p in ("pre", "post")]
-                if np.isfinite(raw_pair).all():
-                    absolute.append(raw_pair)
-                if signal != "lfp":
-                    continue
-                matrix = np.full((len(frequency), len(times)), np.nan)
-                matrix[:, np.searchsorted(times, spec["time_s"])] = spec.get("psd_zscore", np.full_like(spec["psd"], np.nan))
-                normalized.append(matrix)
-                pair = [spec.get(p+"_power_zscore", np.nan) for p in ("pre", "post")]
+                pair = [spec.get(p+"_comparison_power", np.nan) for p in ("pre", "post")]
                 if np.isfinite(pair).all():
-                    pairs.append(pair)
-                a, b = [spec.get(p+"_psd_zscore", np.full(len(frequency), np.nan)) for p in ("pre", "post")]
-                paired = np.isfinite(a) & np.isfinite(b)
-                pre.append(np.where(paired, a, np.nan))
-                post.append(np.where(paired, b, np.nan))
+                    absolute.append(pair)
             unit_result["comparison_power_pair"] = np.mean(absolute, axis=0) if absolute else np.full(2, np.nan)
             unit_result["paired_recordings"]["comparison_power"] = len(absolute)
-            if signal == "lfp":
-                unit_result.update(psd_zscore=mean_finite(normalized), pre_psd_zscore=mean_finite(pre), post_psd_zscore=mean_finite(post),
-                    power_zscore_pair=np.mean(pairs, axis=0) if pairs else np.full(2, np.nan))
-                unit_result["paired_recordings"]["power_zscore"] = len(pairs)
-        if signal == "lfp":
-            for field in ("psd_zscore", "pre_psd_zscore", "post_psd_zscore"):
-                group[field] = mean_finite([u[field] for u in unit_results])
-            group["psd_zscore_contributing_units"] = np.isfinite([u["psd_zscore"] for u in unit_results]).sum(axis=0)
-        for metric in (("power_zscore", "comparison_power") if signal == "lfp" else ("comparison_power",)):
-            group[metric+"_statistics"] = paired_statistics([u[metric+"_pair"] for u in unit_results])
-        group["power_normalization"] = "pre_zscore" if signal == "lfp" else "none"
+        group["comparison_power_statistics"] = paired_statistics([u["comparison_power_pair"] for u in unit_results])
+        group["power_normalization"] = "none"
         first_spec = members[0]["signals"][signal]["spectrum"]
-        group.update(comparison_power_low_hz=first_spec.get("comparison_power_low_hz", 1.),
+        group.update(native_frequency_spacings_hz=np.unique([r["signals"][signal]["spectrum"].get("native_frequency_spacing_hz", 1/r["signals"][signal]["spectrum"]["window_s"]) for r in members]),
+                     comparison_power_low_hz=first_spec.get("comparison_power_low_hz", 1.),
                      comparison_power_high_hz=first_spec.get("comparison_power_high_hz", 4.))
     return groups
 
@@ -727,12 +700,12 @@ def analyze_datasets(rows, parameters=None, log=lambda message: None, cancel=lam
     return dict(parameters=asdict(parameters), selection=rows, records=records,
                 skipped=skipped, groups=build_groups(records)+build_ramp_groups(records),
                 methods=dict(sd="Within-window population SD, ddof=0; paired repeats averaged within biological units",
-                    power_normalization="LFP only: (power - selected PRE mean) / PRE population SD across complete Hann windows, before unit averaging. Vm: absolute PSD (mV²/Hz) and band power (mV²).",
+                    power_normalization="Absolute PSD and PRE/POST power in mV²/Hz, mV² (Vm) and µV²/Hz, µV² (LFP); interval power subtracts each recording PRE mean before unit averaging.",
                     bins="Editable half-open intervals from first infusion onset; full-duration coverage; metric-specific equal-unit means/SEM",
                     baseline="Selected PRE window per recording; differences calculated before repeat/unit averaging; original units",
                     sd_windows="Independent SD PRE relative to first onset / POST relative to final offset",
                     bin_power="Mean complete Hann PSD windows within each bin, then trapezoidal integration over selected band",
-                    firing_rate="Unique peaks from existing cell-type-aware dV/dt detector on finite original Vm segments / valid seconds; CIN 10 mV/ms, other types 15 mV/ms; 2 ms upstroke spacing",
+                    firing_rate="Unique peaks from applied per-recording AP detection on finite original Vm segments / valid seconds; same detections as AP removal",
                     spectrum="Mean Hann modified periodograms; constant detrend; density; complete windows only",
                     overlap_fraction=parameters.overlap_fraction, nominal_frequency_spacing_hz=1/parameters.spectral_window_s,
                     frequency_alignment="Common 1/window_s bins; linear interpolation for band endpoints and native rounding only",

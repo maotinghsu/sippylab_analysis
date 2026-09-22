@@ -6,7 +6,7 @@ import pytest
 from PyQt5.QtCore import QSettings, QCoreApplication, QEvent
 
 from sippylab_analysis.infusion_group import GroupParameters, spectral_series, interval_bins, analyze_recording, build_groups
-from sippylab_analysis.infusion_group_spectral import baseline_zscore, binned_heatmap
+from sippylab_analysis.infusion_group_spectral import window_mask, binned_heatmap
 from sippylab_analysis.infusion_group_traces import ap_preview, load_ramp_preview, load_ap_preview
 from sippylab_analysis.infusion_group_plots import HeatmapDisplay, make_figure, figure_choices, group_heatmap, export_tables, save_group_results
 from sippylab_analysis.infusion_group_settings import GroupSettings
@@ -28,26 +28,13 @@ def changing_spectrum(**options):
     return values, p, spectral_series(values, fs, 20, [(20,22)], bounds, p, signal="lfp")
 
 
-def test_power_zscore_uses_pre_windows_and_own_band():
+def test_interval_power_uses_pre_windows_and_own_band():
     values, p, spec = changing_spectrum()
-    pre = spec["baseline_window_mask"]
-    z = spec["comparison_power_zscore"]
-    np.testing.assert_allclose(np.mean(z[pre]), 0, atol=1e-12)
-    np.testing.assert_allclose(np.std(z[pre]), 1)
-    assert spec["pre_power_zscore"] == pytest.approx(0, abs=1e-12)
+    assert spec["normalization"] == "none"
     bins = interval_bins(values, 1000, 20, [(20,22)], spec, p)
-    reference = spec["interval_baseline"]
-    np.testing.assert_allclose(bins["power_zscore"], (bins["power"]-reference["mean"])/reference["sd"], equal_nan=True)
-    # Centers are infusion-aligned at 2 s hops: complete PRE windows center at 2..18 s.
-    assert bins["baseline_power_zscore_windows"] == 9
-
-
-def test_constant_missing_and_negative_zscores():
-    z = baseline_zscore([[1.,2.,3.,0.],[4.,4.,4.,9.]], np.array([True,True,True,False]))
-    assert z["values"][0,-1] < 0
-    assert np.isnan(z["values"][1]).all() and "Constant" in z["reason"][1]
-    missing = baseline_zscore([np.nan, np.nan, 9], np.array([True,True,False]))
-    assert np.isnan(missing["values"]).all() and missing["reason"]
+    np.testing.assert_allclose(bins["power_delta"], bins["power"]-bins["baseline_power"], equal_nan=True)
+    assert bins["baseline_spectral_windows"] == 9
+    assert bins["power_units"] == "µV²"
 
 
 def test_missing_pre_coverage_preserves_post_absolute_power():
@@ -55,9 +42,12 @@ def test_missing_pre_coverage_preserves_post_absolute_power():
     values[:16000] = np.nan
     spec = spectral_series(values, 1000, 20, [(20,22)], dict(pre=(0,20), post=(22,42)), p, signal="lfp")
     assert np.isfinite(spec["post_comparison_power"])
-    assert np.isnan(spec["post_power_zscore"])
-    assert "coverage" in spec["comparison_baseline"]["reason"]
-    assert np.isnan(binned_heatmap(spec, 1)["psd"]).all()
+    assert "post_power_zscore" not in spec
+    assert "Insufficient" in spec["pre_comparison_reason"]
+    heatmap = binned_heatmap(spec, 1)
+    assert np.isfinite(heatmap["psd"][:,heatmap["time_s"] > 2]).all()
+    bins = interval_bins(values, 1000, 20, [(20,22)], spec, p)
+    assert np.isnan(bins["power_delta"]).all()
 
 
 def test_display_binning_preserves_analysis_and_references_binned_density():
@@ -67,8 +57,11 @@ def test_display_binning_preserves_analysis_and_references_binned_density():
     assert first["psd"].shape[0] == 9 and second["psd"].shape[0] == 5
     np.testing.assert_equal(spec["psd"], original["psd"])
     assert spec["post_comparison_power"] == original["post_comparison_power"]
-    valid = np.isfinite(first["psd"]).all(axis=1)
-    np.testing.assert_allclose(np.std(first["psd"][valid][:,spec["baseline_window_mask"]], axis=1), 1)
+    assert first["normalization"] == "none" and first["units"] == "µV²/Hz"
+    assert second["frequency_bin_widths_hz"][-1] == 1
+    from scipy.integrate import trapezoid
+    np.testing.assert_allclose(np.sum(first["psd"]*first["frequency_bin_widths_hz"][:,None],axis=0),
+                               trapezoid(spec["psd"], spec["frequency_hz"], axis=0))
     with pytest.raises(ValueError, match="native spacing"):
         binned_heatmap(spec, .1)
 
@@ -86,20 +79,20 @@ def test_independent_ranges_and_comparison_band():
     assert "Nyquist" in bad["issues"][0]["reason"]
 
 
-def test_group_zscore_equal_unit_weights():
+def test_group_absolute_and_delta_power_equal_unit_weights():
     first = analyze_recording(numerical_session(), metadata(), GroupParameters())
     second, third = deepcopy(first), deepcopy(first)
     third["metadata"]["mouse_id"] = "M2"
     for record, value in ((first, 2), (second, 6), (third, 10)):
         for signal in (record["signals"]["lfp"],):
             spec = signal["spectrum"]
-            spec["psd_zscore"][:] = value
-            spec["pre_power_zscore"], spec["post_power_zscore"] = 0., value
-            signal["bins"]["power_zscore"][:] = value
+            spec["psd"][:] = value
+            spec["pre_comparison_power"], spec["post_comparison_power"] = 0., value
+            signal["bins"]["power_delta"][:] = value
     group = next(g for g in build_groups([first,second,third]) if g["signal"] == "lfp")
-    np.testing.assert_allclose(group["psd_zscore"], 7)
-    np.testing.assert_allclose(group["bins"]["metrics"]["power_zscore"]["mean"], 7)
-    np.testing.assert_allclose(group["power_zscore_statistics"]["mean"], [0,7])
+    np.testing.assert_allclose(group["psd"], 7)
+    np.testing.assert_allclose(group["bins"]["metrics"]["power_delta"]["mean"], 7)
+    np.testing.assert_allclose(group["comparison_power_statistics"]["mean"], [0,7])
 
 
 def test_ap_viewer_native_crop_is_full_processing_crop():
@@ -129,7 +122,7 @@ def test_ap_viewer_removes_spikes_without_changing_raw():
                    qc_exclusions=dict(intervals=[]),
                    infusions=dict(measured_WS=dict(onset_s=[.5], offset_s=[1.])))
     row = metadata()
-    row["cell_type"] = "CIN"  # Broad synthetic spikes use the existing CIN buffers.
+    row["cell_type"] = "D1"  # Corrected onset/recovery boundaries also remove broad D1 spikes.
     preview = ap_preview(session, row)
     np.testing.assert_equal(preview["signals"]["vm"]["line"]["values"], raw)
     assert np.max(raw) > 0
@@ -141,12 +134,12 @@ def test_settings_roundtrip_and_invalid_fallback(tmp_path):
     store = QSettings(str(tmp_path/"test.ini"), QSettings.IniFormat)
     settings = GroupSettings(store)
     params = asdict(GroupParameters(interval_s=7.5, comparison_power_high_hz=6))
-    display = dict(heatmaps={s: asdict(HeatmapDisplay(color_min=0 if s == "vm" else -4, color_max=8, auto_color=False)) for s in ("vm","lfp")})
+    display = dict(heatmaps={s: asdict(HeatmapDisplay(color_min=0, color_max=8, auto_color=False)) for s in ("vm","lfp")})
     settings.save(params, display)
     assert settings.load() == (params, display)
-    saved = json.loads(store.value("setup_v2"))
+    saved = json.loads(store.value("setup_v3"))
     saved["parameters"]["pre_start_s"] = 20
-    store.setValue("setup_v2", json.dumps(saved))
+    store.setValue("setup_v3", json.dumps(saved))
     restored, _ = settings.load()
     assert restored["pre_start_s"] == -60 and restored["interval_s"] == 7.5
     settings.reset()
@@ -156,7 +149,7 @@ def test_settings_roundtrip_and_invalid_fallback(tmp_path):
 def test_gui_restores_applied_parameters_and_display(app, tmp_path):
     store = QSettings(str(tmp_path/"restart.ini"), QSettings.IniFormat)
     params = asdict(GroupParameters(interval_s=7.5, vm_frequency_high_hz=20, comparison_power_high_hz=6))
-    display = dict(heatmaps={s: asdict(HeatmapDisplay(frequency_bin_hz=2, auto_color=False, color_min=0 if s == "vm" else -5, color_max=7)) for s in ("vm","lfp")})
+    display = dict(heatmaps={s: asdict(HeatmapDisplay(frequency_bin_hz=2, auto_color=False, color_min=0, color_max=7)) for s in ("vm","lfp")})
     GroupSettings(store).save(params, display)
     window = InfusionGroupWindow(store)
     try:

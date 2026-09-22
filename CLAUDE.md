@@ -209,8 +209,8 @@ filename/session ID); this does not alter deferred video cache source matching.
 
 Editable half-open PRE bounds use first measured DO2 onset; POST uses final
 measured offset. Defaults: -60..0 / 0..60 s and 80% requested coverage, never a
-shortened denominator for recordings with missing ends. AP removal reuses
-remove_aps_and_interpolate on contiguous finite Vm segments only. Group LFP now
+shortened denominator for recordings with missing ends. AP removal uses the configurable
+infusion_group_ap helper on contiguous finite Vm segments only. Group LFP now
 defaults to an editable 1–50 Hz fourth-order SOS Butterworth band-pass, applied
 forward/backward (zero phase) separately per finite run. Exclude 3/low_hz seconds
 at both edges; short runs stay NaN and coverage losses are reported. Disable the
@@ -255,33 +255,33 @@ Updated 2026-09-21: the Vm tab also contains recording and group interval
 time courses for mean Vm, mean processed LFP, integrated band power for both,
 and Vm firing rate. Bins are half-open, aligned to first infusion onset across
 the full recording, and assessed against the full selected duration at boundaries.
-Duration is editable in step 2 (default 10 s), with Apply/recalculate. Shared
+Duration is editable in step 3 (default 10 s), with Apply/recalculate. Shared
 sample boundaries avoid duplicate/omitted samples for decimal interval lengths.
 Existing coverage (default 80%) applies separately to means/rates and complete
 spectral windows. Power averages complete Hann windows fully within each bin,
 then integrates the editable band (default 1-10 Hz). PRE/POST comparisons have a
 separate shared editable band (default 1-4 Hz), and Vm/LFP spectrum ranges are
 independently editable (default 1-10 Hz). Longer-than-bin Hann windows give unavailable bin power.
-Means/PSD use existing AP removal/filtering. Rate uses unique peaks detected
+Means/PSD use applied AP settings/filtering. Rate uses unique peaks detected
 before interpolation within original finite Vm runs, divided by valid seconds;
 valid silent bins are zero, insufficient/missing bins unavailable. Detector is
-the existing cell-type dV/dt method (CIN 10, others 15 mV/ms, 2 ms upstroke spacing).
+the per-recording configurable dV/dt method (defaults CIN 10, others 15 mV/ms, 2 ms separation).
 Average recordings within cells/mice before metric-specific mean/SEM/N; repeated
 recordings do not inflate unit counts. Export additive HDF5 bins and
 bins_recordings/bins_units/bins_groups CSVs with validity and coverage provenance.
 
-Voltage and rate interval plots show each recording's metric minus its selected PRE-window
+Voltage, power and rate interval plots show each recording's metric minus its selected PRE-window
 baseline, before repeat/unit averaging. Compute baselines directly from that
 window, independently of bins: valid processed-sample voltage mean, integrated
 mean PSD in the same editable band, or unique AP count / valid seconds. Baseline
 coverage is metric-specific; absent baselines make deltas unavailable while
 absolute values remain. Persist absolute/baseline/delta values, reasons and
-coverage. Independent SD-window controls in step 4 default to -60..0 relative
+coverage. Independent SD-window controls in step 5 default to -60..0 relative
 to first onset / 0..60 relative to final offset; they affect only SD comparisons.
 Store sd_windows and export their absolute boundaries/coverage separately from
 other PRE/POST results. Heatmap time range and per-signal linear color limits
-redraw without analysis; Vm auto limits start at zero in mV²/Hz, while LFP limits
-are symmetric around zero using visible z-scores. Display settings
+redraw without analysis; both signals use automatic PSD limits starting at zero
+in mV²/Hz (Vm) or µV²/Hz (LFP). Display settings
 are saved in display_settings.json and HDF5 and applied to exported figures.
 
 Validation of editable controls/native traces: 236 relevant regression tests
@@ -310,19 +310,16 @@ compilation/import and offscreen GUI checks passed. Synthetic HDF5/CSV and all
 screenshots were inspected in `.validation_infusion_bins_views_01`. Existing
 WaveSurfer-version warning remains. No source datasets were overwritten.
 
-LFP power plots use selected-PRE z-scores, separately per recording and frequency
-or integrated band. PRE population SD (ddof=0) uses complete Hann spectral windows,
-including for interval power. At least two windows, adequate coverage and nonconstant
-PRE power are required; invalid references produce NaN/reasons. Preserve absolute
-PSD/power and add explicitly named z-score fields and baseline mean/SD/counts.
-Normalize LFP recordings before averaging repeats and biological units. Vm power
-stays absolute: spectra/heatmaps in mV²/Hz and interval/PRE-POST band power in mV².
-Do not calculate Vm z-scores or require a variable PRE baseline for Vm power.
-Heatmap display
-band width defaults to 1 Hz independently of the retained 2 s Hann window / .5 s hop;
-never use display bins finer than native FFT spacing. Integrate/average density over
-display bands before LFP-only PRE normalization; comparison power is independent
-of display binning. Remove fraction/N auxiliary panels while exporting counts.
+Updated 2026-09-22: group spectra/heatmaps retain physical density (Vm mV²/Hz,
+LFP µV²/Hz); PRE/POST comparison power is absolute mV²/µV². Interval power is
+interval minus recording PRE mean power in the same band, before unit averaging.
+No z-score fields are computed in group v5. Missing PRE blocks interval deltas,
+not valid absolute POST spectra; constant valid PRE remains usable.
+Heatmap bin width defaults to 1 Hz independently of the 2 s Hann window / .5 s hop;
+never use display bins finer than native spacing. Integrate/average density over
+display bins without changing comparison power. Captions distinguish actual native
+frequency spacing from heatmap bin width and identify a shorter final display bin.
+Remove fraction/N auxiliary panels while exporting counts.
 Individual shading uses actual DO2 ON intervals; group shading
 is proportional to the fraction of contributing units infusing, preserving
 variable pulse durations and keeping infusion-period data. Pre/post Vm and power
@@ -330,23 +327,38 @@ figures (also SD/rheobase) show paired units, means/SEM and unadjusted two-sided
 (N<2 unavailable, all-zero differences p=1). No between-condition or heatmap-pixel
 tests. Figures preview in Qt with navigation; output is a NEW
 Infusion_Group/run_NNN with selection/parameters JSON, numerical group_results.h5
-(group schema v4), recordings/ramps/units/statistics/skipped/bins/spectral-baselines CSVs and optional SVG/PNG. Figure folders use
+(group schema v5), recordings/ramps/units/statistics/skipped/bins CSVs and optional SVG/PNG. Figure folders use
 Whole_cell/<region> or LFP/<region>. Completion is published last; cancellations
 leave incomplete runs rather than overwriting old ones. Parameter/selection edits
 invalidate displayed results, preventing stale exports.
 
-Step 5 includes a lazy saved-raw-ramp reader with PRE/POST and sweep selectors,
-native Vm/current panels and saved injection/threshold/acceptance markers. No
-threshold recalculation. Step 7 shows raw Vm above the exact AP-removed analysis
-input at native rate, shared time/voltage axes, full/custom range and retained QC
-gaps. Remove APs on full finite segments before cropping. Missing ramps/Vm remain
-explicitly unavailable, including LFP-only sessions. Applied parameters and valid
-heatmap display settings persist in user-local Qt settings (Sippylab/InfusionGroup,
-setup_v2); reset and validation fallbacks are supported. Migrate setup_v1 while
-retaining parameters, time ranges, frequency bins and LFP colors; reset only Vm
-colors to automatic nonnegative PSD limits. Z-score/baseline-distribution fields
-are LFP-only in v4; heatmap exports identify their units and normalization.
-Tests use isolated stores.
+The group tabs are now Datasets, AP removal, Intervals, Power, SD, Ramps, Traces.
+Step 2 loads Vm immediately from selected catalog rows, before analysis. Per-recording
+controls expose dV/dt threshold, onset/recovery padding, minimum separation, and
+advanced onset/peak/recovery search limits. Correct the former peak-based onset
+search: find the threshold crossing before the detected upstroke, then voltage
+recovery after the peak. Deduplicate peaks, merge cuts, and interpolate only within
+finite runs with valid anchors; missing anchors stay NaN and search fallbacks are
+flagged. Defaults CIN 10 mV/ms + 1.5/2.5 ms padding; other types 15 + .5/1 ms;
+separation 2 ms; searches 5/5/20 ms. Legacy AP functions stay unchanged.
+Preview has raw/cleaned panels, spike markers, cut shading, native samples and
+matched axes. Apply and preview persists per-recording settings; edits invalidate
+downstream results. All Vm metrics and firing-rate detections share the applied
+helper. Source intermediates stay read-only. Group v5 exports AP parameters,
+peaks/onsets/recoveries, half-open native cut indices and processing flags.
+Step 6 retains native saved ramp Vm/current with reviewed thresholds and QC.
+General settings now use setup_v3; migration preserves valid parameters/time/bins
+and resets obsolete LFP z-score colors. AP overrides are separate ap_recordings_v1
+entries keyed by hashed source path/revision and cell/session identity. Changed
+revisions do not inherit overrides. Tests use isolated settings stores.
+
+AP review and physical-power revision validated 2026-09-22: 262 tests passed
+against the exact staged code, with two unavailable local-example checks skipped.
+Compilation and the GUI launcher check passed. AP removal, delta-power plots,
+physical LFP heatmaps and frequency captions were inspected; 27 PNG/SVG figure
+pairs were exported. Tests cover per-recording AP persistence and invalidation,
+upstroke/threshold recovery, duplicate detections, finite-run boundaries, shared
+firing-rate detections, known sinusoid power, and display-bin/native-spacing labels.
 
 Vm/LFP units correction validated 2026-09-22: 251 tests passed against the staged
 code; two local-example checks skipped. Compilation and GUI launcher checks passed.

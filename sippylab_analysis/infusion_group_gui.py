@@ -7,13 +7,14 @@ from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg, NavigationTool
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QTabWidget,
     QLabel, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QFileDialog,
-    QMessageBox, QDoubleSpinBox, QComboBox, QPlainTextEdit, QCheckBox)
+    QMessageBox, QDoubleSpinBox, QComboBox, QPlainTextEdit, QCheckBox, QGroupBox)
 
 from .video_gui import Task
 from .infusion_group import GroupParameters, read_catalog, discover_datasets, analyze_datasets, validate_selection
 from .infusion_group_plots import figure_choices, make_figure, save_group_results, HeatmapDisplay
 from .infusion_group_traces import load_lfp_preview, load_ap_preview, load_ramp_preview
 from .infusion_group_settings import GroupSettings
+from .infusion_group_ap import APRemovalParameters, parameters_for_row, recording_key
 
 
 class InfusionGroupWindow(QWidget):
@@ -36,9 +37,9 @@ class InfusionGroupWindow(QWidget):
         self.tabs = QTabWidget()
         root.addWidget(self.tabs, 1)
         self.pages = {}
-        for key, title in (("datasets", "1 Datasets"), ("vm", "2 Vm / interval summaries"), ("power", "3 Power / heatmaps"),
-                           ("variability", "4 Pre/post SD"), ("ramp", "5 Ramp rheobase"), ("traces", "6 Vm / LFP traces"),
-                           ("ap_traces", "7 Raw / AP-removed Vm")):
+        for key, title in (("datasets", "1 Datasets"), ("ap_traces", "2 AP removal"),
+                           ("vm", "3 Vm / interval summaries"), ("power", "4 Power / heatmaps"),
+                           ("variability", "5 Pre/post SD"), ("ramp", "6 Ramp rheobase"), ("traces", "7 Vm / LFP traces")):
             widget = QWidget()
             self.tabs.addTab(widget, title)
             self.pages[key] = QVBoxLayout(widget)
@@ -100,6 +101,10 @@ class InfusionGroupWindow(QWidget):
             self.spins[key].valueChanged.connect(self.update_method_label)
         self.filter_enabled.toggled.connect(self.update_method_label)
         self.update_method_label()
+        review = QPushButton("Review AP removal before analysis")
+        review.clicked.connect(lambda: self.tabs.setCurrentIndex(list(self.pages).index("ap_traces")))
+        datasets.addWidget(review)
+        self.edit_controls.append(review)
         self.run_button = QPushButton("Analyze selected recordings — Vm, LFP, SD and ramps")
         self.run_button.clicked.connect(self.analyze)
         datasets.addWidget(self.run_button)
@@ -121,7 +126,7 @@ class InfusionGroupWindow(QWidget):
                 button.clicked.connect(lambda: self.recalculate("vm"))
                 controls.addWidget(button)
                 self.edit_controls.append(button)
-                note = QLabel("Vm power uses mV²; LFP power uses PRE-reference z-scores. Mean voltage and firing rate show differences from PRE (step 1). "
+                note = QLabel("Power changes use mV² for Vm and µV² for LFP. Power, mean voltage and firing rate subtract the recording PRE baseline (step 1). "
                               "Absolute values and baselines are exported. Bins align to first infusion onset.")
                 note.setWordWrap(True)
                 layout.addWidget(note)
@@ -200,6 +205,7 @@ class InfusionGroupWindow(QWidget):
                 self.edit_controls.extend([self.trace_all, self.trace_start, self.trace_end, self.trace_button])
                 self.trace_controls[key] = (self.trace_all, self.trace_start, self.trace_end)
             if key == "ap_traces":
+                self.add_ap_controls(layout)
                 controls = QHBoxLayout()
                 layout.addLayout(controls)
                 full, start, end = QCheckBox("Full recording"), QDoubleSpinBox(), QDoubleSpinBox()
@@ -211,8 +217,8 @@ class InfusionGroupWindow(QWidget):
                     spin.setValue(value)
                     controls.addWidget(QLabel(label))
                     controls.addWidget(spin)
-                button = QPushButton("Load / refresh AP-removed Vm")
-                button.clicked.connect(lambda: self.load_trace(tab="ap_traces"))
+                button = QPushButton("Apply and preview")
+                button.clicked.connect(self.apply_ap_preview)
                 controls.addWidget(button)
                 self.trace_controls[key] = (full, start, end)
                 self.edit_controls.extend([full, start, end, button])
@@ -270,6 +276,129 @@ class InfusionGroupWindow(QWidget):
         self.update_method_label()
         self._restoring = False
 
+    def add_ap_controls(self, layout):
+        self.ap_spins = {}
+        self._ap_updating = False
+        basic = QHBoxLayout()
+        layout.addLayout(basic)
+        advanced = QGroupBox("Advanced AP boundary searches")
+        advanced.setCheckable(True)
+        advanced.setChecked(False)
+        advanced_body = QWidget()
+        advanced_form = QHBoxLayout(advanced_body)
+        advanced_layout = QVBoxLayout(advanced)
+        advanced_layout.addWidget(advanced_body)
+        advanced_body.setVisible(False)
+        advanced.toggled.connect(advanced_body.setVisible)
+        layout.addWidget(advanced)
+        for key, label in (("dvdt_threshold", "dV/dt (mV/ms)"), ("pre_buffer_ms", "Before onset (ms)"),
+                           ("post_buffer_ms", "After recovery (ms)"), ("min_separation_ms", "Separation (ms)"),
+                           ("onset_search_ms", "Onset search (ms)"), ("peak_search_ms", "Peak search (ms)"),
+                           ("recovery_search_ms", "Recovery search (ms)")):
+            box = QDoubleSpinBox()
+            box.setDecimals(3)
+            box.setRange(0 if "buffer" in key else .001, 10000)
+            box.setValue(getattr(APRemovalParameters(), key))
+            box.valueChanged.connect(self.ap_parameters_changed)
+            target = advanced_form if "search" in key else basic
+            target.addWidget(QLabel(label))
+            target.addWidget(box)
+            self.ap_spins[key] = box
+            self.edit_controls.append(box)
+        reset = QPushButton("Reset to cell-type defaults")
+        reset.clicked.connect(self.reset_ap)
+        layout.addWidget(reset)
+        self.edit_controls.append(reset)
+        self.ap_note = QLabel("Select a Vm recording to review AP removal before analysis.")
+        self.ap_note.setWordWrap(True)
+        layout.addWidget(self.ap_note)
+
+    def refresh_ap_records(self):
+        if "ap_traces" not in self.selectors or self.table.rowCount() != len(self.rows):
+            return
+        selector = self.selectors["ap_traces"]
+        previous = selector.currentData()
+        previous_key = recording_key(previous) if previous else None
+        selector.blockSignals(True)
+        selector.clear()
+        for i, row in enumerate(self.rows):
+            if row["raw_cell_id"] is not None and self.table.item(i, 0).checkState() == Qt.Checked:
+                selector.addItem(f"{row['mouse_id']} / {row['raw_cell_id']} / {row['session_id']}", row)
+                if recording_key(row) == previous_key:
+                    selector.setCurrentIndex(selector.count()-1)
+        selector.blockSignals(False)
+        current = selector.currentData()
+        if current is None or recording_key(current) != previous_key:
+            self.ap_record_changed()
+
+    def ap_record_changed(self):
+        self.clear_preview("ap_traces")
+        row = self.selectors["ap_traces"].currentData()
+        self._ap_updating = True
+        try:
+            parameters = parameters_for_row(row) if row else APRemovalParameters()
+            for key, spin in self.ap_spins.items():
+                spin.setValue(getattr(parameters, key))
+                spin.setEnabled(row is not None)
+        finally:
+            self._ap_updating = False
+        self.ap_note.setText("Settings apply only to this recording; firing rates use these same detections. Apply and preview to inspect." if row else "No selected Vm recording. LFP-only recordings do not need AP removal.")
+
+    def ap_parameters_changed(self, *_):
+        if self._ap_updating:
+            return
+        selector = self.selectors["ap_traces"]
+        row = selector.currentData()
+        if row is None:
+            return
+        parameters = APRemovalParameters(**{k: spin.value() for k, spin in self.ap_spins.items()})
+        parameters.validate()
+        # QComboBox may copy dictionaries; update the canonical catalog row too.
+        for source in self.rows:
+            if recording_key(source) == recording_key(row):
+                source["ap_removal"] = asdict(parameters)
+        row["ap_removal"] = asdict(parameters)
+        selector.setItemData(selector.currentIndex(), row)
+        self.clear_preview("ap_traces")
+        self.invalidate()
+        self.ap_note.setText("AP settings changed for this recording. Apply and preview to inspect; downstream results need reanalysis.")
+
+    def reset_ap(self):
+        row = self.selectors["ap_traces"].currentData()
+        if row is None:
+            return
+        self._ap_updating = True
+        for key, value in asdict(APRemovalParameters.for_cell_type(row["cell_type"])).items():
+            self.ap_spins[key].setValue(value)
+        self._ap_updating = False
+        self.ap_parameters_changed()
+
+    def apply_ap_preview(self, checked=False):
+        row = self.selectors["ap_traces"].currentData()
+        if row is None or self.worker is not None:
+            return
+        full, start, end = self.trace_controls["ap_traces"]
+        bounds = None if full.isChecked() else (start.value(), end.value())
+        if bounds is not None and bounds[0] >= bounds[1]:
+            self.show_error("Trace start must be before trace end")
+            return
+        self.settings.save_ap(row, parameters_for_row(row))
+        choice = dict(kind="trace", view="ap_removed", index=0,
+                      title=f"{row['mouse_id']} / {row['raw_cell_id']} / {row['session_id']} | AP removal")
+        context = dict(parameters=asdict(self.parameters()))
+        def ready(data):
+            self.show_figure("ap_traces", make_figure(context, choice, data))
+            info = data["ap_removal"]
+            reasons = sorted({reason for flag in info["flags"] for reason in flag.split("; ") if reason})
+            labels = dict(onset_search_limit="Onset not found within search limit",
+                          recovery_search_limit="Recovery not found within search limit",
+                          missing_interpolation_anchor="Cut lacks valid samples on both sides")
+            self.ap_note.setText(f"{len(info['peak_indices'])} detected APs; {info['flagged_spikes']} flagged. "
+                                 + ("Flags: " + "; ".join(labels.get(r, r) for r in reasons) if reasons else "All detected cuts have valid boundaries and anchors."))
+            self.status.setText("AP preview uses the same settings and native samples as downstream analysis.")
+        self.status.setText("Loading native Vm and applying this recording's AP settings…")
+        self.task(lambda log, cancel: load_ap_preview(row, bounds=bounds, cancel=cancel), ready)
+
     def reset_defaults(self):
         self.settings.reset()
         self._applied_parameters, display = self.settings.load()
@@ -310,7 +439,7 @@ class InfusionGroupWindow(QWidget):
             time.addWidget(QLabel(label))
             time.addWidget(spin)
         self.heatmap_colors = {}
-        for signal, units in (("vm", "mV²/Hz"), ("lfp", "z-score")):
+        for signal, units in (("vm", "mV²/Hz"), ("lfp", "µV²/Hz")):
             row = QHBoxLayout()
             layout.addLayout(row)
             row.addWidget(QLabel(f"{signal.upper()} colors ({units})"))
@@ -322,7 +451,7 @@ class InfusionGroupWindow(QWidget):
             width.setRange(.01, 10000)
             width.setDecimals(3)
             width.setValue(1.)
-            row.addWidget(QLabel("Display Δf (Hz)"))
+            row.addWidget(QLabel("Heatmap bin width (Hz)"))
             row.addWidget(width)
             row.addWidget(auto)
             row.addWidget(scale)
@@ -336,7 +465,7 @@ class InfusionGroupWindow(QWidget):
                 row.addWidget(spin)
             self.heatmap_colors[signal] = dict(auto=auto, scale=scale, low=low, high=high, bin=width)
         layout.addWidget(QLabel("Heatmaps only: time is relative to first infusion onset. Auto colors use visible data. "
-                               "Display Δf combines native frequency bins; it does not change the Hann window or band power."))
+                               "Heatmap bin width combines native frequency bins; it does not change the Hann window or band power."))
         controls = [self.heatmap_full, self.heatmap_start, self.heatmap_end]
         controls += [widget for colors in self.heatmap_colors.values() for widget in colors.values()]
         self.edit_controls.extend(controls)
@@ -369,7 +498,7 @@ class InfusionGroupWindow(QWidget):
                 config.validate(signal)
                 window = self.result["parameters"]["spectral_window_s"] if self.result is not None else self.spins["spectral_window_s"].value()
                 if config.frequency_bin_hz + 1e-9 < 1/window:
-                    raise ValueError(f"Display Δf must be at least the native spacing ({1/window:g} Hz)")
+                    raise ValueError(f"Heatmap bin width must be at least the native spacing ({1/window:g} Hz)")
                 settings[signal] = asdict(config)
         except ValueError as error:
             self._display_valid = False
@@ -392,11 +521,11 @@ class InfusionGroupWindow(QWidget):
         overlap = f"{100*(1-step/window):g}% overlap" if step <= window else "INVALID: step exceeds window"
         filtering = (f"LFP edge guard: {3/self.spins['lfp_low_hz'].value():g} s per segment end; power near cutoffs is attenuated."
                      if self.filter_enabled.isChecked() else "LFP filter disabled: SD/power use unfiltered LFP.")
-        self.method_label.setText(f"Power: Hann {window:g} s / step {step:g} s; {overlap}; frequency spacing ≈ {1/window:g} Hz.\n"
-            "PRE/POST power: Vm in mV²; LFP in PRE-reference z-scores. Vm uses existing AP removal.\n"
+        self.method_label.setText(f"Power: Hann {window:g} s / step {step:g} s; {overlap}; nominal native frequency spacing: {1/window:g} Hz.\n"
+            "PRE/POST power: Vm in mV²; LFP in µV². Vm uses applied per-recording AP settings.\n"
             f"{self.spins['interval_s'].value() if 'interval_s' in self.spins else 10:g}-second intervals: means, Vm firing rate (AP count / valid seconds), and "
             f"{self.spins['bin_power_low_hz'].value():g}–{self.spins['bin_power_high_hz'].value():g} Hz power. "
-            "LFP power is standardized to PRE; Vm power is absolute; voltage/rate differences use PRE means.\n" + filtering)
+            "Interval power, voltage and rate subtract each recording's PRE mean.\n" + filtering)
 
     def parameters(self):
         return GroupParameters(**{key: spin.value() for key, spin in self.spins.items()},
@@ -411,8 +540,10 @@ class InfusionGroupWindow(QWidget):
         self.ramp_data = None
         self.ramp_sweep.clear()
         for key in self.selectors:
-            self.selectors[key].clear()
-            self.clear_preview(key)
+            if key != "ap_traces":
+                self.selectors[key].clear()
+                self.clear_preview(key)
+        self.refresh_ap_records()
         self.status.setText("Selection/parameters changed. Analyze to refresh results.")
 
     def clear_preview(self, key):
@@ -480,6 +611,10 @@ class InfusionGroupWindow(QWidget):
             if key in previous and not row["version_conflict"]:
                 row["include_vm"], row["include_lfp"], row["include_ramp"] = previous[key]
         self.invalidate()
+        for row in rows:
+            prior = next((r for r in self.rows if recording_key(r) == recording_key(row)), None)
+            if row["raw_cell_id"] is not None:
+                row["ap_removal"] = deepcopy(prior["ap_removal"]) if prior and "ap_removal" in prior else asdict(self.settings.load_ap(row))
         self.rows = rows
         self.paths = list(dict.fromkeys(row["path"] for row in rows))
         self._rendering = True
@@ -499,6 +634,7 @@ class InfusionGroupWindow(QWidget):
                 item.setToolTip(str(value))
                 self.table.setItem(index, col, item)
         self._rendering = False
+        self.refresh_ap_records()
         self.status.setText(f"Loaded {len(rows)} recordings from {len(self.paths)} files. Review independent Vm/LFP/ramp selections.")
 
     def clear(self):
@@ -545,10 +681,16 @@ class InfusionGroupWindow(QWidget):
                 item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                 item.setToolTip(value)
                 self.ramp_table.setItem(index, col, item)
-        for selector in self.selectors.values():
-            selector.clear()
+        for key, selector in self.selectors.items():
+            if key != "ap_traces":
+                selector.clear()
         for choice in figure_choices(result):
-            self.selectors[choice["tab"]].addItem(choice["title"], choice)
+            if choice["tab"] != "ap_traces":
+                self.selectors[choice["tab"]].addItem(choice["title"], choice)
+        for record in result["records"]:
+            row = record["metadata"]
+            if "ap_removal" in row:
+                self.settings.save_ap(row, parameters_for_row(row))
         self.status.setText(f"Analyzed {len(result['records'])} recordings; {len(result['groups'])} separate signal/condition groups; "
                             f"{len(result['skipped'])} skipped. Coverage, reasons and statistics are included in exports.")
         self.save_button.setEnabled(self.worker is None and self._display_valid)
@@ -562,6 +704,9 @@ class InfusionGroupWindow(QWidget):
                 break
 
     def preview(self, tab):
+        if tab == "ap_traces":
+            self.ap_record_changed()
+            return
         self.clear_preview(tab)
         choice = self.selectors[tab].currentData()
         if self.result is None or choice is None:
@@ -583,6 +728,9 @@ class InfusionGroupWindow(QWidget):
         canvas.draw_idle()
 
     def load_trace(self, checked=False, tab="traces"):
+        if tab == "ap_traces":
+            self.apply_ap_preview()
+            return
         choice = self.selectors[tab].currentData()
         if self.result is None or choice is None or self.worker is not None:
             return

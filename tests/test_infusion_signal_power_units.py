@@ -1,4 +1,4 @@
-"""Vm retains physical power units; only LFP is PRE standardized."""
+"""Physical PSD, absolute comparisons and baseline-subtracted interval power."""
 from dataclasses import asdict
 import json
 
@@ -20,7 +20,7 @@ def result_with_constant_pre():
     return dict(parameters=asdict(p), selection=[], records=[record], groups=build_groups([record]), skipped=[])
 
 
-def test_vm_no_zscores_and_absolute_interval_power():
+def test_vm_no_zscores_and_delta_interval_power():
     result = result_with_constant_pre()
     vm = result["records"][0]["signals"]["vm"]
     assert "psd_zscore" not in vm["spectrum"] and "power_zscore" not in vm["bins"]
@@ -34,7 +34,7 @@ def test_vm_no_zscores_and_absolute_interval_power():
     for choice in choices:
         fig = make_figure(result, choice)
         values = next(line.get_ydata() for line in fig.axes[0].lines if line.get_label().startswith(("Recording", "Group mean")))
-        np.testing.assert_allclose(values, .02, atol=1e-10)
+        np.testing.assert_allclose(values, 0., atol=1e-10)
         assert "mV²" in fig.axes[0].get_ylabel() and "z-score" not in choice["title"]
         fig.clear()
 
@@ -75,24 +75,27 @@ def test_vm_missing_pre_keeps_post_heatmap_and_power():
     np.testing.assert_allclose(bins["power"][-2:], 2., atol=1e-10)
 
 
-def test_exports_signal_units_and_lfp_only_normalized_fields(tmp_path):
+def test_exports_physical_signal_units_without_zscores(tmp_path):
     result = result_with_constant_pre()
     tables = export_tables(result)
-    assert {r["signal"] for r in tables["spectral_baselines"]} == {"lfp"}
-    assert all(r["signal"] == "lfp" for r in tables["statistics"] if r["metric"] == "power_zscore")
-    assert all(r["signal"] == "lfp" for r in tables["bins_groups"] if r["metric"] == "power_zscore")
+    assert "spectral_baselines" not in tables
+    assert all(r["metric"] != "power_zscore" for r in tables["statistics"])
+    assert all(r["metric"] != "power_zscore" for r in tables["bins_groups"])
     folder = save_group_results(result, tmp_path, save_figures=False)
     with h5py.File(folder/"group_results.h5") as handle:
-        assert handle.attrs["schema_version"] == "infusion_group_v4"
+        assert handle.attrs["schema_version"] == "infusion_group_v5"
         maps = _read_node(handle["heatmaps"])["recordings"]["0"]
         assert maps["vm"]["units"] == "mV²/Hz" and maps["vm"]["normalization"] == "none"
-        assert maps["lfp"]["units"] == "z-score" and maps["lfp"]["normalization"] == "pre_zscore"
+        assert maps["lfp"]["units"] == "µV²/Hz" and maps["lfp"]["normalization"] == "none"
         stored = _read_node(handle["records"])[0]["signals"]
         assert "psd_zscore" not in stored["vm"]["spectrum"]
-        assert "psd_zscore" in stored["lfp"]["spectrum"]
+        assert "psd_zscore" not in stored["lfp"]["spectrum"]
+        removal = stored["vm"]["ap_removal"]
+        assert removal["parameters"]["dvdt_threshold"] == 15
+        assert removal["removal_windows"].shape[1] == 2
 
 
-def test_legacy_settings_migrate_only_vm_colors(tmp_path):
+def test_legacy_settings_migrate_both_zscore_colors(tmp_path):
     store = QSettings(str(tmp_path/"legacy.ini"), QSettings.IniFormat)
     old_display = dict(heatmaps={s:asdict(HeatmapDisplay(auto_color=False, color_min=-5, color_max=9,
         frequency_bin_hz=2, full_range=False, start_s=-30, end_s=45)) for s in ("vm","lfp")})
@@ -100,7 +103,8 @@ def test_legacy_settings_migrate_only_vm_colors(tmp_path):
     store.setValue("setup_v1",json.dumps(dict(parameters=params,display_settings=old_display)))
     settings = GroupSettings(store)
     restored, display = settings.load()
-    assert restored == params and display["heatmaps"]["lfp"] == old_display["heatmaps"]["lfp"]
+    assert restored == params
+    assert display["heatmaps"]["lfp"] == dict(old_display["heatmaps"]["lfp"], auto_color=True,color_min=0.,color_max=1.)
     assert display["heatmaps"]["vm"] == dict(old_display["heatmaps"]["vm"], auto_color=True,color_min=0.,color_max=1.)
     settings.save(restored,display)
     assert settings.load() == (restored,display)

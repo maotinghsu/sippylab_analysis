@@ -136,14 +136,29 @@ intermediates, not videos, raw acquisitions, characterization files or DLC.
    Vm, LFP and Ramp checkboxes; LFP-only rows cannot select Vm or ramps. Overlapping saved
    revisions start unchecked. Select ONE revision for each acquisition; choosing
    two blocks analysis instead of silently counting the recording twice.
-2. Set PRE start/end in seconds relative to the FIRST measured WS infusion ON,
+   Set PRE start/end in seconds relative to the FIRST measured WS infusion ON,
    and POST start/end relative to the FINAL measured WS infusion OFF. Defaults
    are PRE=-60..0, POST=0..60, minimum coverage=0.80. Set the editable Hann window
    and step (defaults **2 s / 0.5 s = 75% overlap**) and LFP filter cutoffs
    (default **1–50 Hz**, enabled). The label reports overlap and frequency spacing.
-   Click **Analyze selected recordings — Vm, LFP, SD and ramps**. Calculations run in a worker;
-   Stop cancels cooperatively without changing the sources.
-3. **Pre/post Vm:** select a treatment/dose/Whole-cell-region/cell-type result.
+   Review AP removal next, then click **Analyze selected recordings — Vm, LFP, SD and ramps**.
+   Calculations run in a worker; Stop cancels cooperatively without changing sources.
+2. **AP removal:** available immediately after selecting Vm recordings, before analysis.
+   Select a recording, adjust dV/dt threshold (mV/ms), before-onset and after-recovery
+   padding (ms), and minimum upstroke separation (ms). Advanced controls expose
+   onset, peak and recovery search limits. Click **Apply and preview** to inspect
+   raw Vm above cleaned Vm with matched axes, detected peaks and shaded cuts.
+   Full/custom time ranges preserve every native sample; processing uses full finite runs.
+   Defaults: CIN 10 mV/ms with 1.5/2.5 ms padding; other cells 15 mV/ms with 0.5/1 ms.
+   Separation is 2 ms; onset/peak/recovery searches are 5/5/20 ms. Reset to cell-type
+   defaults is per recording. Overrides persist separately for each source revision.
+   Detection changes also update firing rates; downstream results require reanalysis.
+   The corrected onset search starts at the detected upstroke, not the voltage peak.
+   Recovery is the first sample after the peak at/below onset voltage. Deduplicate peaks,
+   merge padded cuts, and linearly interpolate between valid surrounding samples.
+   Missing two-sided anchors leave NaNs; search-limit and anchor failures are flagged.
+   LFP-only rows skip this step; LFP is never AP-cleaned.
+3. **Vm / interval summaries:** select a treatment/dose/Whole-cell-region/cell-type result.
    Review paired cell means, means/SEM and POST−PRE change. Complete recording
    pairs are averaged equally within each mouse/date/raw-cell before group
    summaries. Mice counts are reported alongside cell N.
@@ -152,15 +167,14 @@ intermediates, not videos, raw acquisitions, characterization files or DLC.
    Set **Interval duration (s)** in the tab, then **Apply / recalculate intervals**.
    The default is 10 seconds. Bins align to first infusion onset: [-10,0), [0,10), [10,20), etc.,
    over the full recording. Mean Vm and its power use AP-removed Vm. Firing rate
-   counts unique AP peaks on recorded Vm using the existing cell-type-aware
+   counts unique AP peaks on recorded Vm using the applied per-recording AP
    detector and divides by valid recorded seconds; silent valid bins are zero.
    **Interval power band low/high** controls default to 1-10 Hz and affect only
    these summaries. Average complete Hann windows within each bin, then integrate
    PSD over that band (mV² or µV²). Existing minimum coverage applies to full
    selected-duration bins, including partial edges; missing coverage remains a gap.
-   Voltage and firing-rate curves show **interval value minus that recording's PRE baseline**.
-   **Vm power remains absolute (mV²)**; LFP power shows
-   **(interval power - PRE mean power) / PRE power SD**.
+   Voltage, firing-rate and power curves show **interval value minus that recording's PRE baseline**.
+   Power differences use **mV² for Vm** and **µV² for LFP**, without division by SD.
    PRE is the window selected in step 1. Baselines use native
    processed-sample means, mean PSD integrated over the same selected band, or
    AP count / valid seconds. They are calculated directly from PRE, independently
@@ -173,18 +187,22 @@ intermediates, not videos, raw acquisitions, characterization files or DLC.
    recordings before averaging repeats and biological units.
 4. **Power / heatmaps:** choose individual or group heatmaps, pre/post PSD curves
    or shared editable-band power comparisons (default **1–4 Hz**): absolute mV²
-   for Vm and PRE-reference z-scores for LFP. Vm spectra/heatmaps stay mV²/Hz.
+   for Vm and absolute µV² for LFP. Spectra/heatmaps use mV²/Hz and µV²/Hz, respectively.
    Vm/LFP frequency ranges are independent, initially **1–10 Hz**. Apply/recalculate
    changes these analysis ranges or the comparison band. Vm uses cells; LFP uses mice, with repeated
    recordings averaged within mice first. LFP groups never filter by cell type.
    In this tab, uncheck **Full heatmap time range** to set start/end seconds
    relative to first infusion onset. Vm and LFP each have automatic/manual color
-   limits on a linear scale. Vm PSD limits are nonnegative; LFP z-score auto limits
-   are symmetric about zero and manual limits may be negative. Heatmap **Display Δf** is
+   limits on a linear scale. Both signals use nonnegative PSD colors; automatic limits
+   start at zero. **Heatmap bin width (Hz)** is
    independently editable per signal, default **1 Hz**, and must be at least native
-   FFT spacing. It averages density over frequency bands before LFP-only PRE normalization;
+   FFT spacing. It averages absolute density over frequency bands;
    it does not change the Hann window or integrated comparison power. Display
-   edits redraw without re-analysis and apply to exports. Infusion-fraction and
+   edits redraw without re-analysis and apply to exports. Captions distinguish
+   **Native frequency spacing** (actual fs/window-sample-count) from **Heatmap bin width**
+   (display setting). A shorter final display bin is identified explicitly.
+   Interval/PSD captions report their native spacing and relevant frequency band.
+   Infusion-fraction and
    N-valid auxiliary panels have been removed throughout the group figures.
 5. **Pre/post SD:** compare within-window population SD (`ddof=0`) of spike-removed
    Vm (mV) or filtered LFP (µV). This is trace variability, not the SEM error bars
@@ -216,26 +234,24 @@ intermediates, not videos, raw acquisitions, characterization files or DLC.
    changes metrics. Every native Vm/LFP sample is plotted, with original time and
    NaN gaps retained. There is no downsampling or line-path simplification in
    either previews or exports, including the LFP before/after diagnostic.
-8. **Raw / AP-removed Vm (tab 7):** load a recording with Vm. Raw Vm is above the
-   exact AP-removed analysis input, with shared time and voltage axes. Use full
-   recording or an editable relative time range. Process full finite segments
-   before cropping, retaining every sample and QC gap in previews and exports.
-   LFP-only recordings have no Vm entry; LFP is never AP-cleaned.
-9. **Save new group-analysis run:** select the output parent and whether to save
-   PNG/SVG figures. Parameter/selection changes invalidate prior results until
-   recalculated. Every save creates a new `Infusion_Group/run_NNN`.
-   Heatmap display-only edits retain numerical results; display_settings.json
-   and the HDF5 preserve the applied display choices.
 
-Successful analysis settings and valid heatmap settings are remembered between
-launches in user-local Qt settings (`Sippylab/InfusionGroup`, `setup_v2`). Old
-`setup_v1` settings migrate while preserving parameters and display time/bin
-controls; only Vm colors reset to automatic raw-PSD limits. Dataset
-paths/selections are not stored there. **Reset analysis and display defaults**
-restores factory settings; invalid saved groups of controls fall back to defaults.
+After analysis, **Save new group-analysis run:** select the output parent and whether to save
+PNG/SVG figures. Parameter/selection changes invalidate prior results until
+recalculated. Every save creates a new `Infusion_Group/run_NNN`.
+Heatmap display-only edits retain numerical results; display_settings.json
+and the HDF5 preserve the applied display choices.
 
-All calculations use saved exclusion-aware signals. AP removal is the existing
-cell-type-aware method on finite contiguous Vm segments; LFP is not spike-cleaned.
+Successful analysis settings and valid heatmap settings persist between launches
+in user-local Qt settings (`Sippylab/InfusionGroup`, `setup_v3`). Migrate older
+settings while retaining analysis parameters and display time/bin controls; reset
+old z-score colors to automatic nonnegative PSD limits. Recording selections and
+paths are not stored. AP overrides use separate `ap_recordings_v1` entries keyed by
+hashed source path, revision stamp, cell/session identity and cell type; changed
+revisions start with cell-type defaults. General reset restores analysis/display
+settings; **Reset to cell-type defaults** resets the selected recording's AP controls.
+
+All calculations use saved exclusion-aware signals. The infusion-specific AP
+remover processes finite contiguous Vm segments; legacy AP routines stay unchanged.
 When enabled, LFP filtering is fourth-order Butterworth SOS forward/backward
 (zero phase), separately in each finite segment. Drop `3 / low_cutoff` seconds
 at BOTH ends of every segment (3 s with the default 1 Hz cutoff), a conservative
@@ -260,14 +276,12 @@ only when both sample coverage and complete-window coverage meet the selected
 threshold. This averaging of overlapping modified periodograms is **Welch-style**;
 each heatmap column is one segment's spectrum, not a separate multi-segment Welch
 average. Integrating the chosen band yields power. Absolute PSD (mV²/Hz or µV²/Hz)
-and power (mV² or µV²) remain exported. Vm displays retain absolute mV²/Hz and mV²,
-without requiring a variable PRE reference. Only displayed LFP spectra/powers use
-`z = (value - PRE mean) / PRE population SD (ddof=0)` across complete PRE spectral
-windows, separately per recording and frequency/band. Normalize before averaging
-repeats and biological units. Missing/insufficient/constant PRE distributions
-produce NaN with reasons; at least two PRE windows are needed. Heatmap band density
-is integrated/averaged before calculating its LFP PRE reference. LFP interval power
-uses its own editable band's PRE spectral-window distribution, not interval-bin SD.
+and power (mV² or µV²) are used for plots and exports. No group power z-scores
+are computed. Heatmaps average density within their display bands. PRE/POST plots
+show absolute values; interval plots subtract mean PRE power in the same band
+before averaging repeats and biological units. Missing baseline coverage prevents
+interval differences but does not suppress otherwise valid absolute POST spectra.
+Constant valid PRE power is a usable baseline.
 
 Individual grey shading marks actual measured infusion ON intervals, retaining
 their power values. Group shading represents the fraction of contributing units
@@ -285,12 +299,11 @@ Saved output:
 ```text
 Infusion_Group/run_NNN/
   parameters.json, selection.json, display_settings.json
-  group_results.h5             # infusion_group_v4; absolute Vm, normalized LFP, units, provenance
+  group_results.h5             # infusion_group_v5; physical power, per-recording AP settings and provenance
   recordings.csv              # bounds, means, SD, coverage, power, processing, reasons
   ramps.csv                   # reviewed means, accepted/expected counts, eligibility
   units.csv, statistics.csv, skipped.csv
   bins_recordings.csv, bins_units.csv, bins_groups.csv
-  spectral_baselines.csv       # LFP frequency-specific PRE mean/SD/count/reason
   Whole_cell/<region>/*.png, *.svg
   LFP/<region>/*.png, *.svg
   complete.json                # published last; absent on an interrupted export
@@ -301,25 +314,29 @@ trace-figure exports, not stored again in group results. If a source changes aft
 selection, reload/reanalyze before previewing it. Exported trace figures cover the
 full recording; an interactive shorter preview range is display-only.
 
-Group v4 keeps absolute fields and restricts normalized fields to LFP:
+Group v5 numerical structure:
 
 ```text
+records[]/metadata/ap_removal/                  # effective per-recording settings
 records[]/signals/{vm,lfp}/spectrum/
-  psd, normalization, baseline_window_mask, baseline_eligible
+  psd, pre/post_psd, normalization=none, psd_units, power_units
   pre/post_comparison_power, coverage, windows, reason
-records[]/signals/lfp/spectrum/                   # LFP only
-  psd_zscore, pre/post_psd_zscore, pre/post_power_zscore
-  psd_baseline/{mean,sd,valid_windows,reason}
-  comparison_baseline/, interval_baseline/
-records[]/signals/lfp/bins/                       # LFP only
-  power_zscore, power_zscore_reason, baseline_power_sd
+  native_frequency_spacing_hz, effective_window_s
+records[]/signals/{vm,lfp}/bins/
+  power, baseline_power, power_delta, power_units, power_normalization=pre_subtraction
+  coverage, reasons, means and mean_delta; Vm firing_rate and firing_rate_delta
+records[]/signals/vm/ap_removal/
+  parameters/, method, sampling_rate_hz
+  peak_indices, onset_indices, recovery_indices
+  removal_windows, merged_windows               # half-open native sample indices
+  flags, flagged_spikes, window_convention
 groups[]/
-  power_normalization, comparison_power_statistics, units[]/comparison_power_pair
-  psd_zscore, pre/post_psd_zscore, psd_zscore_contributing_units  # LFP only
-  power_zscore_statistics, units[]/power_zscore_pair           # LFP only
-heatmaps/{recordings,groups}/                    # exact exported display grids
+  power_normalization=none, comparison_power_statistics, units[]/comparison_power_pair
+  native_frequency_spacings_hz, bins/metrics/power_delta/
+heatmaps/{recordings,groups}/                   # exact exported display grids
   frequency_edges_hz, frequency_hz, time_s, psd
-  units, normalization                          # Vm: mV²/Hz/none; LFP: z-score/pre_zscore
+  native_frequency_spacing_hz, frequency_bin_hz, frequency_bin_widths_hz
+  units, normalization=none                    # mV²/Hz or µV²/Hz
 ```
 
 Original intermediate schemas v1/v2/v3 are unchanged and remain readable.
@@ -704,6 +721,14 @@ sessions keep their original numerical results. The
 previous intermediate format remains a separate pipeline.
 
 ## Verification performed
+
+AP review and physical-power revision validated 2026-09-22: 262 tests passed
+against the exact staged code, with two unavailable local-example checks skipped.
+Compilation and the GUI launcher check passed. AP removal, delta-power plots,
+physical LFP heatmaps and frequency captions were inspected; 27 PNG/SVG figure
+pairs were exported. Tests cover per-recording AP persistence and invalidation,
+upstroke/threshold recovery, duplicate detections, finite-run boundaries, shared
+firing-rate detections, known sinusoid power, and display-bin/native-spacing labels.
 
 Vm/LFP power-units correction (2026-09-22): 251 tests passed against an isolated
 copy of the staged code; two local-example checks skipped. Compilation and launcher

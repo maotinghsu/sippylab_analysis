@@ -4,6 +4,7 @@ from dataclasses import asdict
 from PyQt5.QtCore import QSettings
 from .infusion_group import GroupParameters
 from .infusion_group_plots import HeatmapDisplay
+from .infusion_group_ap import APRemovalParameters, recording_key
 
 
 class GroupSettings:
@@ -13,9 +14,9 @@ class GroupSettings:
     def load(self):
         defaults = asdict(GroupParameters())
         display = {s: asdict(HeatmapDisplay.for_signal(s)) for s in ("vm", "lfp")}
-        legacy = not self.store.contains("setup_v2")
+        key = next((k for k in ("setup_v3", "setup_v2", "setup_v1") if self.store.contains(k)), "setup_v3")
         try:
-            saved = json.loads(self.store.value("setup_v1" if legacy else "setup_v2", "{}"))
+            saved = json.loads(self.store.value(key, "{}"))
         except (TypeError, ValueError):
             saved = {}
         if not isinstance(saved, dict):
@@ -46,8 +47,8 @@ class GroupSettings:
             try:
                 config = incoming.get("heatmaps", {}).get(signal, {})
                 candidate = {k: config.get(k,v) for k,v in display[signal].items()}
-                if legacy and signal == "vm":
-                    # Old Vm limits were z-scores; keep time/bin settings but reset colors.
+                if (key == "setup_v1" or key == "setup_v2" and signal == "lfp"):
+                    # Old z-score colors are incompatible with absolute PSD.
                     candidate.update(auto_color=True, color_min=0., color_max=1., scale="linear")
                 HeatmapDisplay(**candidate).validate(signal)
                 display[signal] = candidate
@@ -60,10 +61,26 @@ class GroupSettings:
         GroupParameters(**parameters).validate()
         for signal, config in display_settings["heatmaps"].items():
             HeatmapDisplay(**config).validate(signal)
-        self.store.setValue("setup_v2", json.dumps(dict(parameters=parameters, display_settings=display_settings)))
+        self.store.setValue("setup_v3", json.dumps(dict(parameters=parameters, display_settings=display_settings)))
         self.store.sync()
 
     def reset(self):
         self.store.remove("setup_v1")
         self.store.remove("setup_v2")
+        self.store.remove("setup_v3")
+        self.store.sync()
+
+    def load_ap(self, row):
+        default = APRemovalParameters.for_cell_type(row["cell_type"])
+        try:
+            saved = json.loads(self.store.value("ap_recordings_v1/"+recording_key(row), "null"))
+            result = APRemovalParameters(**saved) if isinstance(saved, dict) else default
+            result.validate()
+            return result
+        except (TypeError, ValueError):
+            return default
+
+    def save_ap(self, row, parameters):
+        parameters.validate()
+        self.store.setValue("ap_recordings_v1/"+recording_key(row), json.dumps(asdict(parameters)))
         self.store.sync()

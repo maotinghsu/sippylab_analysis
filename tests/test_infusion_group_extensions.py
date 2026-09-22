@@ -285,7 +285,7 @@ def test_all_metrics_export_and_ramp_figures(tmp_path):
     result["records"].append(ramp)
     result["groups"].extend(build_ramp_groups([ramp]))
     tables = export_tables(result)
-    assert {s["metric"] for s in tables["statistics"]} == {"mean", "sd", "power", "rheobase", "comparison_power", "power_zscore"}
+    assert {s["metric"] for s in tables["statistics"]} == {"mean", "sd", "power", "rheobase", "comparison_power"}
     assert tables["ramps"][0]["pre_valid_count"] == 2
     assert tables["recordings"][0]["step_s"] == .5
     for choice in figure_choices(result):

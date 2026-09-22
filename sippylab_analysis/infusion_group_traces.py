@@ -132,6 +132,7 @@ def load_lfp_preview(row, parameters, bounds=None, cancel=lambda: False):
 
 def ap_preview(session, row, bounds=None, cancel=lambda: False):
     from .infusion_group import subthreshold_vm
+    from .infusion_group_ap import parameters_for_row
     ws = analysis_view(session)["wavesurfer"]
     if "vm_mV" not in ws:
         raise ValueError("Vm is unavailable in this recording")
@@ -139,12 +140,15 @@ def ap_preview(session, row, bounds=None, cancel=lambda: False):
     events = session["infusions"]["measured_WS"]
     onset = float(events["onset_s"][0])
     raw = np.asarray(ws["vm_mV"], float)
-    cleaned = subthreshold_vm(raw, fs, row["cell_type"], cancel)
+    cleaned, info = subthreshold_vm(raw, fs, row["cell_type"], cancel,
+                                   parameters=parameters_for_row(row), return_info=True)
     gaps = [[a/fs-onset, b/fs-onset] for a, b in finite_runs(np.where(np.isfinite(raw), np.nan, 0.))]
     def panel(values, label):
         return dict(line=preview_line(values, fs, onset, bounds, cancel=cancel), gaps_s=gaps,
                     edge_intervals_s=[], label=label, units="mV")
-    return dict(signals=dict(vm=panel(raw, "Raw Vm (QC gaps retained)")),
+    return dict(signals=dict(vm=panel(raw, "Raw Vm (QC gaps retained)")), ap_removal=info,
+                peak_time_s=info["peak_indices"]/fs-onset, peak_voltage_mV=raw[info["peak_indices"]],
+                removal_windows_s=info["merged_windows"]/fs-onset,
                 cleaned_vm=panel(cleaned, "AP-removed Vm (analysis input)"),
                 bounds_s=list(bounds) if bounds is not None else [-onset, len(raw)/fs-onset],
                 infusion_intervals_s=np.column_stack([np.asarray(events["onset_s"])-onset, np.asarray(events["offset_s"])-onset]))
