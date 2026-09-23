@@ -40,6 +40,19 @@ The old runners and `--wavesurfer` route remain unchanged; the new direct flag
 is `--infusion-wavesurfer`. The dataset preserves raw acquisition cell IDs and
 stores one versioned HDF5 per mouse under `Infusion_Intermediate/Mouse/run_NNN`.
 
+Updated 2026-09-23: DeepLabCut is optional for GUI startup, saved HDF5/group/QC
+preview and reuse of completed cleaned tracking. `video_dlc.py` probes packages
+with `find_spec` in the selected external interpreter only when a tracking,
+refinement, labeling or training action is requested. Never import DLC/GPU
+libraries into the analysis process. Probe before ROI dialogs, closing QC or
+creating job/model outputs; cancel/timeout must reap the probe child. Missing
+dependencies leave saved data accessible, preserve an open refinement review,
+and produce one queue failure (not an extra cancellation) when tracking is
+required. Staging releases the QC cache lock and restores the prior analysis if
+replacement processing fails. Analysis dependencies include OpenCV/openpyxl;
+DLC, napari, helper and model stay separate. See `INFUSION_WORKFLOW.md` for
+new-PC setup and retry instructions.
+
 Updated 2026-09-16: **LFP-only recording without a patch** is a separate pairing
 type, not merely an exclusion scope. From mouse information go directly to
 Session pairing / Add LFP-only recordings, select behavior HDF5s and confirm

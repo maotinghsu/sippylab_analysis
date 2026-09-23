@@ -28,6 +28,8 @@ from .video_storage import (DEFAULT_CACHE_ROOT, RecordingInfo, parse_recording_i
                             stage_recording, reserve_session_folder, reserve_run,
                             publish_tracking, copy_verified, cleanup_cache, cache_lock)
 
+from .video_dlc import check_dlc_environment, dlc_process_environment, DLCUnavailable, unavailable_message
+
 COLORS = dict(pupil=(220, 130, 30), whisker=DLC_QC_BODY_COLORS["Whisker_1"],
               face=DLC_QC_BODY_COLORS["face_2"], piezo=(220, 130, 230))
 QC_BODY_PARTS = ("Pupil_up", "Pupil_down", "Pupil_left", "Pupil_right", "Whisker_1", "face_2")
@@ -482,6 +484,10 @@ class VideoWindow(QWidget):
         self.qc_cache_context = None
         self.napari_cache_context = None
         self.inference_config = None
+        self._dlc_probe_pending = False
+        self._operation_outcome = 0
+        self._analysis_context = None
+        self._restore_qc = False
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel("Analyze a cam0 recording, its infusion timestamps, and piezo trace."))
         self.source = self.path_row(layout, "Recording folder", self.select_source)
@@ -489,10 +495,12 @@ class VideoWindow(QWidget):
         self.cache_root = self.path_row(layout, "Local video cache", self.select_cache)
         self.cache_root.setText(os.environ.get("SIPPYLAB_VIDEO_CACHE", str(DEFAULT_CACHE_ROOT)))
         default_python = Path(sys.prefix).parent / "DEEPLABCUT" / "python.exe"
-        self.dlc_python = self.path_row(layout, "DLC Python", self.select_python)
+        self.dlc_python = self.path_row(layout, "DLC Python (optional)", self.select_python)
         self.dlc_python.setText(os.environ.get("SIPPYLAB_DLC_PYTHON", str(default_python)))
-        self.dlc_python.setToolTip("Separate DEEPLABCUT environment used only when new tracking is needed.")
-        self.model_config = self.path_row(layout, "Trained DLC config", self.select_model_config)
+        self.dlc_python.setToolTip("Optional for preview and analysis of saved data. Required only for tracking, labeling and training.")
+        layout.addWidget(QLabel("Saved data and completed tracking can be previewed without DeepLabCut.\n"
+                               "The DLC environment and model are checked only when tracking or refinement is requested."))
+        self.model_config = self.path_row(layout, "Trained DLC config (tracking only)", self.select_model_config)
         self.model_config.setText(os.environ.get("WHISKER_DLC_CONFIG",
                                   r"C:\DLC\Pupil_Whisker_movement-MTH-2026-01-07\config.yaml"))
         buttons = QHBoxLayout()
@@ -594,16 +602,107 @@ class VideoWindow(QWidget):
         job = Task(function, self)
         self.jobs.append(job)
         job.log.connect(self.log)
-        job.result.connect(lambda value: success(value) if not self.cancelled else self.set_busy(False))
+        job.result.connect(lambda value: success(value) if not self.cancelled else self.discard_cancelled_result())
         job.error.connect(self.failed)
         job.finished.connect(lambda: self.release_job(job))
         job.start()
+        return job
 
     def release_job(self, job):
         self.jobs.remove(job)
         job.deleteLater()
 
+    def remember_analysis_context(self):
+        # Staging needs the viewer's cache lock released. Retain its data so a
+        # failed replacement can restore the recording available for inspection.
+        keys = ("result", "session", "output_dir", "current_tracking_path", "current_tracking_metadata",
+                "inference_config", "can_refine", "aligned_session", "active_cache_root", "legacy_output")
+        if self._analysis_context is None:
+            self._analysis_context = {key: (hasattr(self, key), getattr(self, key, None)) for key in keys}
+            self._restore_qc = bool(self.qc_windows)
+
+    def restore_analysis_context(self):
+        previous, self._analysis_context = self._analysis_context, None
+        for key, (existed, value) in (previous or {}).items():
+            if existed:
+                setattr(self, key, value)
+            elif hasattr(self, key):
+                delattr(self, key)
+        reopen, self._restore_qc = self._restore_qc, False
+        if previous and reopen and not self.qc_windows:
+            self.show_qc()
+
+    def discard_cancelled_result(self):
+        self.restore_analysis_context()
+        self.set_busy(False)
+
+    def tracking_cancelled(self):
+        self.restore_analysis_context()
+        self.set_busy(False)
+
+    def dlc_unavailable(self, action, message):
+        # Refinement is an optional action on an existing review. Rejecting it
+        # must not turn an otherwise usable infusion review into a failed item.
+        optional_review = action in {"prepare", "labels", "retrain"} and self.result is not None and self._analysis_context is None
+        if self.napari_cache_context is not None:
+            self.napari_cache_context.__exit__(None, None, None)
+            self.napari_cache_context = None
+        if optional_review:
+            self._operation_outcome += 1
+            self.log(message)
+            self.set_busy(False)
+            if not self.cancelled:
+                QMessageBox.warning(self, "Tracking dependency unavailable", message)
+        else:
+            self.failed(message)
+
+    def require_dlc(self, action, continuation):
+        """Check only requested DLC operations, without importing DLC into Qt."""
+        if self._dlc_probe_pending:
+            return
+        self.cancelled = False
+        python = self.dlc_python.text().strip()
+        if not Path(python).is_file():
+            self.dlc_unavailable(action, unavailable_message(f"Python executable not found: {python or '(not selected)'}"))
+            return
+        self._dlc_probe_pending = True
+        self.set_busy(True)
+        self.log(f"Checking optional DLC environment for {action}: {python}")
+        def check(log, cancel):
+            try:
+                check_dlc_environment(python, action, cancel)
+            except DLCUnavailable as error:
+                return str(error)
+            return None
+        def ready(error):
+            self._dlc_probe_pending = False
+            if error:
+                self.dlc_unavailable(action, error)
+                return
+            try:
+                continuation()
+            except Exception:
+                self.failed(traceback.format_exc())
+        job = self.task(check, ready)
+        job.finished.connect(lambda: setattr(self, "_dlc_probe_pending", False))
+
     def start(self):
+        if self.busy:
+            return
+        if self.retrack.isChecked():
+            self.require_dlc("track", self.start_after_dlc_check)
+        else:
+            self.start_ready()
+
+    def start_after_dlc_check(self):
+        configuration = self.inference_config or self.model_config.text()
+        if not Path(configuration).is_file():
+            self.dlc_unavailable("track", f"Trained DLC config not found: {configuration}\nExisting analyzed data remains available.")
+            return
+        self.set_busy(False)
+        self.start_ready()
+
+    def start_ready(self):
         if self.busy:
             return
         if not self.source.text():
@@ -629,13 +728,12 @@ class VideoWindow(QWidget):
         info = details.info
         output_root = Path(self.output.text()).resolve()
         cache_root = Path(self.cache_root.text()).resolve()
-        self.active_cache_root = cache_root
         if output_root == cache_root or cache_root in output_root.parents:
             QMessageBox.warning(self, "Output folder", "Choose a durable output folder outside the local cache.")
             return
-        self.close_qc_windows()
-        self.result = None
-        self.can_refine = False
+        self.remember_analysis_context()
+        self.close_qc_windows()  # Release the QC cache lock before staging/reopening.
+        self.active_cache_root = cache_root
         self.legacy_output = output_root / folder.name
         self.cancelled = False
         self.set_busy(True)
@@ -678,7 +776,7 @@ class VideoWindow(QWidget):
                 label, ok = QInputDialog.getItem(self, "Existing tracking",
                                                 "Select matching CLEANED tracking, or run new tracking:", choices, 0, False)
                 if not ok:
-                    self.set_busy(False)
+                    self.tracking_cancelled()
                     return
                 selected = choices.index(label)
                 if selected == len(candidates):
@@ -690,13 +788,12 @@ class VideoWindow(QWidget):
             self.failed(traceback.format_exc())
 
     def new_tracking(self):
-        python = Path(self.dlc_python.text())
-        if not python.is_file():
-            self.failed("DEEPLABCUT Python was not found. Select that environment's python.exe.")
-            return
+        self.require_dlc("track", self.new_tracking_ready)
+
+    def new_tracking_ready(self):
         configuration = self.inference_config or self.model_config.text()
         if not Path(configuration).is_file():
-            self.failed(f"Trained DLC config not found:\n{configuration}\n"
+            self.dlc_unavailable("track", f"Trained DLC config not found:\n{configuration}\n"
                         "Select the current model's config.yaml in the Trained DLC config field.")
             return
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -708,7 +805,7 @@ class VideoWindow(QWidget):
         else:
             dialog = SafeZonesDialog(self.session.video, self)
             if dialog.exec_() != QDialog.Accepted:
-                self.set_busy(False)
+                self.tracking_cancelled()
                 return
             bounds = dialog.bounds
             atomic_json(roi_file, dict(video_identity=self.session.identity, bounds=bounds))
@@ -742,22 +839,14 @@ class VideoWindow(QWidget):
         """Qt owns each child directly, including napari, for reliable lifetime handling."""
         python = Path(self.dlc_python.text())
         if not python.is_file():
-            self.failed("Select the DEEPLABCUT environment's python.exe.")
+            self.dlc_unavailable(self.worker_action, unavailable_message(f"Python executable not found: {python}"))
             return
         process = QProcess(self)
         self.process = process
         self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
-        env = QProcessEnvironment.systemEnvironment()
-        env.insert("PYTHONIOENCODING", "utf-8")
-        env.insert("PYTHONUNBUFFERED", "1")
-        tracking_repo = Path(__file__).resolve().parents[2] / "Pupil_whisker_tracking"
-        python_path = str(tracking_repo)
-        if env.value("PYTHONPATH"):
-            python_path += os.pathsep + env.value("PYTHONPATH")
-        env.insert("PYTHONPATH", python_path)
-        # Do not let an offscreen test setting hide an explicitly requested napari UI.
-        if self.worker_action == "labels":
-            env.remove("QT_QPA_PLATFORM")
+        env = QProcessEnvironment()
+        for key, value in dlc_process_environment(self.worker_action).items():
+            env.insert(key, value)
         process.setProcessEnvironment(env)
         process.setProcessChannelMode(QProcess.MergedChannels)
         process.readyReadStandardOutput.connect(self.read_worker_log)
@@ -784,7 +873,7 @@ class VideoWindow(QWidget):
             if self.napari_cache_context is not None:
                 self.napari_cache_context.__exit__(None, None, None)
                 self.napari_cache_context = None
-            self.failed("Could not start the DLC Python process. Check the selected interpreter.")
+            self.dlc_unavailable(self.worker_action, unavailable_message("Could not start the selected DLC Python process."))
 
     def worker_finished(self, exit_code, exit_status):
         self.read_worker_log()
@@ -796,7 +885,7 @@ class VideoWindow(QWidget):
             self.napari_cache_context = None
         if self.cancelled:
             self.log("Operation cancelled. Incomplete results will not be reused.")
-            self.set_busy(False)
+            self.discard_cancelled_result()
             return
         if exit_code != 0 or exit_status != QProcess.NormalExit:
             self.failed(f"{self.worker_action} failed (exit {exit_code}). Previous tracking remains available.\nLog: {self.worker_log}")
@@ -855,6 +944,15 @@ class VideoWindow(QWidget):
         """Prepare this QC's raw tracking for human correction in napari."""
         if self.busy or not self.can_refine:
             return
+        self.require_dlc("prepare", self.refine_tracking_ready)
+
+    def refine_tracking_ready(self):
+        metadata = read_json(self.current_tracking_path.parent / "complete.json", {})
+        project = metadata.get("project_config") or metadata.get("config")
+        if not project or not Path(project).is_file():
+            self.dlc_unavailable("prepare", "Refinement requires the original DLC project config on this PC.\n"
+                                 "Existing analyzed data can still be opened and previewed.")
+            return
         self.close_qc_windows()
         self.cancelled = False
         self.set_busy(True)
@@ -868,6 +966,12 @@ class VideoWindow(QWidget):
             self.failed(traceback.format_exc())
 
     def open_napari(self):
+        self.require_dlc("labels", self.open_napari_ready)
+
+    def open_napari_ready(self):
+        if not Path(self.prepared_refinement["labeled_folder"]).is_dir():
+            self.dlc_unavailable("labels", "Saved label folder is unavailable on this PC. Existing analyzed data remains available.")
+            return
         self.worker_action = "labels"
         context = ExitStack()
         try:
@@ -889,6 +993,15 @@ class VideoWindow(QWidget):
         if answer != QMessageBox.Yes:
             self.log("Labels retained. Retraining skipped; existing analysis is unchanged.")
             self.set_busy(False)
+            return
+        self.require_dlc("retrain", self.retrain_ready)
+
+    def retrain_ready(self):
+        required = [Path(self.prepared_refinement["project_config"]),
+                    self.refinement_destination / "complete.json", self.current_tracking_path.parent / "model_config.yaml"]
+        missing = [str(path) for path in required if not path.is_file()]
+        if missing:
+            self.dlc_unavailable("retrain", "Training requires the saved refinement and model files:\n" + "\n".join(missing))
             return
         # A saved inference config selects the old iteration if training fails or
         # is cancelled after DLC has advanced the live project's iteration.
@@ -924,6 +1037,9 @@ class VideoWindow(QWidget):
         self.task(work, self.analysis_ready)
 
     def analysis_ready(self, result):
+        self.close_qc_windows()
+        self._analysis_context = None
+        self._restore_qc = False
         self.result = result
         self.set_busy(False)
         self.qc_button.setEnabled(True)
@@ -995,6 +1111,8 @@ class VideoWindow(QWidget):
                  "The video can be copied again from its original recording folder.")
 
     def failed(self, error):
+        self._operation_outcome += 1
+        self.restore_analysis_context()
         self.log(error)
         self.set_busy(False)
         if not self.cancelled:

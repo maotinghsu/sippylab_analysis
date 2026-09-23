@@ -763,7 +763,7 @@ class TrackingBridge(VideoWindow):
 
     def offer_retraining(self):
         super().offer_retraining()
-        if not self.busy and self.aligned_session is not None and not self.cancelled:
+        if not self.busy and self.aligned_session is not None and not self.cancelled and not self.qc_windows:
             self.show_qc()  # Labels retained, no training: review the unchanged result.
 
     def forget_qc(self, window, *_):
@@ -776,24 +776,35 @@ class TrackingBridge(VideoWindow):
             self.release_qc_cache()
 
     def session_ready(self, session):
+        before = self._operation_outcome
         super().session_ready(session)
-        if not self.busy:
-            self.operation_cancelled.emit()  # Existing-tracking chooser cancelled.
+        if not self.busy and self._operation_outcome == before:
+            self.tracking_cancelled()
 
     def new_tracking(self):
+        before = self._operation_outcome
         super().new_tracking()
-        if not self.busy:
-            self.operation_cancelled.emit()  # Safe-zone chooser cancelled (or failure already reported).
+        if not self.busy and self._operation_outcome == before:
+            self.tracking_cancelled()
+
+    def tracking_cancelled(self):
+        super().tracking_cancelled()
+        self._operation_outcome += 1
+        self.operation_cancelled.emit()
 
     def failed(self, error):
+        self._operation_outcome += 1
+        self.restore_analysis_context()
         self.log(error)
         self.set_busy(False)
         if not self.cancelled:
             self.operation_failed.emit(str(error))
 
     def cancel(self):
+        was_cancelled = self.cancelled
         super().cancel()
-        if self.cancelled:
+        if self.cancelled and not was_cancelled:
+            self._operation_outcome += 1
             self.operation_cancelled.emit()
 
     def set_busy(self, busy):
@@ -809,7 +820,7 @@ class TrackingBridge(VideoWindow):
     def select_output(self):
         QMessageBox.information(self, "Durable output", "Choose the output root in Save / reopen, then process the pairing.")
 
-    def start(self):
+    def start_ready(self):
         if self.busy or self.pair is None:
             return
         pair = self.pair
@@ -819,11 +830,10 @@ class TrackingBridge(VideoWindow):
         if output_root == cache_root or cache_root in output_root.parents:
             self.operation_failed.emit("Choose durable output outside the local video cache")
             return
-        self.active_cache_root = cache_root
+        self.remember_analysis_context()
         self.close_qc_windows()
-        self.result = None
+        self.active_cache_root = cache_root
         self.aligned_session = None
-        self.can_refine = False
         self.legacy_output = output_root / video.parent.name
         self.cancelled = False
         self.set_busy(True)
@@ -846,7 +856,12 @@ class TrackingBridge(VideoWindow):
                 raise ValueError("Local video changed after validation")
             log(f"Using cleaned tracking: {path}")
             return self.session, validate_tracking(path, self.session), dict(metadata, cleaned_tracking_path=str(path))
-        self.task(work, self.tracking_ready.emit)
+        def ready(prepared):
+            self.close_qc_windows()
+            self._analysis_context = None
+            self._restore_qc = False
+            self.tracking_ready.emit(prepared)
+        self.task(work, ready)
 
     def show_qc(self):
         if self.aligned_session is None:

@@ -271,10 +271,13 @@ def test_gui_reuses_tracking_without_dlc_and_reopens(app, recording, tmp_path, m
     predictions().to_hdf(track_dir / "cleaned.h5", key="df_with_missing")
     atomic_json(track_dir / "complete.json", dict(video_identity=session.identity, cleaned_file="cleaned.h5"))
     window = VideoWindow()
+    window.dlc_python.setText(str(tmp_path / "missing_dlc_python.exe"))
+    window.model_config.setText(str(tmp_path / "missing_model.yaml"))
     window.output_dir = output
     window.preview.setChecked(False)
     window.set_busy(True)
     monkeypatch.setattr(window, "new_tracking", lambda: pytest.fail("Should reuse completed tracking"))
+    monkeypatch.setattr(window, "require_dlc", lambda *a: pytest.fail("Saved tracking must not check DLC"))
     errors = []
     monkeypatch.setattr(window, "failed", errors.append)
     window.session_ready(session)

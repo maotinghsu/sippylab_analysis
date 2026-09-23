@@ -12,6 +12,44 @@ The launcher sets this environment's native DLL path and initializes SciPy LAPAC
 before OpenCV: the reverse order caused a Windows native crash during smoothing
 on this workstation. It does not change packages or activate two conda envs.
 
+### PCs without DeepLabCut
+
+DeepLabCut is optional. The normal analysis environment can open saved infusion
+HDF5s, run group analysis, show QC and reuse completed cleaned tracking without
+the `DEEPLABCUT` environment, a trained model or napari. Keep **New tracking / redraw ROIs**
+unchecked to reuse tracking. Video playback still requires the matching video;
+group plots use the saved HDF5 traces.
+
+On a new PC, create the analysis environment with
+`conda env create -f environment.yaml`, activate `sippylab_analysis`, run
+`pip install -e .`, then `python run_gui.py`. To use `run_gui.bat`, set
+`SIPPYLAB_PYTHON` to that environment's `python.exe`; the batch default is the
+existing workstation's `ephys_behavior_analysis`. OpenCV, PyQt5, pyqtgraph and
+the HDF5 readers are analysis dependencies included in `environment.yaml`.
+
+Only new/forced tracking, refinement preparation, label editing and retraining
+check **DLC Python (optional)**. The check runs in a short separate process and
+reports a missing interpreter or packages before starting the action. Saved
+data stays available. If tracking is required by a queue item, fix the selected
+environment and use **Retry failed item**; completed items are retained. A
+rejected refinement request leaves the current QC review open.
+
+For tracking, select a separate Python containing DeepLabCut and the existing
+`whisker_dlc` helper, plus a valid trained-project config. The helper can be
+installed in that environment or available in the sibling
+`Pupil_whisker_tracking` checkout. Refinement/label editing also requires napari
+and the original project/label files. No tracking packages are imported by the
+analysis GUI. Availability checks do not run inference or verify GPU/model
+compatibility; actual worker errors remain in the job log.
+
+Optional-DLC validation (2026-09-23): the isolated commit snapshot passed **351
+tests**, with four checks skipped for unavailable optional DLC/local fixtures.
+The 22 new tests cover startup with tracking imports blocked, missing Python
+or packages, saved HDF5/group previews, preserved QC, queue failure/retry,
+worker launch failure, and cancellation/timeout cleanup. Compilation and the
+Windows batch launcher passed with a nonexistent DLC path. No real inference,
+label extraction, training or experimental-data writes were performed.
+
 ### LFP-only recordings (no patched cell)
 
 1. Enter **Mouse information**. Whole-cell region, genotype and cell type are not

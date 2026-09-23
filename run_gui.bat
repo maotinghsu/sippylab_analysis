@@ -8,7 +8,8 @@ if not exist "%SIPPYLAB_PYTHON%" goto missing
 rem Direct python.exe launches need this environment's native SciPy/BLAS DLLs.
 for %%I in ("%SIPPYLAB_PYTHON%") do set "SIPPYLAB_ENV_DIR=%%~dpI"
 set "PATH=%SIPPYLAB_ENV_DIR%;%SIPPYLAB_ENV_DIR%Library\bin;%SIPPYLAB_ENV_DIR%Scripts;%PATH%"
-echo GUI uses ephys_behavior_analysis; tracking and refinement use a separate DEEPLABCUT process.
+echo GUI uses the analysis environment. Saved data previews do not require DeepLabCut.
+echo Tracking and refinement use a separate optional DLC Python environment.
 "%SIPPYLAB_PYTHON%" "%~dp0run_gui.py" %*
 set "SIPPYLAB_EXIT=%ERRORLEVEL%"
 if not "%SIPPYLAB_EXIT%"=="0" pause

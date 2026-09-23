@@ -1,7 +1,7 @@
-# environment.yml - conda environment for the Sippy Lab analysis package
+# environment.yaml - conda environment for the Sippy Lab analysis package
 #
 # Create the environment with:
-#     conda env create -f environment.yml
+#     conda env create -f environment.yaml
 #     conda activate sippylab_analysis
 #
 # Then install your analysis package in editable mode (from the folder
@@ -43,6 +43,11 @@ dependencies:
   # ===== GUI / interactive previews =====
   - pyqt=5                 # for QApplication, QFileDialog in run_analysis
   - pyqtgraph>=0.13        # interactive sweep / DLC QC preview windows
+  - opencv>=4             # video playback/inspection in the analysis environment
+  - openpyxl>=3           # recording-sheet import; no DeepLabCut needed
+
+  # DeepLabCut, napari and the trained model are optional, separate tracking
+  # dependencies. Saved intermediates/tracking can be analyzed without them.
 
   # ===== Stats / signal processing =====
   # scipy already covers stats (mannwhitneyu, wilcoxon, sem) and signal
