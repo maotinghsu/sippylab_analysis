@@ -202,8 +202,12 @@ intermediates, not videos, raw acquisitions, characterization files or DLC.
    type separately. Decisions persist for the saved source revision and criteria;
    a changed source or criterion requires another review. Individual movement QC
    navigates detected events with Vm, LFP, pupil, whisker and face from top to bottom.
-   The Movement groups tab previews PRE/POST mouse-weighted event rates and
-   cell-weighted Vm or mouse-weighted LFP event-aligned traces/heatmaps.
+   Approval saves the QC decision but does not calculate groups. After all four
+   types are approved or rejected for each selected movement recording, click
+   **Analyze selected recordings** on Datasets or Movement groups. Then choose a
+   result from the Movement groups dropdown. The tab previews PRE/POST
+   mouse-weighted event rates and cell-weighted Vm or mouse-weighted LFP
+   event-aligned traces/heatmaps.
 3. **Vm / interval summaries:** select a treatment/dose/Whole-cell-region/cell-type result.
    Review paired cell means, means/SEM and POST−PRE change. Complete recording
    pairs are averaged equally within each mouse/date/raw-cell before group

@@ -125,6 +125,16 @@ class InfusionGroupWindow(QWidget):
         self.trace_controls = {}
         for key in ("vm", "power", "variability", "ramp", "traces", "ap_traces", "movement_results"):
             layout = self.pages[key]
+            if key == "movement_results":
+                self.movement_results_note = QLabel(
+                    "Select Movement for the recordings in Datasets, review all four event types "
+                    "for each recording, then click Analyze selected recordings to build the groups.")
+                self.movement_results_note.setWordWrap(True)
+                layout.addWidget(self.movement_results_note)
+                movement_run = QPushButton("Analyze selected recordings to build movement groups")
+                movement_run.clicked.connect(self.analyze)
+                layout.addWidget(movement_run)
+                self.edit_controls.append(movement_run)
             if key == "vm":
                 controls = QHBoxLayout()
                 layout.addLayout(controls)
@@ -450,11 +460,12 @@ class InfusionGroupWindow(QWidget):
         for source in self.rows:
             if (source["path"], source["raw_cell_id"], source["session_id"]) == (row["path"], row["raw_cell_id"], row["session_id"]):
                 source["movement_reviews"] = deepcopy(reviews)
-        self.result = None
-        self.save_button.setEnabled(False)
+        self.invalidate(preserve_movement_qc=True)
         self.movement_note.setText(" | ".join(f"{kind.replace('_', ' ')}: {reviews.get(kind, {}).get('status', 'pending')}"
                                                for kind in MOVEMENT_TYPES))
         self.status.setText(f"{name.replace('_', ' ').title()} {status}; analyze again to update group results.")
+        self.movement_results_note.setText(
+            "QC decision saved. Click Analyze selected recordings to build or refresh the movement groups.")
 
     def load_movement_detail(self, checked=False):
         row, data = self.movement_record.currentData(), self._movement_data
@@ -759,7 +770,7 @@ class InfusionGroupWindow(QWidget):
         return GroupParameters(**{key: spin.value() for key, spin in self.spins.items()},
             lfp_filter_enabled=self.filter_enabled.isChecked(), ramp_require_three=self.ramp_require_three.isChecked())
 
-    def invalidate(self, *_):
+    def invalidate(self, *_, preserve_movement_qc=False):
         if self._rendering:
             return
         self.result = None
@@ -772,7 +783,11 @@ class InfusionGroupWindow(QWidget):
                 self.selectors[key].clear()
                 self.clear_preview(key)
         self.refresh_ap_records()
-        self.refresh_movement_records()
+        if not preserve_movement_qc:
+            self.refresh_movement_records()
+        self.movement_results_note.setText(
+            "Select Movement in Datasets, review every event type for each selected recording, "
+            "then click Analyze selected recordings to build the groups.")
         self.status.setText("Selection/parameters changed. Analyze to refresh results.")
 
     def clear_preview(self, key):
@@ -895,6 +910,7 @@ class InfusionGroupWindow(QWidget):
             return
         self.invalidate()
         self.status.setText("Analyzing saved data; no tracking or training will run.")
+        self.movement_results_note.setText("Analyzing selected recordings and building movement groups…")
         self.task(lambda log, cancel: analyze_datasets(rows, parameters, log, cancel, movement_parameters), self.analysis_ready)
 
     def analysis_ready(self, result):
@@ -925,11 +941,25 @@ class InfusionGroupWindow(QWidget):
         for choice in figure_choices(result):
             if choice["tab"] != "ap_traces":
                 self.selectors[choice["tab"]].addItem(choice["title"], choice)
+        movement_count = self.selectors["movement_results"].count()
+        if movement_count:
+            self.movement_results_note.setText(
+                f"{movement_count} movement group figures are ready. Choose an event type and result "
+                "from the list below to preview it; use Save new group-analysis run to export the results.")
+        elif any(row.get("include_movement") for row in result["selection"]):
+            self.movement_results_note.setText(
+                "No movement groups were produced. Check the log for skipped recordings and confirm "
+                "that at least one event type was approved for each selected recording.")
+        else:
+            self.movement_results_note.setText(
+                "No recordings had Movement selected. Check Movement in the Datasets table, "
+                "review the event types, and analyze again.")
         for record in result["records"]:
             row = record["metadata"]
             if "ap_removal" in row:
                 self.settings.save_ap(row, parameters_for_row(row))
-        self.status.setText(f"Analyzed {len(result['records'])} recordings; {len(result['groups'])} separate signal/condition groups; "
+        self.status.setText(f"Analyzed {len(result['records'])} recordings; {len(result['groups'])} signal/condition groups; "
+                            f"{len(result['movement_groups'])} movement groups; "
                             f"{len(result['skipped'])} skipped. Coverage, reasons and statistics are included in exports.")
         self.save_button.setEnabled(self.worker is None and self._display_valid)
         if self._return_tab is not None:
