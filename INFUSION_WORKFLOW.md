@@ -171,7 +171,7 @@ intermediates, not videos, raw acquisitions, characterization files or DLC.
 
 1. **Datasets:** select multiple saved infusion HDF5s or discover a folder.
    Only infusion v1/v2/v3 schemas are supported. Review the table's independent
-   Vm, LFP and Ramp checkboxes; LFP-only rows cannot select Vm or ramps. Overlapping saved
+   Vm, LFP, Ramp and Movement checkboxes; LFP-only rows cannot select Vm or ramps. Overlapping saved
    revisions start unchecked. Select ONE revision for each acquisition; choosing
    two blocks analysis instead of silently counting the recording twice.
    Set PRE start/end in seconds relative to the FIRST measured WS infusion ON,
@@ -179,7 +179,7 @@ intermediates, not videos, raw acquisitions, characterization files or DLC.
    are PRE=-60..0, POST=0..60, minimum coverage=0.80. Set the editable Hann window
    and step (defaults **2 s / 0.5 s = 75% overlap**) and LFP filter cutoffs
    (default **1–50 Hz**, enabled). The label reports overlap and frequency spacing.
-   Review AP removal next, then click **Analyze selected recordings — Vm, LFP, SD and ramps**.
+   Review AP removal and selected movement events next, then click **Analyze selected recordings**.
    Calculations run in a worker; Stop cancels cooperatively without changing sources.
 2. **AP removal:** available immediately after selecting Vm recordings, before analysis.
    Select a recording, adjust dV/dt threshold (mV/ms), before-onset and after-recovery
@@ -196,6 +196,14 @@ intermediates, not videos, raw acquisitions, characterization files or DLC.
    merge padded cuts, and linearly interpolate between valid surrounding samples.
    Missing two-sided anchors leave NaNs; search-limit and anchor failures are flagged.
    LFP-only rows skip this step; LFP is never AP-cleaned.
+   **Movement detection QC:** select a movement recording, edit the z threshold,
+   minimum separation, quiet baseline and event-epoch settings, then preview the
+   pupil dilation/constriction, whisker and face markers. Approve or reject each
+   type separately. Decisions persist for the saved source revision and criteria;
+   a changed source or criterion requires another review. Individual movement QC
+   navigates detected events with Vm, LFP, pupil, whisker and face from top to bottom.
+   The Movement groups tab previews PRE/POST mouse-weighted event rates and
+   cell-weighted Vm or mouse-weighted LFP event-aligned traces/heatmaps.
 3. **Vm / interval summaries:** select a treatment/dose/Whole-cell-region/cell-type result.
    Review paired cell means, means/SEM and POST−PRE change. Complete recording
    pairs are averaged equally within each mouse/date/raw-cell before group
@@ -337,22 +345,26 @@ Saved output:
 ```text
 Infusion_Group/run_NNN/
   parameters.json, selection.json, display_settings.json
-  group_results.h5             # infusion_group_v5; physical power, per-recording AP settings and provenance
+  group_results.h5             # infusion_group_v6; movement QC/events/epochs plus physical power and AP provenance
   recordings.csv              # bounds, means, SD, coverage, power, processing, reasons
   ramps.csv                   # reviewed means, accepted/expected counts, eligibility
   units.csv, statistics.csv, skipped.csv
   bins_recordings.csv, bins_units.csv, bins_groups.csv
+  movement_reviews.csv, movement_events.csv, movement_recordings.csv
+  movement_units.csv, movement_groups.csv
+  Movement/<event_type>/<region>/*.png, *.svg
   Whole_cell/<region>/*.png, *.svg
   LFP/<region>/*.png, *.svg
   complete.json                # published last; absent on an interrupted export
 ```
 
-Native traces are read from the selected intermediate on demand for previews and
-trace-figure exports, not stored again in group results. If a source changes after
+Native Vm/LFP traces are read from the selected intermediate on demand for previews and
+trace-figure exports; accepted event epochs are stored on the 1 kHz group grid.
+If a source changes after
 selection, reload/reanalyze before previewing it. Exported trace figures cover the
 full recording; an interactive shorter preview range is display-only.
 
-Group v5 numerical structure:
+Group v6 numerical structure:
 
 ```text
 records[]/metadata/ap_removal/                  # effective per-recording settings
@@ -371,6 +383,10 @@ records[]/signals/vm/ap_removal/
 groups[]/
   power_normalization=none, comparison_power_statistics, units[]/comparison_power_pair
   native_frequency_spacings_hz, bins/metrics/power_delta/
+records[]/movement/
+  approvals, events (including infusion-period detections), types/{event_type}/periods/{pre,post}/
+  count, valid_duration_s, coverage, rate_hz, traces/{vm,lfp}/events, mean
+movement_groups[]/                              # mouse-weighted rates; cell Vm/mouse LFP traces
 heatmaps/{recordings,groups}/                   # exact exported display grids
   frequency_edges_hz, frequency_hz, time_s, psd
   native_frequency_spacing_hz, frequency_bin_hz, frequency_bin_widths_hz

@@ -5,6 +5,7 @@ from PyQt5.QtCore import QSettings
 from .infusion_group import GroupParameters
 from .infusion_group_plots import HeatmapDisplay
 from .infusion_group_ap import APRemovalParameters, recording_key
+from .infusion_group_movement import MovementParameters, review_signature, MOVEMENT_TYPES
 
 
 class GroupSettings:
@@ -68,6 +69,7 @@ class GroupSettings:
         self.store.remove("setup_v1")
         self.store.remove("setup_v2")
         self.store.remove("setup_v3")
+        self.store.remove("movement_parameters_v1")
         self.store.sync()
 
     def load_ap(self, row):
@@ -84,3 +86,40 @@ class GroupSettings:
         parameters.validate()
         self.store.setValue("ap_recordings_v1/"+recording_key(row), json.dumps(asdict(parameters)))
         self.store.sync()
+
+    def load_movement(self):
+        defaults = asdict(MovementParameters())
+        try:
+            saved = json.loads(self.store.value("movement_parameters_v1", "{}"))
+            if isinstance(saved, dict):
+                candidate = {key: saved.get(key, value) for key, value in defaults.items()}
+                MovementParameters(**candidate).validate()
+                return candidate
+        except (TypeError, ValueError):
+            pass
+        return defaults
+
+    def save_movement(self, parameters):
+        parameters.validate()
+        self.store.setValue("movement_parameters_v1", json.dumps(asdict(parameters)))
+        self.store.sync()
+
+    def load_movement_reviews(self, row, parameters):
+        try:
+            saved = json.loads(self.store.value("movement_reviews_v1/"+review_signature(row, parameters), "{}"))
+        except (TypeError, ValueError):
+            saved = {}
+        signature = review_signature(row, parameters)
+        return {name: value for name, value in saved.items() if name in MOVEMENT_TYPES
+                and isinstance(value, dict) and value.get("signature") == signature
+                and value.get("status") in {"approved", "rejected"}} if isinstance(saved, dict) else {}
+
+    def save_movement_review(self, row, parameters, name, status):
+        if name not in MOVEMENT_TYPES or status not in {"approved", "rejected"}:
+            raise ValueError("Unknown movement QC decision")
+        signature = review_signature(row, parameters)
+        reviews = self.load_movement_reviews(row, parameters)
+        reviews[name] = dict(status=status, signature=signature)
+        self.store.setValue("movement_reviews_v1/"+signature, json.dumps(reviews))
+        self.store.sync()
+        return reviews

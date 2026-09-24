@@ -1,0 +1,195 @@
+"""Synthetic, saved-clock checks for infusion movement analysis."""
+from copy import deepcopy
+from dataclasses import asdict
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+import h5py
+import numpy as np
+import pandas as pd
+from PyQt5.QtCore import QSettings
+
+from sippylab_analysis.infusion_group import GroupParameters, analyze_recording, build_groups
+from sippylab_analysis.infusion_dataset import _read_node, _write_node
+from sippylab_analysis.infusion_group_plots import (figure_choices, make_figure,
+    movement_detail_figure, movement_review_figure, save_group_results)
+from sippylab_analysis.infusion_group_settings import GroupSettings
+from sippylab_analysis.infusion_group_traces import lfp_preview
+from sippylab_analysis.infusion_group_movement import (
+    MOVEMENT_TYPES, MovementParameters, analyze_movement, build_movement_groups,
+    detect_recording, review_signature)
+
+
+def synthetic_session():
+    camera = np.arange(3600)/30
+    n = len(camera)
+    pupil = 10 + .01*np.sin(2*np.pi*.7*camera)
+    pupil[600] += 2
+    pupil[2400] -= 2
+    pupil[1500] += 4
+    whisker = np.zeros(n)
+    whisker[[900, 2700]] = 5
+    face = np.zeros(n)
+    face[[1200, 3000]] = 5
+    closed = np.zeros(n, bool)
+    closed[1500] = True
+    gap = np.zeros(n, bool)
+    gap[2100] = True
+    metrics = pd.DataFrame(dict(ws_time_s=camera, in_ws_coverage=np.ones(n, bool),
+        pupil_px=pupil, eye_closed=closed, acquisition_gap_before=gap,
+        whisker_z=whisker, face_z=face))
+    fs = 1000
+    wave_time = np.arange(120*fs)/fs
+    ws = dict(sampling_rate_hz=fs, vm_mV=-70+np.sin(2*np.pi*2*wave_time),
+              lfp_uV=np.sin(2*np.pi*3*wave_time))
+    session = dict(wavesurfer=ws,
+        analysis_data=dict(wavesurfer=ws, video_metrics=metrics),
+        qc_exclusions=dict(intervals=[]),
+        infusions=dict(measured_WS=dict(onset_s=np.array([60.]), offset_s=np.array([65.]))))
+    return session
+
+
+def source_row(mouse="M1", session_id="R1"):
+    return dict(path="synthetic.h5", file_size=123, file_mtime_ns=456,
+        raw_cell_id="4", session_id=session_id, mouse_id=mouse,
+        recording_date="2026-09-24", treatment="Cocaine", dose_mg_kg="10",
+        cell_type="D1", vm_region="DLS", lfp_region="RSC")
+
+
+class InfusionMovementTests(unittest.TestCase):
+    def test_detects_directional_pupil_and_bodyparts_on_saved_clock(self):
+        session = synthetic_session()
+        detection = detect_recording(session, MovementParameters())
+        self.assertIn(600, detection["onsets"]["pupil_dilation"])
+        self.assertIn(2400, detection["onsets"]["pupil_constriction"])
+        self.assertNotIn(1500, detection["onsets"]["pupil_dilation"])
+        self.assertEqual(detection["onsets"]["whisker"].tolist(), [900, 2700])
+        self.assertEqual(detection["onsets"]["face"].tolist(), [1200, 3000])
+        # The detector must not bridge an excluded camera frame.
+        session["analysis_data"]["video_metrics"].loc[899, "whisker_z"] = np.nan
+        self.assertNotIn(900, detect_recording(session, MovementParameters())["onsets"]["whisker"])
+
+    def test_reviews_rates_and_complete_event_epochs(self):
+        session = synthetic_session()
+        row = source_row()
+        criteria = MovementParameters()
+        signature = review_signature(row, criteria)
+        approvals = {name: dict(status="approved", signature=signature) for name in MOVEMENT_TYPES}
+        group = GroupParameters(pre_start_s=-50, post_end_s=50, lfp_filter_enabled=False)
+        movement = analyze_movement(session, row, criteria, group,
+                                    {"vm": session["wavesurfer"]["vm_mV"],
+                                     "lfp": session["wavesurfer"]["lfp_uV"]}, approvals)
+        whisker = movement["types"]["whisker"]["periods"]
+        self.assertEqual((whisker["pre"]["count"], whisker["post"]["count"]), (1, 1))
+        self.assertAlmostEqual(whisker["pre"]["rate_hz"], .02, places=3)
+        self.assertEqual(whisker["pre"]["traces"]["vm"]["events"].shape, (1, 3001))
+        self.assertEqual(whisker["post"]["traces"]["lfp"]["count"], 1)
+        self.assertTrue(all(e["period"] == "infusion_or_other" for e in movement["events"]
+                            if 60 <= e["ws_time_s"] < 65))
+        self.assertEqual(movement["events"][0]["epoch_index"].get("vm"), 0)
+
+    def test_revision_invalidates_approval_and_rates_use_mice(self):
+        row, criteria = source_row(), MovementParameters()
+        self.assertNotEqual(review_signature(row, criteria),
+                            review_signature(dict(row, file_mtime_ns=457), criteria))
+        self.assertNotEqual(review_signature(row, criteria),
+                            review_signature(row, replace(criteria, threshold_z=4)))
+        session = synthetic_session()
+        approvals = {name: dict(status="approved", signature=review_signature(row, criteria)) for name in MOVEMENT_TYPES}
+        movement = analyze_movement(session, row, criteria,
+            GroupParameters(pre_start_s=-50, post_end_s=50, lfp_filter_enabled=False), {}, approvals)
+        first = dict(metadata=row, movement=movement)
+        second = deepcopy(first)
+        second["metadata"] = source_row(session_id="R2")
+        second["movement"]["types"]["whisker"]["periods"]["pre"]["rate_hz"] = .06
+        third = deepcopy(first)
+        third["metadata"] = source_row(mouse="M2")
+        third["movement"]["types"]["whisker"]["periods"]["pre"]["rate_hz"] = .10
+        groups = build_movement_groups([first, second, third])
+        rate = next(g for g in groups if g["signal"] == "rate" and g["movement_type"] == "whisker")
+        self.assertEqual(len(rate["units"]), 2)
+        self.assertAlmostEqual(rate["units"][0]["pre"], .04)
+        self.assertAlmostEqual(rate["statistics"]["mean"][0], .07)
+
+    def test_group_analysis_figures_and_versioned_export(self):
+        row, criteria = source_row(), MovementParameters()
+        row.update(include_vm=True, include_lfp=True, include_movement=True, include_ramp=False)
+        signature = review_signature(row, criteria)
+        row["movement_reviews"] = {name: dict(status="approved", signature=signature) for name in MOVEMENT_TYPES}
+        group_parameters = GroupParameters(pre_start_s=-50, post_end_s=50, lfp_filter_enabled=False)
+        record = analyze_recording(synthetic_session(), row, group_parameters,
+                                   movement_parameters=criteria)
+        result = dict(parameters=asdict(group_parameters), movement_parameters=asdict(criteria),
+                      selection=[row], records=[record], skipped=[],
+                      groups=build_groups([record]), movement_groups=build_movement_groups([record]))
+        movement_choices = [choice for choice in figure_choices(result) if choice["tab"] == "movement_results"]
+        self.assertTrue(any(choice["kind"] == "movement_rate" for choice in movement_choices))
+        self.assertTrue(any(choice["kind"] == "movement_heatmap" for choice in movement_choices))
+        for choice in movement_choices:
+            fig = make_figure(result, choice)
+            self.assertTrue(fig.axes)
+            fig.clear()
+        with TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as temp:
+            folder = save_group_results(result, temp, save_figures=False)
+            with h5py.File(folder / "group_results.h5", "r") as handle:
+                self.assertEqual(handle.attrs["schema_version"], "infusion_group_v6")
+                self.assertIn("movement", handle["records"]["item_000000"])
+            self.assertTrue((folder / "movement_events.csv").is_file())
+            self.assertTrue((folder / "movement_groups.csv").is_file())
+            rate_group = next(group for group in result["movement_groups"] if group["signal"] == "rate")
+            minimal = dict(result, records=[], groups=[], movement_groups=[rate_group])
+            figures_folder = save_group_results(minimal, temp, save_figures=True)
+            self.assertTrue(list((figures_folder / "Movement").rglob("*.png")))
+
+    def test_qc_settings_and_individual_panel_order(self):
+        session = synthetic_session()
+        row = source_row()
+        criteria = MovementParameters()
+        with TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as temp:
+            settings = GroupSettings(QSettings(str(Path(temp) / "movement.ini"), QSettings.IniFormat))
+            settings.save_movement(criteria)
+            self.assertEqual(settings.load_movement()["threshold_z"], 3.)
+            settings.save_movement_review(row, criteria, "whisker", "approved")
+            self.assertEqual(settings.load_movement_reviews(row, criteria)["whisker"]["status"], "approved")
+            self.assertEqual(settings.load_movement_reviews(row, replace(criteria, threshold_z=4)), {})
+            self.assertEqual(settings.load_movement_reviews(dict(row, file_mtime_ns=457), criteria), {})
+        detection = detect_recording(session, criteria)
+        review_figure = movement_review_figure(detection, "pupil_dilation")
+        self.assertEqual(len(review_figure.axes), 3)
+        review_figure.clear()
+        when = 20.
+        visible = (detection["time_s"] >= when-1) & (detection["time_s"] <= when+2)
+        detail = dict(time_s=detection["time_s"][visible]-when,
+            signals={name: values[visible] for name, values in detection["signals"].items()},
+            physiology=lfp_preview(session, row, GroupParameters(lfp_filter_enabled=False), bounds=(-41, -38)),
+            event_time_s=when, first_infusion_s=60., bounds_s=(-1., 2.))
+        figure = movement_detail_figure(detail, "synthetic event")
+        self.assertEqual(len(figure.axes), 5)
+        labels = [axis.get_ylabel() for axis in figure.axes]
+        self.assertTrue(labels[0].startswith("Vm"))
+        self.assertTrue(labels[1].startswith("LFP"))
+        self.assertTrue(labels[2].startswith("Pupil"))
+        figure.clear()
+        lfp_only = deepcopy(detail)
+        del lfp_only["physiology"]["signals"]["vm"]
+        figure = movement_detail_figure(lfp_only, "LFP-only event")
+        self.assertEqual(len(figure.axes), 4)
+        self.assertTrue(figure.axes[0].get_ylabel().startswith("LFP"))
+        figure.clear()
+
+    def test_saved_hdf_camera_metrics_round_trip(self):
+        source = synthetic_session()
+        with TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as temp:
+            path = Path(temp) / "session.h5"
+            with h5py.File(path, "w") as handle:
+                _write_node(handle, "session", source)
+            with h5py.File(path, "r") as handle:
+                restored = _read_node(handle["session"])
+        detected = detect_recording(restored, MovementParameters())
+        self.assertEqual(detected["onsets"]["whisker"].tolist(), [900, 2700])
+
+
+if __name__ == "__main__":
+    unittest.main()

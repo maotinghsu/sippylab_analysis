@@ -1,7 +1,8 @@
 """Infusion group calculations, independent of both legacy analysis runners.
 
 Every recording is analyzed on its saved WaveSurfer clock. QC gaps remain gaps.
-Only compact summaries/spectra are retained between files; raw inputs are read-only.
+Only derived summaries/spectra and reviewed event epochs are retained between
+files; raw inputs are read-only.
 """
 from collections import defaultdict
 from dataclasses import asdict, dataclass
@@ -20,6 +21,8 @@ from .infusion_group_traces import finite_runs, filter_lfp, check_source, sample
 from .infusion_trimming import analysis_view
 from .video_storage import check_cancel
 from .infusion_group_spectral import add_normalization
+from .infusion_group_movement import (MOVEMENT_TYPES, MovementParameters,
+    analyze_movement, build_movement_groups, review_signature)
 
 
 @dataclass(frozen=True)
@@ -156,6 +159,7 @@ def read_catalog(paths, log=lambda message: None, cancel=lambda: False):
                     row["include_vm"] = raw is not None
                     row["include_lfp"] = True
                     row["include_ramp"] = raw is not None and any(row["ramp_"+p] == "recorded" for p in ("pre", "post"))
+                    row["include_movement"] = False
                     if not np.isfinite(float(row["dose_mg_kg"])) or float(row["dose_mg_kg"]) < 0:
                         raise ValueError(f"Invalid treatment dose in {path}: {session_id}")
                     rows.append(row)
@@ -165,12 +169,12 @@ def read_catalog(paths, log=lambda message: None, cancel=lambda: False):
     for row in rows:
         row["version_conflict"] = counts[recording_key(row)] > 1
         if row["version_conflict"]:
-            row["include_vm"] = row["include_lfp"] = row["include_ramp"] = False
+            row["include_vm"] = row["include_lfp"] = row["include_ramp"] = row["include_movement"] = False
     return rows
 
 
 def validate_selection(rows):
-    selected = [r for r in rows if any(r.get("include_"+s) for s in ("vm", "lfp", "ramp"))]
+    selected = [r for r in rows if any(r.get("include_"+s) for s in ("vm", "lfp", "ramp", "movement"))]
     if not selected:
         raise ValueError("Select at least one recording/signal")
     seen = set()
@@ -409,16 +413,17 @@ def infusion_bounds(session, parameters):
     return starts, stops, bounds
 
 
-def analyze_recording(session, row, parameters, cancel=lambda: False):
+def analyze_recording(session, row, parameters, cancel=lambda: False,
+                      movement_parameters=None):
     parameters.validate()
     row = dict(row)
-    if row.get("include_vm"):
+    if row.get("include_vm") or row.get("include_movement") and row["raw_cell_id"] is not None:
         row["ap_removal"] = asdict(parameters_for_row(row))
     result = dict(metadata=dict(row), infusion_intervals_s=np.empty((0, 2)),
                   qc_exclusions=session.get("qc_exclusions", {}), signals={}, issues=[])
     if row.get("include_ramp") and row["raw_cell_id"] is not None:
         result["ramp"] = ramp_summary(session, parameters)
-    if not any(row.get("include_"+s) for s in ("vm", "lfp")):
+    if not any(row.get("include_"+s) for s in ("vm", "lfp", "movement")):
         return result
     try:
         starts, stops, bounds = infusion_bounds(session, parameters)
@@ -434,6 +439,7 @@ def analyze_recording(session, row, parameters, cancel=lambda: False):
     ws = analysis_view(session)["wavesurfer"]
     fs = float(session["wavesurfer"]["sampling_rate_hz"])
     result["available_signals"] = [signal for signal, field in (("vm", "vm_mV"), ("lfp", "lfp_uV")) if field in ws]
+    processed = {}
     for signal, field in (("vm", "vm_mV"), ("lfp", "lfp_uV")):
         if not row.get("include_" + signal):
             continue
@@ -451,6 +457,8 @@ def analyze_recording(session, row, parameters, cancel=lambda: False):
                 peaks = ap_info["peak_indices"]
             else:
                 values, filter_info = filter_lfp(values, fs, parameters, cancel)
+            if row.get("include_movement"):
+                processed[signal] = values
             summaries = {period: window_summary(values, fs, span, parameters.min_coverage) for period, span in bounds.items()}
             sd_summaries = {period: window_summary(values, fs, span, parameters.min_coverage) for period, span in sd_bounds.items()}
             spectrum = spectral_series(values, fs, onset, zip(starts, stops), bounds, parameters, cancel, signal)
@@ -470,6 +478,22 @@ def analyze_recording(session, row, parameters, cancel=lambda: False):
         result["signals"][signal] = dict(windows=summaries, sd_windows=sd_summaries, spectrum=spectrum, filter=filter_info, bins=bins)
         if signal == "vm":
             result["signals"][signal]["ap_removal"] = ap_info
+    if row.get("include_movement"):
+        for signal, field in (("vm", "vm_mV"), ("lfp", "lfp_uV")):
+            if signal in processed or field not in ws:
+                continue
+            try:
+                values = np.asarray(ws[field], float)
+                if signal == "vm":
+                    values = subthreshold_vm(values, fs, row["cell_type"], cancel,
+                                             parameters=parameters_for_row(row))
+                else:
+                    values, _ = filter_lfp(values, fs, parameters, cancel)
+                processed[signal] = values
+            except ValueError as error:
+                result["issues"].append(dict(signal="movement_"+signal, reason=str(error)))
+        result["movement"] = analyze_movement(session, row, movement_parameters or MovementParameters(),
+            parameters, processed, row.get("movement_reviews", {}), cancel)
     return result
 
 
@@ -656,10 +680,21 @@ def build_ramp_groups(records):
     return groups
 
 
-def analyze_datasets(rows, parameters=None, log=lambda message: None, cancel=lambda: False):
+def analyze_datasets(rows, parameters=None, log=lambda message: None, cancel=lambda: False,
+                     movement_parameters=None):
     parameters = parameters or GroupParameters()
     parameters.validate()
+    movement_parameters = movement_parameters or MovementParameters()
+    movement_parameters.validate()
     selected = validate_selection(rows)
+    for row in selected:
+        if row.get("include_movement"):
+            signature = review_signature(row, movement_parameters)
+            reviews = row.get("movement_reviews", {})
+            pending = [name for name in MOVEMENT_TYPES if reviews.get(name, {}).get("signature") != signature
+                       or reviews[name].get("status") not in {"approved", "rejected"}]
+            if pending:
+                raise ValueError(f"Movement QC pending for {row['session_id']}: {', '.join(pending)}")
     by_path = defaultdict(list)
     for row in selected:
         by_path[row["path"]].append(row)
@@ -675,7 +710,8 @@ def analyze_datasets(rows, parameters=None, log=lambda message: None, cancel=lam
             log(f"Analyzing {row['mouse_id']} / {row['session_id']}")
             session = get_session(dataset, row["raw_cell_id"], row["session_id"])
             try:
-                record = analyze_recording(session, row, parameters, cancel)
+                record = analyze_recording(session, row, parameters, cancel,
+                                           movement_parameters=movement_parameters)
                 records.append(record)
                 for issue in record["issues"]:
                     log(f"{issue['signal']} / {row['session_id']}: {issue['reason']}")
@@ -697,9 +733,12 @@ def analyze_datasets(rows, parameters=None, log=lambda message: None, cancel=lam
                 skipped.append(dict(metadata=dict(row), signal="continuous", reason=str(error)))
         del dataset
     check_cancel(cancel)
-    return dict(parameters=asdict(parameters), selection=rows, records=records,
-                skipped=skipped, groups=build_groups(records)+build_ramp_groups(records),
+    return dict(parameters=asdict(parameters), movement_parameters=asdict(movement_parameters),
+                selection=rows, records=records, skipped=skipped,
+                groups=build_groups(records)+build_ramp_groups(records),
+                movement_groups=build_movement_groups(records),
                 methods=dict(sd="Within-window population SD, ddof=0; paired repeats averaged within biological units",
+                    movement="Reviewed pre-infusion-reference onset z-score; valid-camera-time event rates; complete, baseline-subtracted event-aligned epochs",
                     power_normalization="Absolute PSD and PRE/POST power in mV²/Hz, mV² (Vm) and µV²/Hz, µV² (LFP); interval power subtracts each recording PRE mean before unit averaging.",
                     bins="Editable half-open intervals from first infusion onset; full-duration coverage; metric-specific equal-unit means/SEM",
                     baseline="Selected PRE window per recording; differences calculated before repeat/unit averaging; original units",

@@ -7,14 +7,17 @@ from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg, NavigationTool
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QTabWidget,
     QLabel, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QFileDialog,
-    QMessageBox, QDoubleSpinBox, QComboBox, QPlainTextEdit, QCheckBox, QGroupBox)
+    QMessageBox, QDoubleSpinBox, QComboBox, QPlainTextEdit, QCheckBox, QGroupBox, QSpinBox)
 
 from .video_gui import Task
 from .infusion_group import GroupParameters, read_catalog, discover_datasets, analyze_datasets, validate_selection
-from .infusion_group_plots import figure_choices, make_figure, save_group_results, HeatmapDisplay
-from .infusion_group_traces import load_lfp_preview, load_ap_preview, load_ramp_preview
+from .infusion_group_plots import (figure_choices, make_figure, save_group_results, HeatmapDisplay,
+    movement_review_figure, movement_detail_figure)
+from .infusion_group_traces import load_lfp_preview, load_ap_preview, load_ramp_preview, check_source
 from .infusion_group_settings import GroupSettings
 from .infusion_group_ap import APRemovalParameters, parameters_for_row, recording_key
+from .infusion_group_movement import (MOVEMENT_TYPES, MovementParameters, load_movement_review,
+    load_movement_detail, review_signature)
 
 
 class InfusionGroupWindow(QWidget):
@@ -33,13 +36,18 @@ class InfusionGroupWindow(QWidget):
         self.display_settings = dict(heatmaps={s: asdict(HeatmapDisplay.for_signal(s)) for s in ("vm", "lfp")})
         self._display_valid = True
         self._return_tab = None
+        self._movement_data = None
         root = QVBoxLayout(self)
         self.tabs = QTabWidget()
         root.addWidget(self.tabs, 1)
         self.pages = {}
         for key, title in (("datasets", "1 Datasets"), ("ap_traces", "2 AP removal"),
-                           ("vm", "3 Vm / interval summaries"), ("power", "4 Power / heatmaps"),
-                           ("variability", "5 Pre/post SD"), ("ramp", "6 Ramp rheobase"), ("traces", "7 Vm / LFP traces")):
+                           ("movement_qc", "3 Movement detection QC"),
+                           ("movement_detail", "4 Individual movement QC"),
+                           ("movement_results", "5 Movement groups"),
+                           ("vm", "6 Vm / interval summaries"), ("power", "7 Power / heatmaps"),
+                           ("variability", "8 Pre/post SD"), ("ramp", "9 Ramp rheobase"),
+                           ("traces", "10 Vm / LFP traces")):
             widget = QWidget()
             self.tabs.addTab(widget, title)
             self.pages[key] = QVBoxLayout(widget)
@@ -54,8 +62,8 @@ class InfusionGroupWindow(QWidget):
             button.clicked.connect(action)
             buttons.addWidget(button)
             self.edit_controls.append(button)
-        self.table = QTableWidget(0, 14)
-        self.table.setHorizontalHeaderLabels(["Vm", "LFP", "Ramp", "Mouse", "Date", "Cell", "Type", "Treatment / dose", "Vm / LFP region", "PRE ramp", "POST ramp", "Recording", "Version conflict", "Source file"])
+        self.table = QTableWidget(0, 15)
+        self.table.setHorizontalHeaderLabels(["Vm", "LFP", "Ramp", "Movement", "Mouse", "Date", "Cell", "Type", "Treatment / dose", "Vm / LFP region", "PRE ramp", "POST ramp", "Recording", "Version conflict", "Source file"])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.itemChanged.connect(self.invalidate)
@@ -105,7 +113,7 @@ class InfusionGroupWindow(QWidget):
         review.clicked.connect(lambda: self.tabs.setCurrentIndex(list(self.pages).index("ap_traces")))
         datasets.addWidget(review)
         self.edit_controls.append(review)
-        self.run_button = QPushButton("Analyze selected recordings — Vm, LFP, SD and ramps")
+        self.run_button = QPushButton("Analyze selected recordings — Vm, LFP, movement and ramps")
         self.run_button.clicked.connect(self.analyze)
         datasets.addWidget(self.run_button)
         self.edit_controls.extend([self.table, self.run_button])
@@ -115,7 +123,7 @@ class InfusionGroupWindow(QWidget):
         self.edit_controls.append(reset)
         self.selectors, self.preview_layouts = {}, {}
         self.trace_controls = {}
-        for key in ("vm", "power", "variability", "ramp", "traces", "ap_traces"):
+        for key in ("vm", "power", "variability", "ramp", "traces", "ap_traces", "movement_results"):
             layout = self.pages[key]
             if key == "vm":
                 controls = QHBoxLayout()
@@ -227,6 +235,7 @@ class InfusionGroupWindow(QWidget):
             preview = QVBoxLayout()
             layout.addLayout(preview, 1)
             self.preview_layouts[key] = preview
+        self.build_movement_qc()
         self.status = QLabel("Load intermediate datasets to begin.")
         self.status.setWordWrap(True)
         root.addWidget(self.status)
@@ -249,6 +258,218 @@ class InfusionGroupWindow(QWidget):
         controls.addWidget(self.stop_button)
         self.update_method_label()
         self.restore_controls(self._applied_parameters, restored_display)
+
+    def build_movement_qc(self):
+        layout = self.pages["movement_qc"]
+        layout.addWidget(QLabel("Select Movement in the Datasets table, then review each event type. "
+                                "Approvals are tied to the saved file revision and the criteria below."))
+        controls = QHBoxLayout()
+        layout.addLayout(controls)
+        self.movement_record = QComboBox()
+        self.movement_record.setMinimumContentsLength(42)
+        self.movement_record.currentIndexChanged.connect(self.movement_record_changed)
+        self.movement_type = QComboBox()
+        for name in MOVEMENT_TYPES:
+            self.movement_type.addItem(name.replace("_", " ").title(), name)
+        self.movement_type.currentIndexChanged.connect(self.movement_type_changed)
+        controls.addWidget(QLabel("Recording"))
+        controls.addWidget(self.movement_record, 1)
+        controls.addWidget(QLabel("Event type"))
+        controls.addWidget(self.movement_type)
+        self.edit_controls.extend([self.movement_record, self.movement_type])
+        form = QFormLayout()
+        layout.addLayout(form)
+        labels = (("threshold_z", "Movement threshold (z)", .01, 100),
+                  ("min_iti_s", "Minimum event separation (s)", 0, 60),
+                  ("baseline_s", "Quiet baseline duration (s)", .01, 60),
+                  ("baseline_max_z", "Quiet baseline maximum mean (z)", -100, 100),
+                  ("epoch_pre_s", "Event preview/analysis before onset (s)", .01, 60),
+                  ("epoch_post_s", "Event preview/analysis after onset (s)", .01, 60),
+                  ("epoch_baseline_start_s", "Epoch baseline start (s)", -60, -.001),
+                  ("epoch_baseline_end_s", "Epoch baseline end (s)", -60, -.001))
+        saved = self.settings.load_movement()
+        self.movement_spins = {}
+        self._movement_restoring = True
+        for key, label, low, high in labels:
+            spin = QDoubleSpinBox()
+            spin.setDecimals(3)
+            spin.setRange(low, high)
+            spin.setValue(saved[key])
+            spin.valueChanged.connect(self.movement_criteria_changed)
+            form.addRow(label, spin)
+            self.movement_spins[key] = spin
+            self.edit_controls.append(spin)
+        self._movement_restoring = False
+        actions = QHBoxLayout()
+        layout.addLayout(actions)
+        preview = QPushButton("Detect and preview events")
+        preview.clicked.connect(self.load_movement_qc)
+        approve = QPushButton("Approve this type")
+        approve.clicked.connect(lambda: self.movement_decision("approved"))
+        reject = QPushButton("Reject this type")
+        reject.clicked.connect(lambda: self.movement_decision("rejected"))
+        for button in (preview, approve, reject):
+            actions.addWidget(button)
+            self.edit_controls.append(button)
+        self.movement_note = QLabel("Select a recording to review movement detection.")
+        self.movement_note.setWordWrap(True)
+        layout.addWidget(self.movement_note)
+        view = QVBoxLayout()
+        layout.addLayout(view, 1)
+        self.preview_layouts["movement_qc"] = view
+
+        detail = self.pages["movement_detail"]
+        detail.addWidget(QLabel("Open a detected event from the Movement detection QC tab. "
+                                "Panel order: Vm, LFP, pupil, whisker, face; missing Vm is omitted."))
+        controls = QHBoxLayout()
+        detail.addLayout(controls)
+        self.movement_event_number = QSpinBox()
+        self.movement_event_number.setRange(0, 0)
+        self.movement_event_number.setEnabled(False)
+        controls.addWidget(QLabel("Event number"))
+        controls.addWidget(self.movement_event_number)
+        detail_button = QPushButton("Load individual movement")
+        detail_button.clicked.connect(self.load_movement_detail)
+        controls.addWidget(detail_button)
+        self.edit_controls.extend([self.movement_event_number, detail_button])
+        self.movement_detail_note = QLabel("Detected events will appear after QC preview loads.")
+        detail.addWidget(self.movement_detail_note)
+        view = QVBoxLayout()
+        detail.addLayout(view, 1)
+        self.preview_layouts["movement_detail"] = view
+
+    def movement_parameters(self):
+        return MovementParameters(**{key: spin.value() for key, spin in self.movement_spins.items()})
+
+    def movement_criteria_changed(self, *_):
+        if self._movement_restoring:
+            return
+        self._movement_data = None
+        self.clear_preview("movement_qc")
+        self.clear_preview("movement_detail")
+        self.movement_event_number.setRange(0, 0)
+        self.movement_event_number.setEnabled(False)
+        try:
+            parameters = self.movement_parameters()
+            parameters.validate()
+            self.settings.save_movement(parameters)
+            self.movement_record_changed()
+            self.invalidate()
+        except ValueError as error:
+            self.movement_note.setText(str(error))
+            self.result = None
+            self.save_button.setEnabled(False)
+
+    def refresh_movement_records(self):
+        if not hasattr(self, "movement_record") or self.table.rowCount() != len(self.rows):
+            return
+        previous = self.movement_record.currentData()
+        previous_key = ((previous["path"], previous["raw_cell_id"], previous["session_id"])
+                        if previous else None)
+        self.movement_record.blockSignals(True)
+        self.movement_record.clear()
+        for index, row in enumerate(self.rows):
+            if self.table.item(index, 3).checkState() == Qt.Checked:
+                self.movement_record.addItem(f"{row['mouse_id']} / {row['session_id']}", row)
+                if (row["path"], row["raw_cell_id"], row["session_id"]) == previous_key:
+                    self.movement_record.setCurrentIndex(self.movement_record.count()-1)
+        self.movement_record.blockSignals(False)
+        self.movement_record_changed()
+
+    def movement_record_changed(self, *_):
+        self._movement_data = None
+        self.clear_preview("movement_qc")
+        self.clear_preview("movement_detail")
+        self.movement_event_number.setRange(0, 0)
+        self.movement_event_number.setEnabled(False)
+        row = self.movement_record.currentData()
+        if row is None:
+            self.movement_note.setText("Select Movement for a recording in the Datasets table.")
+            return
+        try:
+            parameters = self.movement_parameters()
+            parameters.validate()
+            row["movement_reviews"] = self.settings.load_movement_reviews(row, parameters)
+            self.movement_record.setItemData(self.movement_record.currentIndex(), row)
+            for source in self.rows:
+                if (source["path"], source["raw_cell_id"], source["session_id"]) == (row["path"], row["raw_cell_id"], row["session_id"]):
+                    source["movement_reviews"] = row["movement_reviews"]
+            statuses = [f"{name.replace('_', ' ')}: {row['movement_reviews'].get(name, {}).get('status', 'pending')}"
+                        for name in MOVEMENT_TYPES]
+            self.movement_note.setText(" | ".join(statuses))
+        except ValueError as error:
+            self.movement_note.setText(str(error))
+
+    def load_movement_qc(self, checked=False):
+        row = self.movement_record.currentData()
+        if row is None or self.worker is not None:
+            return
+        try:
+            parameters = self.movement_parameters()
+            parameters.validate()
+        except ValueError as error:
+            self.show_error(str(error))
+            return
+        def ready(data):
+            self._movement_data = data
+            self._movement_row_signature = review_signature(row, parameters)
+            self.movement_type_changed()
+            self.status.setText("Detected movement events. Inspect markers and each individual event before approval.")
+        self.task(lambda log, cancel: load_movement_review(row, parameters, cancel), ready)
+
+    def movement_type_changed(self, *_):
+        data = self._movement_data
+        if data is None:
+            return
+        name = self.movement_type.currentData()
+        self.show_figure("movement_qc", movement_review_figure(data, name))
+        count = len(data["onsets"][name])
+        self.movement_event_number.setRange(1 if count else 0, count)
+        self.movement_event_number.setEnabled(bool(count))
+        self.clear_preview("movement_detail")
+        self.movement_detail_note.setText(f"{count} detected {name.replace('_', ' ')} events; choose an event number and load it.")
+
+    def movement_decision(self, status):
+        row = self.movement_record.currentData()
+        if row is None or self._movement_data is None:
+            self.show_error("Detect and preview this recording before recording a QC decision")
+            return
+        parameters = self.movement_parameters()
+        if review_signature(row, parameters) != self._movement_row_signature:
+            self.show_error("Movement criteria or source revision changed; preview again")
+            return
+        try:
+            check_source(row)
+        except (OSError, ValueError) as error:
+            self.show_error(str(error))
+            return
+        name = self.movement_type.currentData()
+        reviews = self.settings.save_movement_review(row, parameters, name, status)
+        row["movement_reviews"] = reviews
+        self.movement_record.setItemData(self.movement_record.currentIndex(), row)
+        for source in self.rows:
+            if (source["path"], source["raw_cell_id"], source["session_id"]) == (row["path"], row["raw_cell_id"], row["session_id"]):
+                source["movement_reviews"] = deepcopy(reviews)
+        self.result = None
+        self.save_button.setEnabled(False)
+        self.movement_note.setText(" | ".join(f"{kind.replace('_', ' ')}: {reviews.get(kind, {}).get('status', 'pending')}"
+                                               for kind in MOVEMENT_TYPES))
+        self.status.setText(f"{name.replace('_', ' ').title()} {status}; analyze again to update group results.")
+
+    def load_movement_detail(self, checked=False):
+        row, data = self.movement_record.currentData(), self._movement_data
+        name = self.movement_type.currentData()
+        if row is None or data is None or self.worker is not None or not len(data["onsets"][name]):
+            return
+        parameters = self.movement_parameters()
+        index = data["onsets"][name][self.movement_event_number.value()-1]
+        when = float(data["time_s"][index])
+        group_parameters = self.parameters()
+        def ready(detail):
+            title = f"{row['mouse_id']} / {row['session_id']} | {name.replace('_', ' ')} | {when:.3f} s"
+            self.show_figure("movement_detail", movement_detail_figure(detail, title))
+            self.status.setText("Individual movement preview loaded on the saved WaveSurfer clock.")
+        self.task(lambda log, cancel: load_movement_detail(row, parameters, group_parameters, when, cancel), ready)
 
     def restore_controls(self, parameters, display):
         self._restoring = True
@@ -322,7 +543,9 @@ class InfusionGroupWindow(QWidget):
         selector.blockSignals(True)
         selector.clear()
         for i, row in enumerate(self.rows):
-            if row["raw_cell_id"] is not None and self.table.item(i, 0).checkState() == Qt.Checked:
+            if (row["raw_cell_id"] is not None and
+                    (self.table.item(i, 0).checkState() == Qt.Checked or
+                     self.table.item(i, 3).checkState() == Qt.Checked)):
                 selector.addItem(f"{row['mouse_id']} / {row['raw_cell_id']} / {row['session_id']}", row)
                 if recording_key(row) == previous_key:
                     selector.setCurrentIndex(selector.count()-1)
@@ -403,6 +626,11 @@ class InfusionGroupWindow(QWidget):
         self.settings.reset()
         self._applied_parameters, display = self.settings.load()
         self.restore_controls(self._applied_parameters, display)
+        self._movement_restoring = True
+        for key, value in asdict(MovementParameters()).items():
+            self.movement_spins[key].setValue(value)
+        self._movement_restoring = False
+        self.movement_record_changed()
         self.invalidate()
 
     def remember_settings(self):
@@ -544,6 +772,7 @@ class InfusionGroupWindow(QWidget):
                 self.selectors[key].clear()
                 self.clear_preview(key)
         self.refresh_ap_records()
+        self.refresh_movement_records()
         self.status.setText("Selection/parameters changed. Analyze to refresh results.")
 
     def clear_preview(self, key):
@@ -604,12 +833,12 @@ class InfusionGroupWindow(QWidget):
 
     def catalog_ready(self, rows):
         previous = {(row["path"], row["raw_cell_id"], row["session_id"]):
-                    [self.table.item(i, col).checkState() == Qt.Checked for col in (0, 1, 2)]
+                    [self.table.item(i, col).checkState() == Qt.Checked for col in (0, 1, 2, 3)]
                     for i, row in enumerate(self.rows)}
         for row in rows:
             key = (row["path"], row["raw_cell_id"], row["session_id"])
             if key in previous and not row["version_conflict"]:
-                row["include_vm"], row["include_lfp"], row["include_ramp"] = previous[key]
+                row["include_vm"], row["include_lfp"], row["include_ramp"], row["include_movement"] = previous[key]
         self.invalidate()
         for row in rows:
             prior = next((r for r in self.rows if recording_key(r) == recording_key(row)), None)
@@ -620,22 +849,23 @@ class InfusionGroupWindow(QWidget):
         self._rendering = True
         self.table.setRowCount(len(rows))
         for index, row in enumerate(rows):
-            for col, signal in enumerate(("vm", "lfp", "ramp")):
+            for col, signal in enumerate(("vm", "lfp", "ramp", "movement")):
                 item = QTableWidgetItem()
-                item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable if signal == "lfp" or row["raw_cell_id"] is not None else Qt.NoItemFlags)
+                item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable if signal in {"lfp", "movement"} or row["raw_cell_id"] is not None else Qt.NoItemFlags)
                 item.setCheckState(Qt.Checked if row.get("include_"+signal, False) else Qt.Unchecked)
                 self.table.setItem(index, col, item)
             values = [row["mouse_id"], row["recording_date"], row["raw_cell_id"] or "—", row["cell_type"] or "LFP only",
                 f"{row['treatment']} / {row['dose_mg_kg']} mg/kg", f"{row['vm_region'] or '—'} / {row['lfp_region']}",
                 row["ramp_pre"], row["ramp_post"], row["session_id"], "Choose one revision" if row["version_conflict"] else "", row["path"]]
-            for col, value in enumerate(values, 3):
+            for col, value in enumerate(values, 4):
                 item = QTableWidgetItem(str(value))
                 item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                 item.setToolTip(str(value))
                 self.table.setItem(index, col, item)
         self._rendering = False
         self.refresh_ap_records()
-        self.status.setText(f"Loaded {len(rows)} recordings from {len(self.paths)} files. Review independent Vm/LFP/ramp selections.")
+        self.refresh_movement_records()
+        self.status.setText(f"Loaded {len(rows)} recordings from {len(self.paths)} files. Review Vm/LFP/ramp/movement selections.")
 
     def clear(self):
         self.catalog_ready([])
@@ -644,20 +874,28 @@ class InfusionGroupWindow(QWidget):
         try:
             parameters = self.parameters()
             parameters.validate()
+            movement_parameters = self.movement_parameters()
+            movement_parameters.validate()
             self.update_heatmap_display()
             if not self._display_valid:
                 raise ValueError("Correct the heatmap display controls before analysis")
             rows = deepcopy(self.rows)
             for index, row in enumerate(rows):
-                for col, signal in enumerate(("vm", "lfp", "ramp")):
+                for col, signal in enumerate(("vm", "lfp", "ramp", "movement")):
                     row["include_"+signal] = self.table.item(index, col).checkState() == Qt.Checked
+                if row["include_movement"]:
+                    row["movement_reviews"] = self.settings.load_movement_reviews(row, movement_parameters)
+                    signature = review_signature(row, movement_parameters)
+                    pending = [name for name in MOVEMENT_TYPES if row["movement_reviews"].get(name, {}).get("signature") != signature]
+                    if pending:
+                        raise ValueError(f"Movement QC pending for {row['session_id']}: {', '.join(pending)}")
             validate_selection(rows)
         except ValueError as error:
             self.show_error(str(error))
             return
         self.invalidate()
         self.status.setText("Analyzing saved data; no tracking or training will run.")
-        self.task(lambda log, cancel: analyze_datasets(rows, parameters, log, cancel), self.analysis_ready)
+        self.task(lambda log, cancel: analyze_datasets(rows, parameters, log, cancel, movement_parameters), self.analysis_ready)
 
     def analysis_ready(self, result):
         self.result = result
@@ -698,7 +936,7 @@ class InfusionGroupWindow(QWidget):
             self.tabs.setCurrentIndex(list(self.pages).index(self._return_tab))
             self._return_tab = None
             return
-        for key in ("vm", "power", "variability", "ramp", "traces"):
+        for key in ("movement_results", "vm", "power", "variability", "ramp", "traces"):
             if self.selectors[key].count():
                 self.tabs.setCurrentIndex(list(self.pages).index(key))
                 break

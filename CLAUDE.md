@@ -203,6 +203,24 @@ gaps, three native piezo gaps. QC screenshots are `.validation_infusion_real`.
 Validation reused explicitly selected existing cleaned DLC; no inference,
 training, source mutation or automatic human-QC approval occurred.
 
+## Infusion group movement extension (2026-09-24)
+
+`infusion_group_movement.py` adds reviewed movement detection from the saved
+WaveSurfer-aligned cam0 metrics. The detector uses pre-infusion-referenced signed
+pupil diameter changes and saved whisker/face displacement z-scores; actual
+camera timestamps, blink flags, camera gaps and analysis_view masks guard onsets.
+The GUI edits threshold (3 z), minimum separation (1 s), quiet baseline
+(0.2 s, mean below 0.2 z), and event epoch settings (-1..+2 s, baseline
+-1..-0.5 s). Each recording and event type must be approved or rejected after
+preview; decisions are keyed by source revision and criteria in local QSettings.
+Movement selection is independent of Vm/LFP/ramp selection. PRE/POST event rates
+use valid camera seconds and mouse-weighted groups. Infusion-period events are
+reviewed/exported only. Complete event-aligned epochs use applied AP removal for
+Vm and the configured LFP filter, with unit means/SEM and individual-unit heatmaps.
+The individual QC panel order is Vm, LFP, pupil, whisker, face (Vm omitted if
+unavailable). Group exports advance to infusion_group_v6 and include movement
+decisions, event lists, epochs, rates and group traces.
+
 ## Optional ramps and infusion group analysis (2026-09-16)
 
 PRE and POST availability is independently Recorded/Not recorded in pairing.
@@ -255,7 +273,7 @@ each side. Counts/reasons are shown in the ramp tab and ramps.csv; missing ramps
 do not block Vm/LFP, and unavailable continuous signals do not discard ramps.
 Ramp units are cells split like Vm, not characterization step rheobase.
 
-The seven group tabs include SD, ramp rheobase, Vm/LFP traces and raw/AP-removed Vm. Native
+The ten group tabs include movement review/results, SD, ramp rheobase, Vm/LFP traces and raw/AP-removed Vm. Native
 traces load on demand from the unchanged source; every native sample is retained
 in previews and exports, with line-path simplification disabled. No downsampling
 or min/max envelopes. Display ranges are relative to first onset and never crop the
@@ -340,12 +358,13 @@ figures (also SD/rheobase) show paired units, means/SEM and unadjusted two-sided
 (N<2 unavailable, all-zero differences p=1). No between-condition or heatmap-pixel
 tests. Figures preview in Qt with navigation; output is a NEW
 Infusion_Group/run_NNN with selection/parameters JSON, numerical group_results.h5
-(group schema v5), recordings/ramps/units/statistics/skipped/bins CSVs and optional SVG/PNG. Figure folders use
+(group schema v6), recordings/ramps/units/statistics/skipped/bins and movement CSVs and optional SVG/PNG. Figure folders use
 Whole_cell/<region> or LFP/<region>. Completion is published last; cancellations
 leave incomplete runs rather than overwriting old ones. Parameter/selection edits
 invalidate displayed results, preventing stale exports.
 
-The group tabs are now Datasets, AP removal, Intervals, Power, SD, Ramps, Traces.
+The group tabs are now Datasets, AP removal, Movement detection QC, Individual movement QC,
+Movement groups, Intervals, Power, SD, Ramps, Traces.
 Step 2 loads Vm immediately from selected catalog rows, before analysis. Per-recording
 controls expose dV/dt threshold, onset/recovery padding, minimum separation, and
 advanced onset/peak/recovery search limits. Correct the former peak-based onset
