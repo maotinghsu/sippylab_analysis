@@ -17,6 +17,17 @@ GROUP_TRACE_HZ = 1000.
 
 
 @dataclass(frozen=True)
+class MovementGroupParameters:
+    min_events_per_unit_period: int = 5
+
+    def validate(self):
+        if (isinstance(self.min_events_per_unit_period, bool)
+                or not isinstance(self.min_events_per_unit_period, int)
+                or self.min_events_per_unit_period < 1):
+            raise ValueError("Minimum movement events must be a positive integer")
+
+
+@dataclass(frozen=True)
 class MovementParameters:
     threshold_z: float = 3.
     min_iti_s: float = 1.
@@ -234,9 +245,12 @@ def analyze_movement(session, row, parameters, group_parameters, processed, appr
                 group_trace_hz=GROUP_TRACE_HZ)
 
 
-def build_movement_groups(records):
-    """Recording means -> biological-unit means -> group mean/SEM."""
+def build_movement_groups(records, parameters=None):
+    """Pool events/exposure within biological units, then weight units equally."""
     from .infusion_group import mean_finite, paired_statistics
+    parameters = parameters or MovementGroupParameters()
+    parameters.validate()
+    minimum = parameters.min_events_per_unit_period
     grouped = defaultdict(list)
     for record in records:
         movement = record.get("movement")
@@ -254,6 +268,14 @@ def build_movement_groups(records):
     result = []
     for key, members in sorted(grouped.items()):
         signal, name, treatment, dose, region, cell_type = key
+        if signal in {"rate", "lfp"}:
+            unique = {}
+            for record in members:
+                meta = record["metadata"]
+                source = (meta["path"], meta["mouse_id"], meta["recording_date"],
+                          meta.get("source_recording_id") or meta["session_id"])
+                unique.setdefault(source, record)
+            members = list(unique.values())
         units = defaultdict(list)
         for record in members:
             meta = record["metadata"]
@@ -262,26 +284,42 @@ def build_movement_groups(records):
             units[unit].append(record)
         summaries = []
         for unit, repeats in sorted(units.items()):
-            pair, counts = [], []
+            pair, counts, eligible, durations = [], [], [], []
             for period in ("pre", "post"):
                 items = [r["movement"]["types"][name]["periods"][period] for r in repeats]
                 if signal == "rate":
-                    values = [p["rate_hz"] for p in items]
-                    counts.append(int(sum(p["count"] for p in items)))
-                    pair.append(float(np.mean([v for v in values if np.isfinite(v)])) if np.isfinite(values).any() else np.nan)
+                    included = [p for p in items if np.isfinite(p["rate_hz"]) and p["valid_duration_s"] > 0]
+                    count = int(sum(p["count"] for p in included))
+                    duration = float(sum(p["valid_duration_s"] for p in included))
+                    value = count/duration if count >= minimum and duration > 0 else np.nan
                 else:
-                    traces = [p["traces"][signal]["mean"] for p in items if signal in p["traces"]]
-                    counts.append(int(sum(p["traces"].get(signal, {}).get("count", 0) for p in items)))
-                    pair.append(mean_finite(traces) if traces else np.full_like(repeats[0]["movement"]["trace_time_s"], np.nan))
+                    arrays = [np.asarray(p["traces"][signal]["events"], float) for p in items
+                              if signal in p["traces"]]
+                    count = int(sum(len(array) for array in arrays))
+                    duration = np.nan
+                    value = (np.mean(np.concatenate(arrays), axis=0) if count >= minimum else
+                             np.full_like(repeats[0]["movement"]["trace_time_s"], np.nan))
+                pair.append(value)
+                counts.append(count)
+                eligible.append(bool(count >= minimum and (duration > 0 if signal == "rate" else True)))
+                durations.append(duration)
             summaries.append(dict(unit=list(unit), mouse_id=unit[0], recordings=len(repeats),
-                                  event_counts=counts, pre=pair[0], post=pair[1]))
+                                  event_counts=counts, eligible=eligible, valid_durations_s=durations,
+                                  pre=pair[0], post=pair[1]))
         group = dict(signal=signal, movement_type=name, treatment=treatment, dose_mg_kg=dose,
                      region=region, cell_type=cell_type, unit_type="cell" if signal == "vm" else "mouse",
-                     units=summaries, mouse_count=len({s["mouse_id"] for s in summaries}))
+                     units=summaries, mouse_count=len({s["mouse_id"] for s in summaries}),
+                     min_events_per_unit_period=minimum)
         if signal == "rate":
             group["statistics"] = paired_statistics([[u["pre"], u["post"]] for u in summaries])
+            for unit_summary in summaries:
+                unit_summary["paired_eligible"] = bool(np.isfinite([unit_summary["pre"], unit_summary["post"]]).all())
+            paired = [u for u in summaries if u["paired_eligible"]]
+            group["included_event_counts"] = [sum(u["event_counts"][i] for u in paired) for i in (0, 1)]
         else:
             group["time_s"] = members[0]["movement"]["trace_time_s"]
+            group["included_event_counts"] = [sum(u["event_counts"][i] for u in summaries if u["eligible"][i])
+                                              for i in (0, 1)]
             for period in ("pre", "post"):
                 matrix = np.asarray([u[period] for u in summaries])
                 count = np.isfinite(matrix).sum(axis=0)

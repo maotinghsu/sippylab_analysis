@@ -195,12 +195,16 @@ reader-specific fix.
   to 1 Hz, cannot be finer than native spacing, and averages absolute density.
   Label native frequency spacing separately from display-bin width, including a
   shorter final display bin. Band comparison power is independent of display bins.
-  Group schema v6 includes physical units, AP settings, detections, cut indices,
-  reviewed movement events/epochs and processing flags. General settings use setup_v3; migrate old z-score colors to
+  Group schema v7 includes physical units, AP settings, detections, cut indices,
+  reviewed movement events/epochs, movement-group minimum/counts, and processing flags. General settings use setup_v3; migrate old z-score colors to
   automatic PSD limits while retaining valid parameters/time/bins. Per-recording AP
   overrides use a separate hashed source-revision identity in ap_recordings_v1.
   Group tab order: Datasets, AP removal, Movement detection QC, Individual movement QC,
   Movement groups, Intervals, Power, SD, Ramps, Traces.
+  Detection QC shows only the selected event type. Movement, Vm, Power and Ramps
+  separate Group and Individual result previews; the Movement Individual view
+  has recording summaries and an event browser. SD and Traces retain their
+  existing single-level previews.
   AP review works before analysis; controls include threshold, padding, separation
   and advanced onset/peak/recovery limits. Find onset before the detected upstroke,
   recovery after the peak; deduplicate peaks/merge cuts. Missing interpolation
@@ -214,8 +218,13 @@ reader-specific fix.
   bridge camera gaps, eye closures, or excluded periods. Editable threshold,
   quiet baseline, separation and epoch settings live in MovementParameters.
   Require per-recording/per-type QC approval tied to source revision and criteria;
-  rejected types contribute no movement results. PRE/POST event rates divide by
-  valid camera seconds and average repeated recordings within mice. Infusion-period
+  rejected types contribute no movement results. MovementGroupParameters sets a
+  separate, default five-event minimum per cell/mouse and PRE/POST period for
+  rates and Vm/LFP traces; changing it never invalidates detection approvals.
+  Pool eligible events and valid camera seconds across repeated recordings within
+  biological units before averaging units equally. Count a shared camera/LFP
+  source once across cell rows, while retaining distinct Vm cells. Export per-unit eligibility
+  and title each average with PRE/POST included-event totals. Infusion-period
   events remain visible/exported but do not enter PRE/POST summaries. Event-aligned
   analysis uses complete native Vm/LFP epochs, AP-removed Vm/processed LFP, and
   each event's -1..-0.5 s baseline by default; group traces use an explicit 1 kHz

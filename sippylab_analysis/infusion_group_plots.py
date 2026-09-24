@@ -86,6 +86,20 @@ def figure_choices(result):
             choices.append(dict(tab="power", kind=kind, index=index, title=title + " | " + label))
     for index, record in enumerate(result["records"]):
         meta = record["metadata"]
+        movement = record.get("movement")
+        if movement:
+            for name, info in movement["types"].items():
+                if info["review"] != "approved":
+                    continue
+                label = f"{meta['mouse_id']} / {meta['session_id']} | {name.replace('_', ' ').title()}"
+                choices.append(dict(tab="movement_results", kind="movement_individual_rate",
+                                    index=index, movement_type=name, signal="rate",
+                                    title=label+" | Recording PRE/POST event rate"))
+                for signal in ("vm", "lfp"):
+                    if any(signal in period["traces"] for period in info["periods"].values()):
+                        choices.append(dict(tab="movement_results", kind="movement_individual_trace",
+                                            index=index, movement_type=name, signal=signal,
+                                            title=label+f" | Recording {signal.upper()} event average"))
         for signal in record["signals"]:
             choices.append(dict(tab="power", kind="individual", index=index, signal=signal,
                 title=f"{meta['mouse_id']} / {meta['session_id']} | {signal.upper()} | Individual heatmap"))
@@ -117,44 +131,49 @@ def figure_choices(result):
                  f"{group['dose_mg_kg']} mg/kg")
         if group["signal"] == "rate":
             choices.append(dict(tab="movement_results", kind="movement_rate", index=index,
+                                movement_type=group["movement_type"],
                                 title=title+" | PRE/POST event rate"))
         else:
             title += f" | {group['signal'].upper()} {group['region']}"
             if group["cell_type"]:
                 title += f" {group['cell_type']}"
             choices.append(dict(tab="movement_results", kind="movement_trace", index=index,
+                                movement_type=group["movement_type"],
                                 title=title+" | Event-aligned mean ± SEM"))
             choices.append(dict(tab="movement_results", kind="movement_heatmap", index=index,
+                                movement_type=group["movement_type"],
                                 title=title+" | Individual-unit heatmap"))
     return choices
 
 
+def choice_level(choice):
+    """Preview location; descriptors remain shared with batch figure export."""
+    return ("individual" if choice["kind"] in {"individual", "individual_bins", "trace", "ramp_trace",
+                                                  "movement_individual_rate", "movement_individual_trace"}
+            else "group")
+
+
 def movement_review_figure(data, selected=None):
-    fig = Figure(figsize=(12, 8), constrained_layout=True)
-    axes = fig.subplots(3, 1, sharex=True)
-    panels = (("pupil_dilation", "Pupil signed Δdiameter (z)"),
-              ("whisker", "Whisker displacement (z)"), ("face", "Face displacement (z)"))
+    selected = selected or "pupil_dilation"
+    labels = {"pupil_dilation": "Pupil dilation, signed Δdiameter (z)",
+              "pupil_constriction": "Pupil constriction, signed Δdiameter (z)",
+              "whisker": "Whisker displacement (z)", "face": "Face displacement (z)"}
+    if selected not in labels:
+        raise ValueError(f"Unknown movement type: {selected}")
+    fig = Figure(figsize=(12, 5), constrained_layout=True)
+    ax = fig.subplots()
     times = data["time_s"]
-    for ax, (name, label) in zip(axes, panels):
-        values = data["signals"][name]
-        ax.plot(times, values, color="black", linewidth=.8)
-        threshold = data["criteria"]["threshold_z"]
-        ax.axhline(threshold, color="red", linestyle=":", linewidth=.7)
-        if name == "pupil_dilation":
-            ax.axhline(-threshold, color="royalblue", linestyle=":", linewidth=.7)
-        names = ("pupil_dilation", "pupil_constriction") if name == "pupil_dilation" else (name,)
-        for kind in names:
-            indices = data["onsets"][kind]
-            y = values[indices] if kind != "pupil_constriction" else data["signals"][kind][indices]*-1
-            ax.scatter(times[indices], y, s=20 if selected == kind else 10,
-                       color="red" if kind == "pupil_dilation" else "royalblue" if kind == "pupil_constriction" else "darkorange",
-                       label=f"{kind.replace('_', ' ')} ({len(indices)})", zorder=3)
-        for start, stop in data["infusion_intervals_s"]:
-            ax.axvspan(start, stop, color="grey", alpha=.15)
-        ax.set_ylabel(label)
-        ax.legend(fontsize="small", loc="upper right")
-    axes[-1].set_xlabel("WaveSurfer seconds")
-    fig.suptitle("Movement detection QC | markers are candidate onsets")
+    values = data["signals"][selected]
+    indices = data["onsets"][selected]
+    ax.plot(times, values, color="black", linewidth=.8)
+    ax.axhline(data["criteria"]["threshold_z"], color="red", linestyle=":", linewidth=.7)
+    ax.scatter(times[indices], values[indices], s=20, color="darkorange",
+               label=f"Candidate onsets ({len(indices)})", zorder=3)
+    for start, stop in data["infusion_intervals_s"]:
+        ax.axvspan(start, stop, color="grey", alpha=.15)
+    ax.set(xlabel="WaveSurfer seconds", ylabel=labels[selected])
+    ax.legend(fontsize="small", loc="upper right")
+    fig.suptitle(f"Movement detection QC | {selected.replace('_', ' ').title()} | {len(indices)} candidates")
     return fig
 
 
@@ -185,14 +204,21 @@ def movement_detail_figure(data, title):
 
 def movement_group_figure(group, kind, title):
     fig = Figure(figsize=(10, 6), constrained_layout=True)
+    pre_events, post_events = group.get("included_event_counts", (0, 0))
+    count_title = f"{title} | included events PRE={pre_events}, POST={post_events}"
     if kind == "movement_rate":
         ax = fig.subplots()
         for unit in group["units"]:
-            ax.plot([0, 1], [unit["pre"], unit["post"]], color=".75", marker="o", linewidth=.7)
+            if np.isfinite([unit["pre"], unit["post"]]).all():
+                ax.plot([0, 1], [unit["pre"], unit["post"]], color=".75", marker="o", linewidth=.7)
         stats = group["statistics"]
-        ax.errorbar([0, 1], stats["mean"], yerr=stats["sem"], color="black", marker="o", linewidth=2)
+        if stats["n"]:
+            ax.errorbar([0, 1], stats["mean"], yerr=stats["sem"], color="black", marker="o", linewidth=2)
+        else:
+            ax.text(.5, .5, f"No paired mice meet the {group['min_events_per_unit_period']}-event minimum",
+                    ha="center", va="center", transform=ax.transAxes)
         ax.set(xticks=[0, 1], xticklabels=["PRE", "POST"], ylabel="Events / valid camera second",
-               title=f"{title} | paired mice n={stats['n']}, p={stats['p_value']:.3g}")
+               title=f"{count_title} | paired mice n={stats['n']}, p={stats['p_value']:.3g}")
     elif kind == "movement_trace":
         ax = fig.subplots()
         for period, color in (("pre", "black"), ("post", "red")):
@@ -200,18 +226,71 @@ def movement_group_figure(group, kind, title):
             ax.plot(group["time_s"], mean, color=color, label=f"{period.upper()} (max n={np.max(group[period+'_n'])})")
             ax.fill_between(group["time_s"], mean-sem, mean+sem, color=color, alpha=.2)
         ax.axvline(0, color="orange", linestyle="--")
-        ax.set(xlabel="Seconds from movement onset", ylabel="ΔVm (mV)" if group["signal"] == "vm" else "ΔLFP (µV)", title=title)
+        if not pre_events and not post_events:
+            ax.text(.5, .5, f"No units meet the {group['min_events_per_unit_period']}-event minimum",
+                    ha="center", va="center", transform=ax.transAxes)
+        ax.set(xlabel="Seconds from movement onset", ylabel="ΔVm (mV)" if group["signal"] == "vm" else "ΔLFP (µV)", title=count_title)
         ax.legend()
     else:
         axes = fig.subplots(2, 1, sharex=True)
         for ax, period in zip(axes, ("pre", "post")):
             matrix = np.asarray([unit[period] for unit in group["units"]], float)
-            ax.imshow(matrix, aspect="auto", interpolation="none", origin="lower",
-                      extent=[group["time_s"][0], group["time_s"][-1], 0, len(matrix)], cmap="coolwarm")
+            if np.isfinite(matrix).any():
+                ax.imshow(matrix, aspect="auto", interpolation="none", origin="lower",
+                          extent=[group["time_s"][0], group["time_s"][-1], 0, len(matrix)], cmap="coolwarm")
+            else:
+                ax.text(.5, .5, f"No units meet the {group['min_events_per_unit_period']}-event minimum",
+                        ha="center", va="center", transform=ax.transAxes)
             ax.axvline(0, color="black", linestyle="--")
             ax.set_ylabel(f"{period.upper()} units")
         axes[-1].set_xlabel("Seconds from movement onset")
-        fig.suptitle(title)
+        fig.suptitle(count_title)
+    return fig
+
+
+def movement_individual_figure(result, choice):
+    record = result["records"][choice["index"]]
+    name, signal = choice["movement_type"], choice["signal"]
+    periods = record["movement"]["types"][name]["periods"]
+    counts = [periods[p]["count"] if signal == "rate" else
+              periods[p]["traces"].get(signal, {}).get("count", 0) for p in ("pre", "post")]
+    minimum = result.get("movement_group_parameters", {}).get("min_events_per_unit_period", 5)
+    group = next((g for g in result.get("movement_groups", []) if g["signal"] == signal
+                  and g["movement_type"] == name
+                  and g["treatment"] == record["metadata"]["treatment"]
+                  and g["dose_mg_kg"] == record["metadata"]["dose_mg_kg"]
+                  and (signal == "rate" or g["region"] == record["metadata"][signal+"_region"])
+                  and (signal != "vm" or g["cell_type"] == record["metadata"]["cell_type"])), None)
+    unit = None
+    if group:
+        meta = record["metadata"]
+        key = ([meta["mouse_id"], meta["recording_date"], meta["raw_cell_id"]]
+               if signal == "vm" else [meta["mouse_id"]])
+        unit = next((u for u in group["units"] if u["unit"] == key), None)
+    status = (f"unit eligible PRE={'yes' if unit and unit['eligible'][0] else 'no'}, "
+              f"POST={'yes' if unit and unit['eligible'][1] else 'no'}; minimum {minimum}")
+    if signal == "rate":
+        status += f"; paired={'yes' if unit and unit.get('paired_eligible') else 'no'}"
+    title = f"{choice['title']} | recording events PRE={counts[0]}, POST={counts[1]} | {status}"
+    fig = Figure(figsize=(10, 6), constrained_layout=True)
+    ax = fig.subplots()
+    if signal == "rate":
+        values = [periods[p]["rate_hz"] for p in ("pre", "post")]
+        ax.plot([0, 1], values, "o-", color="black")
+        ax.set(xticks=[0, 1], xticklabels=["PRE", "POST"], ylabel="Events / valid camera second")
+    else:
+        time = record["movement"]["trace_time_s"]
+        shown = 0
+        for period, color in (("pre", "black"), ("post", "red")):
+            trace = periods[period]["traces"].get(signal)
+            if trace:
+                ax.plot(time, trace["mean"], color=color, label=f"{period.upper()} ({trace['count']} events)")
+                shown += 1
+        ax.axvline(0, color="orange", linestyle="--")
+        ax.set(xlabel="Seconds from movement onset", ylabel="ΔVm (mV)" if signal == "vm" else "ΔLFP (µV)")
+        if shown:
+            ax.legend()
+    ax.set_title(title)
     return fig
 
 
@@ -399,8 +478,11 @@ def method_caption(result, choice):
     p = GroupParameters(**result["parameters"])
     if choice["kind"].startswith("movement_"):
         m = MovementParameters(**result.get("movement_parameters", {}))
+        minimum = result.get("movement_group_parameters", {}).get("min_events_per_unit_period", 5)
         return (f"Reviewed onsets; threshold {m.threshold_z:g} z, quiet baseline {m.baseline_s:g} s; "
-                "recordings averaged within biological units")
+                f"group minimum {minimum} events per unit/period; " +
+                ("individual recording preview" if choice_level(choice) == "individual" else
+                 "events/exposure pooled within biological units; units weighted equally"))
     if choice["kind"] == "ramp_trace":
         return "Saved reviewed ramp sweeps; every native sample; thresholds are not recalculated"
     if choice["kind"] == "rheobase":
@@ -467,6 +549,8 @@ def make_figure(result, choice, trace_data=None):
 
 
 def _make_figure(result, choice, trace_data=None):
+    if choice["kind"] in {"movement_individual_rate", "movement_individual_trace"}:
+        return movement_individual_figure(result, choice)
     if choice["kind"].startswith("movement_"):
         return movement_group_figure(result["movement_groups"][choice["index"]], choice["kind"], choice["title"])
     if choice["kind"] == "ramp_trace":
@@ -645,22 +729,33 @@ def export_movement_tables(result):
                 if group["signal"] == "rate":
                     units.append(dict(identity, unit=json.dumps(unit["unit"]), mouse_id=unit["mouse_id"],
                                       period=period, event_count=unit["event_counts"][0 if period == "pre" else 1],
-                                      rate_hz=unit[period]))
+                                      eligible=unit["eligible"][0 if period == "pre" else 1],
+                                      paired_eligible=unit["paired_eligible"],
+                                      valid_duration_s=unit["valid_durations_s"][0 if period == "pre" else 1],
+                                      min_events_per_unit_period=group["min_events_per_unit_period"], rate_hz=unit[period]))
                 else:
                     for time, value in zip(group["time_s"], unit[period]):
                         units.append(dict(identity, unit=json.dumps(unit["unit"]), mouse_id=unit["mouse_id"],
-                                          period=period, time_s=time, mean=value))
+                                          period=period, time_s=time, mean=value,
+                                          event_count=unit["event_counts"][0 if period == "pre" else 1],
+                                          eligible=unit["eligible"][0 if period == "pre" else 1],
+                                          min_events_per_unit_period=group["min_events_per_unit_period"]))
         if group["signal"] == "rate":
             stats = group["statistics"]
             groups.append(dict(identity, n=stats["n"], pre_mean=stats["mean"][0], post_mean=stats["mean"][1],
                                pre_sem=stats["sem"][0], post_sem=stats["sem"][1],
+                               pre_included_events=group["included_event_counts"][0],
+                               post_included_events=group["included_event_counts"][1],
+                               min_events_per_unit_period=group["min_events_per_unit_period"],
                                delta_mean=stats["delta_mean"], p_value=stats["p_value"],
                                test=stats["test"], test_status=stats["test_status"]))
         else:
             for period in ("pre", "post"):
                 for i, time in enumerate(group["time_s"]):
                     groups.append(dict(identity, period=period, time_s=time, mean=group[period+"_mean"][i],
-                                       sem=group[period+"_sem"][i], n=group[period+"_n"][i]))
+                                       sem=group[period+"_sem"][i], n=group[period+"_n"][i],
+                                       included_events=group["included_event_counts"][0 if period == "pre" else 1],
+                                       min_events_per_unit_period=group["min_events_per_unit_period"]))
     return dict(movement_events=events, movement_reviews=reviews, movement_recordings=recordings,
                 movement_units=units, movement_groups=groups)
 
@@ -710,7 +805,7 @@ def save_group_results(result, output_root, save_figures=True, cancel=lambda: Fa
     atomic_json(folder / "selection.json", result["selection"])
     atomic_json(folder / "display_settings.json", result["display_settings"])
     with h5py.File(folder / "group_results.h5", "x") as handle:
-        handle.attrs["schema_version"] = "infusion_group_v6"
+        handle.attrs["schema_version"] = "infusion_group_v7"
         for key, value in result.items():
             check_cancel(cancel)
             _write_node(handle, key, value)
@@ -731,18 +826,25 @@ def save_group_results(result, output_root, save_figures=True, cancel=lambda: Fa
             elif choice["kind"] == "ramp_trace":
                 trace_data = load_ramp_preview(result["records"][choice["index"]]["metadata"], cancel)
             fig = make_figure(result, choice, trace_data)
-            if choice["kind"].startswith("movement_"):
+            if choice["kind"].startswith("movement_individual_"):
+                record = result["records"][choice["index"]]
+                signal = choice["signal"]
+                region = record["metadata"].get(signal+"_region", "") if signal != "rate" else "behavior"
+                figure_folder = (folder / "Movement" / safe_component(choice["movement_type"], "Movement type") /
+                                 "Individual" / safe_component(region or "behavior", "Brain region"))
+            elif choice["kind"].startswith("movement_"):
                 group = result["movement_groups"][choice["index"]]
                 signal, region = group["signal"], group["region"] or "behavior"
+                figure_folder = (folder / "Movement" / safe_component(group["movement_type"], "Movement type") /
+                                 "Group" / safe_component(region, "Brain region"))
             elif choice["kind"] in {"individual", "individual_bins", "trace", "ramp_trace"}:
                 signal = choice["signal"]
                 region = result["records"][choice["index"]]["metadata"][signal+"_region"]
+                figure_folder = folder / ("LFP" if signal == "lfp" else "Whole_cell") / safe_component(region, "Brain region")
             else:
                 group = result["groups"][choice["index"]]
                 signal, region = group["signal"], group["region"]
-            figure_folder = (folder / "Movement" / safe_component(group["movement_type"], "Movement type") /
-                             safe_component(region, "Brain region") if choice["kind"].startswith("movement_") else
-                             folder / ("LFP" if signal == "lfp" else "Whole_cell") / safe_component(region, "Brain region"))
+                figure_folder = folder / ("LFP" if signal == "lfp" else "Whole_cell") / safe_component(region, "Brain region")
             figure_folder.mkdir(parents=True, exist_ok=True)
             save_figure_multi(fig, str(figure_folder), f"Fig{index+1:03d}_{choice['kind']}")
             fig.clear()
@@ -754,5 +856,5 @@ def save_group_results(result, output_root, save_figures=True, cancel=lambda: Fa
                         save_figure_multi(fig, str(figure_folder), f"Fig{index+1:03d}_ramp_{period}_{sweep_index+1:03d}")
                         fig.clear()
     check_cancel(cancel)
-    atomic_json(folder / "complete.json", dict(schema="infusion_group_v6", dataset="group_results.h5"))
+    atomic_json(folder / "complete.json", dict(schema="infusion_group_v7", dataset="group_results.h5"))
     return folder

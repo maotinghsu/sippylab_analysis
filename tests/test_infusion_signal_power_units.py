@@ -83,7 +83,7 @@ def test_exports_physical_signal_units_without_zscores(tmp_path):
     assert all(r["metric"] != "power_zscore" for r in tables["bins_groups"])
     folder = save_group_results(result, tmp_path, save_figures=False)
     with h5py.File(folder/"group_results.h5") as handle:
-        assert handle.attrs["schema_version"] == "infusion_group_v6"
+        assert handle.attrs["schema_version"] == "infusion_group_v7"
         maps = _read_node(handle["heatmaps"])["recordings"]["0"]
         assert maps["vm"]["units"] == "mV²/Hz" and maps["vm"]["normalization"] == "none"
         assert maps["lfp"]["units"] == "µV²/Hz" and maps["lfp"]["normalization"] == "none"

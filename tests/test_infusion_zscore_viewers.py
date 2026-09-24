@@ -176,14 +176,14 @@ def test_gui_native_ramp_and_ap_load(app, saved_dataset, monkeypatch):
         window.analyze()
         wait_until(app, lambda: window.worker is None)
         assert not errors and window.tabs.count() == 10
-        selector = window.selectors["ramp"]
+        selector = window.individual_selectors["ramp"]
         selector.setCurrentIndex(next(i for i in range(selector.count()) if selector.itemData(i)["kind"] == "ramp_trace"))
         window.load_ramps()
         wait_until(app, lambda: window.worker is None)
         assert not errors and window.ramp_sweep.count() > 0
-        assert len(window.figures["ramp"].axes) == 2
+        assert len(window.figures["ramp_individual"].axes) == 2
         window.ramp_period.setCurrentIndex(1)
-        assert len(window.figures["ramp"].axes) == 2
+        assert len(window.figures["ramp_individual"].axes) == 2
         window.load_trace(tab="ap_traces")
         wait_until(app, lambda: window.worker is None)
         assert not errors and len(window.figures["ap_traces"].axes) == 2

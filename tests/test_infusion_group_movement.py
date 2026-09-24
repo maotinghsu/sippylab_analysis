@@ -18,7 +18,7 @@ from sippylab_analysis.infusion_group_plots import (figure_choices, make_figure,
 from sippylab_analysis.infusion_group_settings import GroupSettings
 from sippylab_analysis.infusion_group_traces import lfp_preview
 from sippylab_analysis.infusion_group_movement import (
-    MOVEMENT_TYPES, MovementParameters, analyze_movement, build_movement_groups,
+    MOVEMENT_TYPES, MovementParameters, MovementGroupParameters, analyze_movement, build_movement_groups,
     detect_recording, review_signature)
 
 
@@ -103,15 +103,47 @@ class InfusionMovementTests(unittest.TestCase):
         first = dict(metadata=row, movement=movement)
         second = deepcopy(first)
         second["metadata"] = source_row(session_id="R2")
-        second["movement"]["types"]["whisker"]["periods"]["pre"]["rate_hz"] = .06
+        second_pre = second["movement"]["types"]["whisker"]["periods"]["pre"]
+        second_pre.update(count=2, valid_duration_s=25., rate_hz=.08)
         third = deepcopy(first)
         third["metadata"] = source_row(mouse="M2")
-        third["movement"]["types"]["whisker"]["periods"]["pre"]["rate_hz"] = .10
-        groups = build_movement_groups([first, second, third])
+        duplicate_cell = deepcopy(first)
+        duplicate_cell["metadata"] = dict(source_row(), raw_cell_id="5")
+        groups = build_movement_groups([first, second, third, duplicate_cell], MovementGroupParameters(2))
         rate = next(g for g in groups if g["signal"] == "rate" and g["movement_type"] == "whisker")
         self.assertEqual(len(rate["units"]), 2)
         self.assertAlmostEqual(rate["units"][0]["pre"], .04)
-        self.assertAlmostEqual(rate["statistics"]["mean"][0], .07)
+        self.assertTrue(np.isnan(rate["units"][1]["pre"]))
+        self.assertEqual(rate["included_event_counts"], [3, 2])
+        self.assertEqual(rate["statistics"]["n"], 1)
+        lone = next(g for g in build_movement_groups([first], MovementGroupParameters(2))
+                    if g["signal"] == "rate" and g["movement_type"] == "whisker")
+        self.assertEqual(lone["included_event_counts"], [0, 0])
+
+    def test_trace_minimum_pools_events_within_cell_before_equal_unit_average(self):
+        session, row, criteria = synthetic_session(), source_row(), MovementParameters()
+        approvals = {name: dict(status="approved", signature=review_signature(row, criteria)) for name in MOVEMENT_TYPES}
+        movement = analyze_movement(session, row, criteria,
+            GroupParameters(pre_start_s=-50, post_end_s=50, lfp_filter_enabled=False),
+            {"vm": session["wavesurfer"]["vm_mV"], "lfp": session["wavesurfer"]["lfp_uV"]}, approvals)
+        first = dict(metadata=row, movement=movement)
+        second = deepcopy(first)
+        second["metadata"] = source_row(session_id="R2")
+        second_event = second["movement"]["types"]["whisker"]["periods"]["pre"]["traces"]["vm"]["events"]
+        second_event += 2.
+        duplicate_cell = deepcopy(first)
+        duplicate_cell["metadata"] = dict(source_row(), raw_cell_id="5")
+        groups = build_movement_groups([first, second, duplicate_cell], MovementGroupParameters(2))
+        vm = next(g for g in groups if g["signal"] == "vm" and g["movement_type"] == "whisker")
+        lfp = next(g for g in groups if g["signal"] == "lfp" and g["movement_type"] == "whisker")
+        original = first["movement"]["types"]["whisker"]["periods"]["pre"]["traces"]["vm"]["events"][0]
+        np.testing.assert_allclose(vm["units"][0]["pre"], original+1.)
+        self.assertEqual(vm["included_event_counts"], [2, 2])
+        self.assertEqual(lfp["included_event_counts"], [2, 2])
+        stricter = next(g for g in build_movement_groups([first, second], MovementGroupParameters(3))
+                        if g["signal"] == "vm" and g["movement_type"] == "whisker")
+        self.assertEqual(stricter["included_event_counts"], [0, 0])
+        self.assertFalse(stricter["units"][0]["eligible"][0])
 
     def test_group_analysis_figures_and_versioned_export(self):
         row, criteria = source_row(), MovementParameters()
@@ -121,20 +153,27 @@ class InfusionMovementTests(unittest.TestCase):
         group_parameters = GroupParameters(pre_start_s=-50, post_end_s=50, lfp_filter_enabled=False)
         record = analyze_recording(synthetic_session(), row, group_parameters,
                                    movement_parameters=criteria)
+        group_criteria = MovementGroupParameters(1)
         result = dict(parameters=asdict(group_parameters), movement_parameters=asdict(criteria),
+                      movement_group_parameters=asdict(group_criteria),
                       selection=[row], records=[record], skipped=[],
-                      groups=build_groups([record]), movement_groups=build_movement_groups([record]))
+                      groups=build_groups([record]), movement_groups=build_movement_groups([record], group_criteria))
         movement_choices = [choice for choice in figure_choices(result) if choice["tab"] == "movement_results"]
         self.assertTrue(any(choice["kind"] == "movement_rate" for choice in movement_choices))
         self.assertTrue(any(choice["kind"] == "movement_heatmap" for choice in movement_choices))
+        self.assertTrue(any(choice["kind"] == "movement_individual_rate" for choice in movement_choices))
         for choice in movement_choices:
             fig = make_figure(result, choice)
             self.assertTrue(fig.axes)
+            if choice["kind"] in {"movement_rate", "movement_trace", "movement_individual_rate",
+                                  "movement_individual_trace"}:
+                self.assertIn("PRE=", fig.axes[0].get_title())
+                self.assertIn("POST=", fig.axes[0].get_title())
             fig.clear()
         with TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as temp:
             folder = save_group_results(result, temp, save_figures=False)
             with h5py.File(folder / "group_results.h5", "r") as handle:
-                self.assertEqual(handle.attrs["schema_version"], "infusion_group_v6")
+                self.assertEqual(handle.attrs["schema_version"], "infusion_group_v7")
                 self.assertIn("movement", handle["records"]["item_000000"])
             self.assertTrue((folder / "movement_events.csv").is_file())
             self.assertTrue((folder / "movement_groups.csv").is_file())
@@ -151,14 +190,22 @@ class InfusionMovementTests(unittest.TestCase):
             settings = GroupSettings(QSettings(str(Path(temp) / "movement.ini"), QSettings.IniFormat))
             settings.save_movement(criteria)
             self.assertEqual(settings.load_movement()["threshold_z"], 3.)
+            self.assertEqual(settings.load_movement_group().min_events_per_unit_period, 5)
+            settings.save_movement_group(MovementGroupParameters(7))
+            self.assertEqual(settings.load_movement_group().min_events_per_unit_period, 7)
             settings.save_movement_review(row, criteria, "whisker", "approved")
             self.assertEqual(settings.load_movement_reviews(row, criteria)["whisker"]["status"], "approved")
             self.assertEqual(settings.load_movement_reviews(row, replace(criteria, threshold_z=4)), {})
             self.assertEqual(settings.load_movement_reviews(dict(row, file_mtime_ns=457), criteria), {})
         detection = detect_recording(session, criteria)
         review_figure = movement_review_figure(detection, "pupil_dilation")
-        self.assertEqual(len(review_figure.axes), 3)
+        self.assertEqual(len(review_figure.axes), 1)
+        self.assertIn("Pupil Dilation", review_figure._suptitle.get_text())
         review_figure.clear()
+        constriction = movement_review_figure(detection, "pupil_constriction")
+        self.assertEqual(len(constriction.axes), 1)
+        self.assertGreater(constriction.axes[0].lines[0].get_ydata()[2400], 0)
+        constriction.clear()
         when = 20.
         visible = (detection["time_s"] >= when-1) & (detection["time_s"] <= when+2)
         detail = dict(time_s=detection["time_s"][visible]-when,

@@ -21,7 +21,7 @@ from .infusion_group_traces import finite_runs, filter_lfp, check_source, sample
 from .infusion_trimming import analysis_view
 from .video_storage import check_cancel
 from .infusion_group_spectral import add_normalization
-from .infusion_group_movement import (MOVEMENT_TYPES, MovementParameters,
+from .infusion_group_movement import (MOVEMENT_TYPES, MovementParameters, MovementGroupParameters,
     analyze_movement, build_movement_groups, review_signature)
 
 
@@ -681,11 +681,13 @@ def build_ramp_groups(records):
 
 
 def analyze_datasets(rows, parameters=None, log=lambda message: None, cancel=lambda: False,
-                     movement_parameters=None):
+                     movement_parameters=None, movement_group_parameters=None):
     parameters = parameters or GroupParameters()
     parameters.validate()
     movement_parameters = movement_parameters or MovementParameters()
     movement_parameters.validate()
+    movement_group_parameters = movement_group_parameters or MovementGroupParameters()
+    movement_group_parameters.validate()
     selected = validate_selection(rows)
     for row in selected:
         if row.get("include_movement"):
@@ -734,9 +736,10 @@ def analyze_datasets(rows, parameters=None, log=lambda message: None, cancel=lam
         del dataset
     check_cancel(cancel)
     return dict(parameters=asdict(parameters), movement_parameters=asdict(movement_parameters),
+                movement_group_parameters=asdict(movement_group_parameters),
                 selection=rows, records=records, skipped=skipped,
                 groups=build_groups(records)+build_ramp_groups(records),
-                movement_groups=build_movement_groups(records),
+                movement_groups=build_movement_groups(records, movement_group_parameters),
                 methods=dict(sd="Within-window population SD, ddof=0; paired repeats averaged within biological units",
                     movement="Reviewed pre-infusion-reference onset z-score; valid-camera-time event rates; complete, baseline-subtracted event-aligned epochs",
                     power_normalization="Absolute PSD and PRE/POST power in mV²/Hz, mV² (Vm) and µV²/Hz, µV² (LFP); interval power subtracts each recording PRE mean before unit averaging.",

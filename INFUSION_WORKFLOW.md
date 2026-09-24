@@ -197,17 +197,25 @@ intermediates, not videos, raw acquisitions, characterization files or DLC.
    Missing two-sided anchors leave NaNs; search-limit and anchor failures are flagged.
    LFP-only rows skip this step; LFP is never AP-cleaned.
    **Movement detection QC:** select a movement recording, edit the z threshold,
-   minimum separation, quiet baseline and event-epoch settings, then preview the
-   pupil dilation/constriction, whisker and face markers. Approve or reject each
+   minimum separation, quiet baseline and event-epoch settings, then preview only
+   the selected pupil dilation/constriction, whisker or face trace and markers. Approve or reject each
    type separately. Decisions persist for the saved source revision and criteria;
    a changed source or criterion requires another review. Individual movement QC
    navigates detected events with Vm, LFP, pupil, whisker and face from top to bottom.
    Approval saves the QC decision but does not calculate groups. After all four
    types are approved or rejected for each selected movement recording, click
    **Analyze selected recordings** on Datasets or Movement groups. Then choose a
-   result from the Movement groups dropdown. The tab previews PRE/POST
-   mouse-weighted event rates and cell-weighted Vm or mouse-weighted LFP
-   event-aligned traces/heatmaps.
+   result from the Movement groups **Group** or **Individual** sub-tab. Group
+   previews show PRE/POST mouse-weighted event rates and cell-weighted Vm or
+   mouse-weighted LFP event-aligned traces/heatmaps. Individual previews show
+   recording rates, recording event-aligned averages and a separate event browser.
+   The editable minimum defaults to 5 events per cell/mouse and period, applies
+   to rates and traces, and does not invalidate detection approvals. Repeated
+   recordings pool events and valid camera time within biological units; titles
+   report included PRE and POST event totals. A shared camera/LFP source counts
+   once across cell rows. Vm, Power and Ramps also separate
+   existing Group and Individual result lists; SD remains group-only and Traces
+   remains individual-only.
 3. **Vm / interval summaries:** select a treatment/dose/Whole-cell-region/cell-type result.
    Review paired cell means, means/SEM and POST−PRE change. Complete recording
    pairs are averaged equally within each mouse/date/raw-cell before group
@@ -349,7 +357,7 @@ Saved output:
 ```text
 Infusion_Group/run_NNN/
   parameters.json, selection.json, display_settings.json
-  group_results.h5             # infusion_group_v6; movement QC/events/epochs plus physical power and AP provenance
+  group_results.h5             # infusion_group_v7; movement QC/events/epochs plus group minimum and included counts
   recordings.csv              # bounds, means, SD, coverage, power, processing, reasons
   ramps.csv                   # reviewed means, accepted/expected counts, eligibility
   units.csv, statistics.csv, skipped.csv
@@ -390,7 +398,8 @@ groups[]/
 records[]/movement/
   approvals, events (including infusion-period detections), types/{event_type}/periods/{pre,post}/
   count, valid_duration_s, coverage, rate_hz, traces/{vm,lfp}/events, mean
-movement_groups[]/                              # mouse-weighted rates; cell Vm/mouse LFP traces
+movement_group_parameters/min_events_per_unit_period
+movement_groups[]/                              # pooled-within-unit rates/traces, eligibility and included PRE/POST events
 heatmaps/{recordings,groups}/                   # exact exported display grids
   frequency_edges_hz, frequency_hz, time_s, psd
   native_frequency_spacing_hz, frequency_bin_hz, frequency_bin_widths_hz

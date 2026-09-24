@@ -5,7 +5,8 @@ from PyQt5.QtCore import QSettings
 from .infusion_group import GroupParameters
 from .infusion_group_plots import HeatmapDisplay
 from .infusion_group_ap import APRemovalParameters, recording_key
-from .infusion_group_movement import MovementParameters, review_signature, MOVEMENT_TYPES
+from .infusion_group_movement import (MovementParameters, MovementGroupParameters,
+    review_signature, MOVEMENT_TYPES)
 
 
 class GroupSettings:
@@ -70,6 +71,7 @@ class GroupSettings:
         self.store.remove("setup_v2")
         self.store.remove("setup_v3")
         self.store.remove("movement_parameters_v1")
+        self.store.remove("movement_group_parameters_v1")
         self.store.sync()
 
     def load_ap(self, row):
@@ -102,6 +104,20 @@ class GroupSettings:
     def save_movement(self, parameters):
         parameters.validate()
         self.store.setValue("movement_parameters_v1", json.dumps(asdict(parameters)))
+        self.store.sync()
+
+    def load_movement_group(self):
+        try:
+            saved = json.loads(self.store.value("movement_group_parameters_v1", "{}"))
+            parameters = MovementGroupParameters(**saved)
+            parameters.validate()
+            return parameters
+        except (TypeError, ValueError):
+            return MovementGroupParameters()
+
+    def save_movement_group(self, parameters):
+        parameters.validate()
+        self.store.setValue("movement_group_parameters_v1", json.dumps(asdict(parameters)))
         self.store.sync()
 
     def load_movement_reviews(self, row, parameters):

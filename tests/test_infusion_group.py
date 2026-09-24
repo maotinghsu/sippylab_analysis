@@ -331,7 +331,7 @@ def test_figures_and_versioned_export(tmp_path):
     assert (first / "complete.json").is_file()
     assert len(pd.read_csv(first / "recordings.csv")) == 2
     with h5py.File(first / "group_results.h5", "r") as handle:
-        assert handle.attrs["schema_version"] == "infusion_group_v6"
+        assert handle.attrs["schema_version"] == "infusion_group_v7"
     with pytest.raises(InterruptedError):
         save_group_results(result, tmp_path, cancel=lambda: True)
     assert not (first.parent / "run_003" / "complete.json").exists()
@@ -346,9 +346,12 @@ def test_group_gui_select_preview_and_invalidate(app, saved_dataset):
         assert window.tabs.count() == 10 and window.table.rowCount() == 1
         window.analysis_ready(synthetic_result())
         app.processEvents()
-        assert window.selectors["vm"].count() == 11
-        assert window.selectors["power"].count() == 8
-        assert set(window.figures) == {"vm", "power", "variability", "traces", "ramp"}
+        assert window.selectors["vm"].count() == 6
+        assert window.individual_selectors["vm"].count() == 5
+        assert window.selectors["power"].count() == 6
+        assert window.individual_selectors["power"].count() == 2
+        assert set(window.figures) == {"vm", "vm_individual", "power", "power_individual",
+                                       "variability", "traces", "ramp_individual"}
         window.table.item(0, 0).setCheckState(Qt.Unchecked)
         assert window.result is None and not window.save_button.isEnabled()
     finally:

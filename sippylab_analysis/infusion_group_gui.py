@@ -12,12 +12,12 @@ from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QTa
 from .video_gui import Task
 from .infusion_group import GroupParameters, read_catalog, discover_datasets, analyze_datasets, validate_selection
 from .infusion_group_plots import (figure_choices, make_figure, save_group_results, HeatmapDisplay,
-    movement_review_figure, movement_detail_figure)
+    movement_review_figure, movement_detail_figure, choice_level)
 from .infusion_group_traces import load_lfp_preview, load_ap_preview, load_ramp_preview, check_source
 from .infusion_group_settings import GroupSettings
 from .infusion_group_ap import APRemovalParameters, parameters_for_row, recording_key
 from .infusion_group_movement import (MOVEMENT_TYPES, MovementParameters, load_movement_review,
-    load_movement_detail, review_signature)
+    MovementGroupParameters, build_movement_groups, load_movement_detail, review_signature)
 
 
 class InfusionGroupWindow(QWidget):
@@ -37,6 +37,8 @@ class InfusionGroupWindow(QWidget):
         self._display_valid = True
         self._return_tab = None
         self._movement_data = None
+        self._movement_group_parameters = self.settings.load_movement_group()
+        self._movement_group_dirty = False
         root = QVBoxLayout(self)
         self.tabs = QTabWidget()
         root.addWidget(self.tabs, 1)
@@ -121,7 +123,9 @@ class InfusionGroupWindow(QWidget):
         reset.clicked.connect(self.reset_defaults)
         datasets.addWidget(reset)
         self.edit_controls.append(reset)
-        self.selectors, self.preview_layouts = {}, {}
+        self.selectors, self.individual_selectors, self.preview_layouts = {}, {}, {}
+        self.split_tabs = {"vm", "power", "ramp", "movement_results"}
+        self._movement_figure_choices = []
         self.trace_controls = {}
         for key in ("vm", "power", "variability", "ramp", "traces", "ap_traces", "movement_results"):
             layout = self.pages[key]
@@ -135,6 +139,18 @@ class InfusionGroupWindow(QWidget):
                 movement_run.clicked.connect(self.analyze)
                 layout.addWidget(movement_run)
                 self.edit_controls.append(movement_run)
+                controls = QHBoxLayout()
+                layout.addLayout(controls)
+                controls.addWidget(QLabel("Minimum events per cell/mouse and PRE/POST period"))
+                self.movement_min_events = QSpinBox()
+                self.movement_min_events.setRange(1, 1000000)
+                self.movement_min_events.setValue(self._movement_group_parameters.min_events_per_unit_period)
+                self.movement_min_events.valueChanged.connect(self.movement_group_criteria_changed)
+                controls.addWidget(self.movement_min_events)
+                apply = QPushButton("Apply minimum to movement groups")
+                apply.clicked.connect(self.apply_movement_group_minimum)
+                controls.addWidget(apply)
+                self.edit_controls.extend([self.movement_min_events, apply])
             if key == "vm":
                 controls = QHBoxLayout()
                 layout.addLayout(controls)
@@ -184,7 +200,7 @@ class InfusionGroupWindow(QWidget):
                 self.ramp_table.setMaximumHeight(180)
                 layout.addWidget(self.ramp_table)
                 controls = QHBoxLayout()
-                layout.addLayout(controls)
+                self.ramp_preview_controls = controls
                 self.ramp_period, self.ramp_sweep = QComboBox(), QComboBox()
                 self.ramp_period.addItems(["PRE", "POST"])
                 controls.addWidget(self.ramp_period)
@@ -195,12 +211,34 @@ class InfusionGroupWindow(QWidget):
                 self.ramp_period.currentIndexChanged.connect(self.ramp_period_changed)
                 self.ramp_sweep.currentIndexChanged.connect(self.draw_ramp)
                 self.edit_controls.extend([self.ramp_period, self.ramp_sweep, self.ramp_load])
-            selector = QComboBox()
-            selector.setMinimumContentsLength(50)
-            selector.currentIndexChanged.connect(lambda index, tab=key: self.preview(tab))
-            layout.addWidget(selector)
-            self.selectors[key] = selector
-            self.edit_controls.append(selector)
+            if key in self.split_tabs:
+                sections = QTabWidget()
+                layout.addWidget(sections, 1)
+                for level in ("group", "individual"):
+                    page = QWidget()
+                    sections.addTab(page, level.title())
+                    section = QVBoxLayout(page)
+                    if key == "movement_results":
+                        self.add_movement_result_controls(section, level)
+                    if key == "ramp" and level == "individual":
+                        section.addLayout(self.ramp_preview_controls)
+                    selector = QComboBox()
+                    selector.setMinimumContentsLength(50)
+                    selector.currentIndexChanged.connect(
+                        lambda index, tab=key, selected_level=level: self.preview(tab, selected_level))
+                    section.addWidget(selector)
+                    (self.selectors if level == "group" else self.individual_selectors)[key] = selector
+                    self.edit_controls.append(selector)
+                    view = QVBoxLayout()
+                    section.addLayout(view, 1)
+                    self.preview_layouts[key if level == "group" else key+"_individual"] = view
+            else:
+                selector = QComboBox()
+                selector.setMinimumContentsLength(50)
+                selector.currentIndexChanged.connect(lambda index, tab=key: self.preview(tab))
+                layout.addWidget(selector)
+                self.selectors[key] = selector
+                self.edit_controls.append(selector)
             if key == "traces":
                 controls = QHBoxLayout()
                 layout.addLayout(controls)
@@ -242,9 +280,10 @@ class InfusionGroupWindow(QWidget):
                 self.edit_controls.extend([full, start, end, button])
                 layout.addWidget(QLabel("Raw Vm above AP-removed Vm; every native sample, matching voltage scales.\n"
                     "Time is relative to first infusion onset. AP removal uses full finite segments before cropping. Vm is unavailable for LFP-only recordings."))
-            preview = QVBoxLayout()
-            layout.addLayout(preview, 1)
-            self.preview_layouts[key] = preview
+            if key not in self.split_tabs:
+                preview = QVBoxLayout()
+                layout.addLayout(preview, 1)
+                self.preview_layouts[key] = preview
         self.build_movement_qc()
         self.status = QLabel("Load intermediate datasets to begin.")
         self.status.setWordWrap(True)
@@ -268,6 +307,147 @@ class InfusionGroupWindow(QWidget):
         controls.addWidget(self.stop_button)
         self.update_method_label()
         self.restore_controls(self._applied_parameters, restored_display)
+
+    def add_movement_result_controls(self, layout, level):
+        controls = QHBoxLayout()
+        layout.addLayout(controls)
+        if level == "group":
+            controls.addWidget(QLabel("Event type"))
+            self.movement_group_type = QComboBox()
+            self.movement_group_type.currentIndexChanged.connect(self.refresh_movement_group_choices)
+            controls.addWidget(self.movement_group_type)
+            self.edit_controls.append(self.movement_group_type)
+            return
+        controls.addWidget(QLabel("Recording"))
+        self.movement_result_record = QComboBox()
+        self.movement_result_record.currentIndexChanged.connect(self.movement_result_record_changed)
+        controls.addWidget(self.movement_result_record, 1)
+        controls.addWidget(QLabel("Event type"))
+        self.movement_result_type = QComboBox()
+        self.movement_result_type.currentIndexChanged.connect(self.refresh_movement_individual_choices)
+        controls.addWidget(self.movement_result_type)
+        self.edit_controls.extend([self.movement_result_record, self.movement_result_type])
+        events = QHBoxLayout()
+        layout.addLayout(events)
+        events.addWidget(QLabel("Individual event number"))
+        self.movement_result_event_number = QSpinBox()
+        self.movement_result_event_number.setRange(0, 0)
+        events.addWidget(self.movement_result_event_number)
+        load = QPushButton("Load individual event")
+        load.clicked.connect(self.load_movement_result_event)
+        events.addWidget(load)
+        self.edit_controls.extend([self.movement_result_event_number, load])
+
+    def refresh_movement_group_choices(self, *_):
+        selector = self.selectors.get("movement_results")
+        if selector is None:
+            return
+        name = self.movement_group_type.currentData()
+        selector.blockSignals(True)
+        selector.clear()
+        for choice in self._movement_figure_choices:
+            if choice_level(choice) == "group" and choice["movement_type"] == name:
+                selector.addItem(choice["title"], choice)
+        selector.blockSignals(False)
+        self.preview("movement_results", "group")
+
+    def refresh_movement_individual_choices(self, *_):
+        selector = self.individual_selectors.get("movement_results")
+        if selector is None:
+            return
+        index, name = self.movement_result_record.currentData(), self.movement_result_type.currentData()
+        selector.blockSignals(True)
+        selector.clear()
+        for choice in self._movement_figure_choices:
+            if choice_level(choice) == "individual" and choice["index"] == index and choice["movement_type"] == name:
+                selector.addItem(choice["title"], choice)
+        selector.blockSignals(False)
+        events = ([] if self.result is None or index is None or name is None else
+                  [event for event in self.result["records"][index]["movement"]["events"] if event["type"] == name])
+        self.movement_result_event_number.setRange(1 if events else 0, len(events))
+        self.preview("movement_results", "individual")
+
+    def movement_result_record_changed(self, *_):
+        index = self.movement_result_record.currentData()
+        self.movement_result_type.blockSignals(True)
+        self.movement_result_type.clear()
+        if self.result is not None and index is not None:
+            for name, info in self.result["records"][index]["movement"]["types"].items():
+                if info["review"] == "approved":
+                    self.movement_result_type.addItem(name.replace("_", " ").title(), name)
+        self.movement_result_type.blockSignals(False)
+        self.refresh_movement_individual_choices()
+
+    def load_movement_result_event(self):
+        index, name = self.movement_result_record.currentData(), self.movement_result_type.currentData()
+        if self.result is None or index is None or name is None or self.worker is not None:
+            return
+        events = [event for event in self.result["records"][index]["movement"]["events"] if event["type"] == name]
+        number = self.movement_result_event_number.value()
+        if not 1 <= number <= len(events):
+            return
+        record = self.result["records"][index]
+        row = record["metadata"]
+        when = events[number-1]["ws_time_s"]
+        parameters = MovementParameters(**self.result["movement_parameters"])
+        group_parameters = GroupParameters(**self.result["parameters"])
+        def ready(detail):
+            title = f"{row['mouse_id']} / {row['session_id']} | {name.replace('_', ' ')} | event {number}/{len(events)}"
+            self.show_figure("movement_results", movement_detail_figure(detail, title), "individual")
+            self.status.setText("Individual movement event loaded from the saved recording.")
+        self.task(lambda log, cancel: load_movement_detail(row, parameters, group_parameters, when, cancel), ready)
+
+    def movement_group_criteria_changed(self, *_):
+        self._movement_group_dirty = True
+        self.save_button.setEnabled(False)
+        if self.result is not None:
+            for key in ("movement_results", "movement_results_individual"):
+                self.clear_preview(key)
+        self.movement_results_note.setText("Minimum changed. Apply it to refresh movement groups and exports.")
+
+    def apply_movement_group_minimum(self):
+        parameters = MovementGroupParameters(self.movement_min_events.value())
+        parameters.validate()
+        self._movement_group_parameters = parameters
+        self.settings.save_movement_group(parameters)
+        self._movement_group_dirty = False
+        if self.result is None:
+            self.movement_results_note.setText("Minimum saved. Analyze selected recordings to build movement groups.")
+            return
+        self.result["movement_group_parameters"] = asdict(parameters)
+        self.result["movement_groups"] = build_movement_groups(self.result["records"], parameters)
+        self.populate_movement_results()
+        self.save_button.setEnabled(self.worker is None and self._display_valid)
+        self.status.setText(f"Movement groups recalculated with at least {parameters.min_events_per_unit_period} events per unit and period.")
+
+    def populate_movement_results(self):
+        self._movement_figure_choices = [choice for choice in figure_choices(self.result)
+                                         if choice["tab"] == "movement_results"]
+        self.movement_group_type.blockSignals(True)
+        self.movement_group_type.clear()
+        for name in MOVEMENT_TYPES:
+            if any(choice_level(choice) == "group" and choice["movement_type"] == name
+                   for choice in self._movement_figure_choices):
+                self.movement_group_type.addItem(name.replace("_", " ").title(), name)
+        self.movement_group_type.blockSignals(False)
+        self.movement_result_record.blockSignals(True)
+        self.movement_result_record.clear()
+        for index, record in enumerate(self.result["records"]):
+            if record.get("movement"):
+                meta = record["metadata"]
+                self.movement_result_record.addItem(f"{meta['mouse_id']} / {meta['session_id']}", index)
+        self.movement_result_record.blockSignals(False)
+        self.refresh_movement_group_choices()
+        self.movement_result_record_changed()
+        count = sum(choice_level(choice) == "group" for choice in self._movement_figure_choices)
+        if count:
+            self.movement_results_note.setText(
+                f"{count} movement group figures are ready. Group and Individual have separate previews; "
+                "choose an event type, then choose a figure or individual event.")
+        elif any(row.get("include_movement") for row in self.result["selection"]):
+            self.movement_results_note.setText("No movement groups were produced. Check the log and QC decisions.")
+        else:
+            self.movement_results_note.setText("Select Movement in Datasets, review its event types, and analyze again.")
 
     def build_movement_qc(self):
         layout = self.pages["movement_qc"]
@@ -641,6 +821,9 @@ class InfusionGroupWindow(QWidget):
         for key, value in asdict(MovementParameters()).items():
             self.movement_spins[key].setValue(value)
         self._movement_restoring = False
+        self.movement_min_events.setValue(MovementGroupParameters().min_events_per_unit_period)
+        self._movement_group_parameters = MovementGroupParameters()
+        self._movement_group_dirty = False
         self.movement_record_changed()
         self.invalidate()
 
@@ -749,10 +932,11 @@ class InfusionGroupWindow(QWidget):
         self.remember_settings()
         if self.result is not None:
             self.result["display_settings"] = deepcopy(self.display_settings)
-            choice = self.selectors["power"].currentData()
-            if choice is not None and choice["kind"] in {"heatmap", "individual"}:
-                self.preview("power")
-            self.save_button.setEnabled(self.worker is None)
+            for level, selectors in (("group", self.selectors), ("individual", self.individual_selectors)):
+                choice = selectors["power"].currentData()
+                if choice is not None and choice["kind"] in {"heatmap", "individual"}:
+                    self.preview("power", level)
+            self.save_button.setEnabled(self.worker is None and not self._movement_group_dirty)
             self.status.setText("Heatmap display updated; numerical results are unchanged.")
 
     def update_method_label(self, *_):
@@ -782,6 +966,10 @@ class InfusionGroupWindow(QWidget):
             if key != "ap_traces":
                 self.selectors[key].clear()
                 self.clear_preview(key)
+        for key, selector in self.individual_selectors.items():
+            selector.clear()
+            self.clear_preview(key+"_individual")
+        self._movement_figure_choices = []
         self.refresh_ap_records()
         if not preserve_movement_qc:
             self.refresh_movement_records()
@@ -821,7 +1009,8 @@ class InfusionGroupWindow(QWidget):
             control.setEnabled(True)
         self.heatmap_control_state()
         self.stop_button.setEnabled(False)
-        self.save_button.setEnabled(self.result is not None and self._display_valid)
+        self.save_button.setEnabled(self.result is not None and self._display_valid
+                                    and not self._movement_group_dirty)
         if worker is not None:
             worker.deleteLater()
 
@@ -891,6 +1080,8 @@ class InfusionGroupWindow(QWidget):
             parameters.validate()
             movement_parameters = self.movement_parameters()
             movement_parameters.validate()
+            movement_group_parameters = MovementGroupParameters(self.movement_min_events.value())
+            movement_group_parameters.validate()
             self.update_heatmap_display()
             if not self._display_valid:
                 raise ValueError("Correct the heatmap display controls before analysis")
@@ -911,10 +1102,17 @@ class InfusionGroupWindow(QWidget):
         self.invalidate()
         self.status.setText("Analyzing saved data; no tracking or training will run.")
         self.movement_results_note.setText("Analyzing selected recordings and building movement groups…")
-        self.task(lambda log, cancel: analyze_datasets(rows, parameters, log, cancel, movement_parameters), self.analysis_ready)
+        self.task(lambda log, cancel: analyze_datasets(rows, parameters, log, cancel, movement_parameters,
+            movement_group_parameters), self.analysis_ready)
 
     def analysis_ready(self, result):
         self.result = result
+        self._movement_group_dirty = False
+        self._movement_group_parameters = MovementGroupParameters(**result.get("movement_group_parameters", {}))
+        self.movement_min_events.blockSignals(True)
+        self.movement_min_events.setValue(self._movement_group_parameters.min_events_per_unit_period)
+        self.movement_min_events.blockSignals(False)
+        self.settings.save_movement_group(self._movement_group_parameters)
         self._applied_parameters = result["parameters"]
         self.remember_settings()
         self.result["display_settings"] = deepcopy(self.display_settings)
@@ -938,28 +1136,22 @@ class InfusionGroupWindow(QWidget):
         for key, selector in self.selectors.items():
             if key != "ap_traces":
                 selector.clear()
+        for selector in self.individual_selectors.values():
+            selector.clear()
         for choice in figure_choices(result):
-            if choice["tab"] != "ap_traces":
-                self.selectors[choice["tab"]].addItem(choice["title"], choice)
-        movement_count = self.selectors["movement_results"].count()
-        if movement_count:
-            self.movement_results_note.setText(
-                f"{movement_count} movement group figures are ready. Choose an event type and result "
-                "from the list below to preview it; use Save new group-analysis run to export the results.")
-        elif any(row.get("include_movement") for row in result["selection"]):
-            self.movement_results_note.setText(
-                "No movement groups were produced. Check the log for skipped recordings and confirm "
-                "that at least one event type was approved for each selected recording.")
-        else:
-            self.movement_results_note.setText(
-                "No recordings had Movement selected. Check Movement in the Datasets table, "
-                "review the event types, and analyze again.")
+            tab = choice["tab"]
+            if tab in {"ap_traces", "movement_results"}:
+                continue
+            selectors = (self.individual_selectors if tab in self.split_tabs
+                         and choice_level(choice) == "individual" else self.selectors)
+            selectors[tab].addItem(choice["title"], choice)
+        self.populate_movement_results()
         for record in result["records"]:
             row = record["metadata"]
             if "ap_removal" in row:
                 self.settings.save_ap(row, parameters_for_row(row))
         self.status.setText(f"Analyzed {len(result['records'])} recordings; {len(result['groups'])} signal/condition groups; "
-                            f"{len(result['movement_groups'])} movement groups; "
+                            f"{len(result.get('movement_groups', []))} movement groups; "
                             f"{len(result['skipped'])} skipped. Coverage, reasons and statistics are included in exports.")
         self.save_button.setEnabled(self.worker is None and self._display_valid)
         if self._return_tab is not None:
@@ -967,32 +1159,35 @@ class InfusionGroupWindow(QWidget):
             self._return_tab = None
             return
         for key in ("movement_results", "vm", "power", "variability", "ramp", "traces"):
-            if self.selectors[key].count():
+            if self.selectors[key].count() or self.individual_selectors.get(key) and self.individual_selectors[key].count():
                 self.tabs.setCurrentIndex(list(self.pages).index(key))
                 break
 
-    def preview(self, tab):
+    def preview(self, tab, level="group"):
         if tab == "ap_traces":
             self.ap_record_changed()
             return
-        self.clear_preview(tab)
-        choice = self.selectors[tab].currentData()
-        if self.result is None or choice is None:
+        key = tab+"_individual" if level == "individual" and tab in self.split_tabs else tab
+        self.clear_preview(key)
+        selectors = self.individual_selectors if level == "individual" and tab in self.split_tabs else self.selectors
+        choice = selectors[tab].currentData()
+        if self.result is None or choice is None or (tab == "movement_results" and self._movement_group_dirty):
             return
         if tab == "ramp":
             self.ramp_data = None
             self.ramp_sweep.clear()
         try:
-            self.show_figure(tab, make_figure(self.result, choice))
+            self.show_figure(tab, make_figure(self.result, choice), level)
         except ValueError as error:
             self.status.setText(str(error))
 
-    def show_figure(self, tab, fig):
-        self.clear_preview(tab)
-        self.figures[tab] = fig
+    def show_figure(self, tab, fig, level="group"):
+        key = tab+"_individual" if level == "individual" and tab in self.split_tabs else tab
+        self.clear_preview(key)
+        self.figures[key] = fig
         canvas = FigureCanvasQTAgg(fig)
-        self.preview_layouts[tab].addWidget(NavigationToolbar2QT(canvas, self))
-        self.preview_layouts[tab].addWidget(canvas)
+        self.preview_layouts[key].addWidget(NavigationToolbar2QT(canvas, self))
+        self.preview_layouts[key].addWidget(canvas)
         canvas.draw_idle()
 
     def load_trace(self, checked=False, tab="traces"):
@@ -1017,7 +1212,7 @@ class InfusionGroupWindow(QWidget):
         self.task(lambda log, cancel: loader(row, GroupParameters(**result["parameters"]), bounds, cancel), ready)
 
     def load_ramps(self):
-        choice = self.selectors["ramp"].currentData()
+        choice = self.individual_selectors["ramp"].currentData()
         if self.result is None or choice is None or self.worker is not None:
             return
         if choice["kind"] != "ramp_trace":
@@ -1042,14 +1237,14 @@ class InfusionGroupWindow(QWidget):
     def draw_ramp(self, *_):
         if self.ramp_data is None or self.result is None:
             return
-        choice = self.selectors["ramp"].currentData()
+        choice = self.individual_selectors["ramp"].currentData()
         if choice is None or choice["kind"] != "ramp_trace":
             return
         choice = dict(choice, period=self.ramp_period.currentText().lower(), sweep=self.ramp_sweep.currentText() or None)
-        self.show_figure("ramp", make_figure(self.result, choice, self.ramp_data))
+        self.show_figure("ramp", make_figure(self.result, choice, self.ramp_data), "individual")
 
     def save(self):
-        if self.result is None or not self._display_valid:
+        if self.result is None or not self._display_valid or self._movement_group_dirty:
             return
         folder = QFileDialog.getExistingDirectory(self, "Choose group-analysis output root")
         if folder:
