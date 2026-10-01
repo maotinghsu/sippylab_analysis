@@ -335,7 +335,10 @@ def run_aligned_comparison(df, *, signal, group_a, group_b, test,
         tone_hist_bin_ms=int(event_bin_ms), tone_hist_label="Tone play",
         lick_times_a=lick_a, lick_times_b=lick_b,
         lick_hist_bin_ms=int(event_bin_ms),
-        lick_hist_label=("First lick" if analysis_name == "movement_tone" else "Lick"),
+        lick_hist_label=("First lick"
+                         if str(analysis_name).casefold().startswith(
+                             ("movement_tone", "movtone_"))
+                         else "Lick"),
         save_dir=save_dir, save_name_base=stem + "_traces",
         preview=preview, **save_kw)
     pvalue_csv = os.path.join(save_dir, stem + "_pvalues.csv")

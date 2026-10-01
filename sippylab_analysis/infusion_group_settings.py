@@ -16,7 +16,7 @@ class GroupSettings:
     def load(self):
         defaults = asdict(GroupParameters())
         display = {s: asdict(HeatmapDisplay.for_signal(s)) for s in ("vm", "lfp")}
-        key = next((k for k in ("setup_v3", "setup_v2", "setup_v1") if self.store.contains(k)), "setup_v3")
+        key = next((k for k in ("setup_v4", "setup_v3", "setup_v2", "setup_v1") if self.store.contains(k)), "setup_v4")
         try:
             saved = json.loads(self.store.value(key, "{}"))
         except (TypeError, ValueError):
@@ -25,6 +25,10 @@ class GroupSettings:
             saved = {}
         incoming = saved.get("parameters", {})
         if isinstance(incoming, dict):
+            if key != "setup_v4" and "moving_window_s" not in incoming and "interval_s" in incoming:
+                incoming = dict(incoming, moving_window_s=incoming["interval_s"])
+                if "moving_step_s" not in incoming and isinstance(incoming["interval_s"], (int, float)):
+                    incoming["moving_step_s"] = min(1., incoming["interval_s"])
             candidate = {k: incoming.get(k, v) for k,v in defaults.items()}
             try:
                 GroupParameters(**candidate).validate()
@@ -33,7 +37,8 @@ class GroupSettings:
                 # Restore coupled controls together, falling back only invalid groups.
                 groups = [("pre_start_s", "pre_end_s"), ("post_start_s", "post_end_s"),
                           ("sd_pre_start_s", "sd_pre_end_s"), ("sd_post_start_s", "sd_post_end_s"),
-                          ("spectral_window_s", "spectral_step_s")]
+                          ("spectral_window_s", "spectral_step_s"),
+                          ("moving_window_s", "moving_step_s")]
                 groups += [(p+"_low_hz", p+"_high_hz") for p in ("lfp", "bin_power", "comparison_power", "vm_frequency", "lfp_frequency")]
                 handled = {k for g in groups for k in g}
                 groups += [(k,) for k in defaults if k not in handled]
@@ -63,13 +68,14 @@ class GroupSettings:
         GroupParameters(**parameters).validate()
         for signal, config in display_settings["heatmaps"].items():
             HeatmapDisplay(**config).validate(signal)
-        self.store.setValue("setup_v3", json.dumps(dict(parameters=parameters, display_settings=display_settings)))
+        self.store.setValue("setup_v4", json.dumps(dict(parameters=parameters, display_settings=display_settings)))
         self.store.sync()
 
     def reset(self):
         self.store.remove("setup_v1")
         self.store.remove("setup_v2")
         self.store.remove("setup_v3")
+        self.store.remove("setup_v4")
         self.store.remove("movement_parameters_v1")
         self.store.remove("movement_group_parameters_v1")
         self.store.sync()

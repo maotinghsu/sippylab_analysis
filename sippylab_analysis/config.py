@@ -20,19 +20,19 @@ SOUND_IDX = {
 DB_MAP = {15: '80dB', 16: '70dB', 17: '60dB', 18: '50dB'}
 TONE_MAP = {29: '5.6 kHz', 30: '11 kHz', 31: 'No tone'}
 
-# Passive Chords stimulus -> label. Sound IDs 2..9 map in order to Chord 1..7
-# (7 half-octave-spaced frequency bands) then 'No Chord' (ID 9 = catch/silent).
-# Labels + kHz ranges follow the reference figure; edit here if the acquisition's
-# ID<->band assignment differs. CHORD_LABELS gives the figure panel order.
+# Passive Chords stimulus -> label. Sound IDs 2..9 are eight overlapping
+# frequency bands. Keep this separate from TONE_MAP: both protocols use integer
+# Sound IDs but their ID-to-frequency assignments differ. CHORD_LABELS gives the
+# figure panel order.
 CHORD_MAP = {
-    2: 'Chord 1 (5.1-7.3 kHz)',
-    3: 'Chord 2 (6.5-9.4 kHz)',
-    4: 'Chord 3 (8.3-12 kHz)',
-    5: 'Chord 4 (10.6-15.3 kHz)',
-    6: 'Chord 5 (13.6-19.6 kHz)',
-    7: 'Chord 6 (17.4-25 kHz)',
-    8: 'Chord 7 (22.2-31.9 kHz)',
-    9: 'No Chord',
+    2: 'Chord 1 (4.0-5.7 kHz)',
+    3: 'Chord 2 (5.1-7.3 kHz)',
+    4: 'Chord 3 (6.5-9.4 kHz)',
+    5: 'Chord 4 (8.3-12 kHz)',
+    6: 'Chord 5 (10.6-15.3 kHz)',
+    7: 'Chord 6 (13.6-19.6 kHz)',
+    8: 'Chord 7 (17.4-25 kHz)',
+    9: 'Chord 8 (22.2-31.9 kHz)',
 }
 
 # Figure panel order (loudest/first -> last) for the passive per-level panels.

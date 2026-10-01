@@ -172,22 +172,28 @@ reader-specific fix.
   Lazy native previews retain every Vm/LFP sample and gap/edge guard, including
   exports. Never downsample/envelope traces; disable their line-path simplification.
   Changing display range must not change filtering or numerical analysis.
-- Group bins have editable duration (default 10 s), are half-open and aligned to first measured infusion
-  onset across the full recording. Means use AP-removed Vm / processed LFP;
+- Group step 6 uses centered overlapping moving windows, editable width (default 10 s)
+  and step (default 1 s), aligned to first measured infusion onset. Only complete
+  windows within the recording are shown. Means use AP-removed Vm / processed LFP;
   firing rate uses unique detected peaks on original finite Vm runs divided by
   valid seconds (same applied AP detector as removal). Coverage uses the full selected
-  interval, including partial boundary bins. Complete Hann windows within each
-  bin supply editable-band integrated power (default 1-10 Hz); PRE/POST comparisons
+  moving window. Windows crossing a signal-specific QC exclusion are unavailable.
+  Complete Hann windows within each moving window supply editable-band integrated
+  power (default 1-10 Hz); PRE/POST comparisons
   have a separate shared editable band, default 1–4 Hz. Average repeats within cells/mice before
   metric-specific group means/SEM/counts; missing Vm never implies zero rate.
   Trace preview defaults to recorded Vm above filtered LFP with independent
   voltage axes; single-signal recordings show one panel. Before/after LFP remains
   a separate diagnostic choice. Signal selections govern metrics, not previews.
-  Voltage/power/rate interval plots show metric minus that recording's selected PRE baseline before
+  Voltage/power/rate moving plots show metric minus that recording's selected PRE baseline before
   averaging repeats/units; keep absolute results, baselines, differences, coverage
   and reasons in exports. Baseline power uses the mean complete PRE-window PSD
   integrated over the same editable band; baseline
   rate is AP count / valid seconds. Missing baselines never imply zero differences.
+  Step 6 has Group, Individual and Compare previews. Compare overlays any two
+  distinct moving curves with the same signal and metric, including mixed
+  group/individual pairs; group SEM remains visible. The toolbar exports the
+  displayed comparison, while batch output exports standard individual/group curves.
   SD has independent PRE/POST windows (first onset/final offset, defaults -60..0 /
   0..60 s), with separate coverage/export provenance. Heatmap time ranges and
   per-signal linear color limits only affect display/export; both PSD color scales
@@ -195,12 +201,24 @@ reader-specific fix.
   to 1 Hz, cannot be finer than native spacing, and averages absolute density.
   Label native frequency spacing separately from display-bin width, including a
   shorter final display bin. Band comparison power is independent of display bins.
-  Group schema v7 includes physical units, AP settings, detections, cut indices,
-  reviewed movement events/epochs, movement-group minimum/counts, and processing flags. General settings use setup_v3; migrate old z-score colors to
-  automatic PSD limits while retaining valid parameters/time/bins. Per-recording AP
+  Group schema v8 includes physical units, AP settings, detections, cut indices,
+  reviewed movement events/epochs, movement-group minimum/counts, and moving-window
+  recording/unit/group results. General settings use setup_v4; migrate the old
+  interval duration to moving-window width and old z-score colors to automatic PSD
+  limits while retaining valid parameters/time/display bins. Per-recording AP
   overrides use a separate hashed source-revision identity in ap_recordings_v1.
   Group tab order: Datasets, AP removal, Movement detection QC, Individual movement QC,
-  Movement groups, Intervals, Power, SD, Ramps, Traces.
+  Movement groups, Moving summaries / compare, Power, SD, Intrinsic properties, Optopatch, Ramps, Traces.
+  Intrinsic/Optopatch tabs are read-only saved-cell browsers available before
+  group analysis, independent of signal inclusion and group settings. Select a
+  dataset revision, raw cell, recording and sweep; deduplicate repeated sessions
+  only within that dataset/cell. Load selected test branches only, check source
+  stamps before/after reads and cached redraws, and clear obsolete/cancelled loads.
+  Plot native Vm above current/optical TTL with sweep-relative time and saved
+  measurement windows. Show saved F-I points, metrics, counts, missing/skip reasons
+  and QC/classification decisions without recalculation or new review gates.
+  No-patch has no entries. Toolbar exports save the displayed figure separately
+  from group-result exports; no intermediate or group schema changes.
   Detection QC shows only the selected event type. Movement, Vm, Power and Ramps
   separate Group and Individual result previews; the Movement Individual view
   has recording summaries and an event browser. SD and Traces retain their
@@ -210,7 +228,7 @@ reader-specific fix.
   recovery after the peak; deduplicate peaks/merge cuts. Missing interpolation
   anchors remain NaN, never bridge gaps. Legacy AP helpers remain unchanged.
   Raw/cleaned Vm previews and native ramp/dual-signal traces preserve every sample.
-  AP edits invalidate results; the same detector feeds interval firing rates.
+  AP edits invalidate results; the same detector feeds moving-window firing rates.
   Use full finite segments before cropping. Never AP-clean LFP.
 - Group infusion movement uses only saved aligned camera metrics and analysis_view
   masks. Detect pupil dilation/constriction from signed diameter changes and
@@ -253,6 +271,10 @@ reader-specific fix.
 - Standalone infusion sessions require identical decoded-video, timestamp, and
   tracking row counts. Detect potential missing frames only from hardware
   `camera_timestamp_ns`; PC `host_elapsed_s` jitter must not create gap flags.
+  `VideoTimestamps_cam0.csv` may omit `frame_index`: assign saved-frame row
+  ordinals in memory, still verify decoded count, and never treat those ordinals
+  as acquisition-continuity evidence. `CameraPulses_cam0.csv` may omit
+  `pulse_index`; leave index-discontinuity counts unavailable, not zero.
   Camera-clock gap estimates are separate from host jitter
   and writer-reported drops. Pupil diameter and face/whisker displacement use
   finite pre-first-DO2 samples for baseline z-scores (`ddof=0`). Missing/constant

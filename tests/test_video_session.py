@@ -80,9 +80,34 @@ def test_audit_distinguishes_host_jitter_from_acquisition_gaps(recording):
     assert session.report["decoded_frames"] == 40
     assert len(session.report["camera"]["gaps"]) == 1
     assert session.report["camera"]["gaps"][0]["estimated_missing"] == 2
+    assert session.report["camera"]["frame_index_source"] == "recorded"
+    assert session.report["camera_pulses"]["index_discontinuities"] == 0
     assert session.report["host"]["long_interval_count"] == 2
     assert session.frames.host_elapsed_s.iloc[0] == pytest.approx(1.2)
     assert any("zero drops" in w for w in session.report["warnings"])
+
+
+def test_missing_optional_indices_use_saved_frame_order(recording):
+    frame_path = recording.parent / "VideoTimestamps_cam0.csv"
+    pulse_path = recording.parent / "CameraPulses_cam0.csv"
+    pd.read_csv(frame_path).drop(columns="frame_index").to_csv(frame_path, index=False)
+    pd.read_csv(pulse_path).drop(columns="pulse_index").to_csv(pulse_path, index=False)
+
+    session = load_session(recording)
+    assert np.array_equal(session.frames.frame_index.to_numpy(), np.arange(40))
+    assert session.report["camera"]["frame_index_source"] == "row_order"
+    assert session.report["camera"]["gaps"][0]["estimated_missing"] == 2
+    assert session.report["camera_pulses"]["count"] == 42
+    assert session.report["camera_pulses"]["index_discontinuities"] is None
+    assert np.array_equal(analyze_session(session, predictions()).metrics.frame_index, np.arange(40))
+
+
+@pytest.mark.parametrize("missing_column", ["host_elapsed_s", "camera_timestamp_ns"])
+def test_recorded_clocks_remain_required_without_frame_index(recording, missing_column):
+    path = recording.parent / "VideoTimestamps_cam0.csv"
+    pd.read_csv(path).drop(columns=["frame_index", missing_column]).to_csv(path, index=False)
+    with pytest.raises(ValueError, match=f"missing columns.*{missing_column}"):
+        load_session(recording)
 
 
 @pytest.mark.parametrize("camera_has_gap", [False, True])

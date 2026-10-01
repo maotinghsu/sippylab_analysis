@@ -325,8 +325,26 @@ def test_gonogo_shared_context_is_built_in_steps_1_to_3_and_movement_autobuilds(
     ])
     by_cell = {tab.cell.index: tab for tab in combined.sub_tabs}
     assert by_cell[7]._auto_prerequisite is by_cell[6]
+    assert "analysis_name=f'MovTone_{movement_tone_signal}'" in cells[7].source
     combined.deleteLater()
     app.processEvents()
+
+
+def test_intrinsic_representative_uses_compact_nonrepresentative_filenames():
+    cells = run_gui.parse_cells('run_analysis.py')
+    intrinsic_source = cells[11].source
+    opto_source = cells[12].source
+
+    assert 'characterization_sweep_records' in intrinsic_source
+    assert 'representative_FIcurve' not in intrinsic_source
+    assert 'representative_VmSteps' not in intrinsic_source
+    assert 'f"{rep_mouse}_C{rep_cell}_{rep_ctype}_FI"' in intrinsic_source
+    assert 'f"Char_{_range_tag}_n{n_sweeps}"' in intrinsic_source
+    assert 'fi_curve_from_characterization_records' in intrinsic_source
+    assert 'ax.set_xlim(-200, 200)' in intrinsic_source
+    assert 'float(record[2]) for record in sweep_records' in intrinsic_source
+    assert 'representative_Optopatch' not in opto_source
+    assert 'f"Opto_{_time_tag}"' in opto_source
 
 
 def test_step3_gui_populates_dependent_whole_cell_and_lfp_region_choices():
@@ -384,18 +402,33 @@ def test_gui_exposes_lfp_limits_and_independent_mouse_exclusions():
     assert wn_group['wn_group_lfp_heatmap_vlim'][1] == 'tuple_or_none'
     assert wn_group['wn_group_vm_min_trials'][1] == 'int'
     assert wn_group['wn_group_lfp_min_trials'][1] == 'int'
+    assert wn_group['wn_group_plot_mode'][1].startswith('choice:')
+    assert wn_group['wn_group_a_cell_type'][1] == 'dynamic_cell_type_all'
+    assert wn_group['wn_group_a_go_tone'][1].startswith('choice:All')
     ch_group = run_gui._params_for_cell('run_analysis.py', 14)
     assert ch_group['ch_group_lfp_ylim'][1] == 'tuple_or_none'
     assert ch_group['ch_group_vm_heatmap_vlim'][1] == 'tuple_or_none'
     assert ch_group['ch_group_lfp_heatmap_vlim'][1] == 'tuple_or_none'
     assert ch_group['ch_group_vm_min_trials'][1] == 'int'
     assert ch_group['ch_group_lfp_min_trials'][1] == 'int'
+    assert ch_group['ch_group_b_cell_type'][1] == 'dynamic_cell_type_all'
+    assert ch_group['ch_group_timebin_test'][1].startswith('choice:')
     wn_movement = run_gui._params_for_cell('run_analysis.py', 15)
     assert wn_movement['wn_movement_vm_min_trials'][1] == 'int'
     assert wn_movement['wn_movement_lfp_min_trials'][1] == 'int'
+    assert wn_movement['wn_movement_group_a_go_tone'][1].startswith(
+        'choice:All')
     ch_movement = run_gui._params_for_cell('run_analysis.py', 16)
     assert ch_movement['ch_movement_vm_min_trials'][1] == 'int'
     assert ch_movement['ch_movement_lfp_min_trials'][1] == 'int'
+    assert ch_movement['ch_movement_plot_mode'][1].startswith('choice:')
+    intrinsic_axes = run_gui._params_for_cell('run_analysis.py', 10)
+    assert intrinsic_axes['intrinsic_fi_xlim'][1] == 'tuple_or_none'
+    assert intrinsic_axes['intrinsic_voltage_sag_ylim'][1] == 'tuple_or_none'
+    rep_axes = run_gui._params_for_cell('run_analysis.py', 11)
+    assert rep_axes['rep_char_current_ylim'][1] == 'tuple_or_none'
+    opto_axes = run_gui._params_for_cell('run_analysis.py', 12)
+    assert opto_axes['rep_opto_light_ylim'][1] == 'tuple_or_none'
     comparison_params = run_gui._params_for_cell('run_analysis.py', 3)
     assert comparison_params['comparison_lfp_ylim'][1] == 'tuple_or_none'
     assert comparison_params['comparison_lfp_heatmap_vlim'][1] == 'tuple_or_none'
@@ -460,6 +493,19 @@ def test_gui_exposes_lfp_limits_and_independent_mouse_exclusions():
     assert movement_tab._param_widgets[
         'movement_group_a_cell_type'][0].isEnabled()
 
+    passive_tab = run_gui.CellTab(runner, runner.cells[13], step_no=14)
+    passive_tab._refresh_dynamic_choices()
+    passive_cell_a = passive_tab._param_widgets[
+        'wn_group_a_cell_type'][0]
+    assert [passive_cell_a.itemText(i)
+            for i in range(passive_cell_a.count())] == ['All', 'D1', 'D2']
+    passive_mode = passive_tab._param_widgets['wn_group_plot_mode'][0]
+    assert passive_tab._param_widgets['wn_group_b_behavior'][0].isEnabled()
+    passive_mode.setCurrentText('Group A only')
+    app.processEvents()
+    assert not passive_tab._param_widgets['wn_group_b_behavior'][0].isEnabled()
+    assert not passive_tab._param_widgets['wn_group_timebin_test'][0].isEnabled()
+
     tab = run_gui.CellTab(runner, runner.cells[2], step_no=3)
     tab._excl_mice.setText('WHOLE1')
     tab._excl_cells.setText('WHOLE1:2')
@@ -472,8 +518,64 @@ def test_gui_exposes_lfp_limits_and_independent_mouse_exclusions():
     comparison_tab.deleteLater()
     firstlick_tab.deleteLater()
     movement_tab.deleteLater()
+    passive_tab.deleteLater()
     tab.deleteLater()
     app.processEvents()
+
+
+def test_section3_exclusions_stay_local_and_override_source_defaults():
+    app = QApplication.instance() or QApplication([])
+    runner = run_gui.ScriptRunner(str(Path(run_gui.__file__).with_name(
+        'run_analysis.py')))
+    runner.ns['EXCLUDE_MICE'] = ['GLOBAL']
+    tab = run_gui.CellTab(runner, runner.cells[6], step_no=8)
+    tab._excl_mice.setText('MTH066, MTH099')
+    tab._excl_cells.setText('MTH066:1')
+    tab._lfp_excl_mice.setText('MTH101')
+
+    applied = tab._apply_params_to_ns()
+
+    assert runner.ns['EXCLUDE_MICE'] == ['GLOBAL']
+    assert runner.ns['SECTION3_EXCLUDE_MICE'] == ['MTH066', 'MTH099']
+    assert runner.ns['SECTION32_EXCLUDE_MICE'] == ['MTH066', 'MTH099']
+    assert runner.ns['EXCLUDE_CELLS'] == [('MTH066', 1)]
+    assert runner.ns['LFP_EXCLUDE_MICE'] == ['MTH101']
+    assert {'SECTION3_EXCLUDE_MICE', 'SECTION32_EXCLUDE_MICE',
+            'EXCLUDE_CELLS', 'LFP_EXCLUDE_MICE'} <= applied
+    source = run_gui._comment_out_assignments(
+        runner.cells[6].source, applied)
+    assert '# [GUI-override] SECTION3_EXCLUDE_MICE =' in source
+    tab.deleteLater()
+    app.processEvents()
+
+
+def test_trim_and_affine_alignment_are_shared_by_requested_steps():
+    cells = run_gui.parse_cells('run_analysis.py')
+    settings = cells[1].source
+    step7 = cells[5].source
+    step8 = cells[6].source
+
+    assert 'def _resample_camera_epoch' in settings
+    assert 'estimate_cam_ws_alignment' in settings
+    assert 'resolve_camera_trim' in settings
+    assert "recording_type=('lfp' if is_lfp_recording else 'whole')" in settings
+    assert 'resolve_ws_trim' in step7
+    assert "recording_type='whole'" in step7
+    assert "recording_type='lfp'" in step7
+    assert 'estimate_cam_ws_alignment' in step8
+    assert 'resolve_camera_trim' in step8
+    assert 'video_frame_offset=_cam_trim.start_frame' in step8
+    assert 'cam_fs=_cam_fs' in step8
+    assert '_resample_camera_epoch(_ep, _cam_fs)' in step8
+    assert 'estimate_cam_ws_offset' not in settings
+    assert 'estimate_cam_ws_offset' not in step8
+
+    # Source cells 13/14 are the passive group steps; 15/16 are passive DLC
+    # movement. They share the validated helpers defined in the settings cell.
+    assert '_run_selected_passive_group' in cells[13].source
+    assert '_run_selected_passive_group' in cells[14].source
+    assert '_passive_movement_analysis' in cells[15].source
+    assert '_passive_movement_analysis' in cells[16].source
 
 
 def test_preview_dialogs_return_canonical_per_cell_regions():
@@ -567,17 +669,31 @@ def test_matplotlib_preview_waits_for_explicit_next():
     ax.plot([0, 1])
 
     def advance_preview():
-        observed.append(bool(run_gui._QT_FIGURE_WINDOWS
-                             and run_gui._QT_FIGURE_WINDOWS[0].isVisible()))
+        # Offscreen canvas initialization may exceed 100 ms in the full suite.
+        # Wait for the actual visible preview instead of consuming the only
+        # Next event before the dialog has finished opening.
+        if (not run_gui._QT_FIGURE_WINDOWS or not run_gui._QT_FIGURE_WINDOWS[0].isVisible()
+                or not any('[preview] shown:' in message for message in logs)):
+            return
+        timer.stop()
+        observed.append(True)
         dialog = run_gui._QT_FIGURE_WINDOWS[0]
         dialog._enable_actions()
         dialog._next()
 
-    QTimer.singleShot(100, advance_preview)
+    timer = QTimer()
+    timer.timeout.connect(advance_preview)
+    timer.start(100)
+    watchdog = QTimer()
+    watchdog.setSingleShot(True)
+    watchdog.timeout.connect(run_gui.close_all_qt_figures)
+    watchdog.start(5000)  # Fail the assertions below instead of hanging pytest.
 
     with run_gui.MatplotlibPreviewPatch(
             {'preview_figures': True}, logs.append):
         plt.show()
+    timer.stop()
+    watchdog.stop()
     plt.close(fig)  # analysis helpers close their pyplot figure after preview
     app.processEvents()
 

@@ -1361,11 +1361,29 @@ _ANALYSIS_PARAM_KIND = {
     "passive_baseline_sec": "float", "passive_record_sec": "float",
     "passive_stim_dur_sec": "float",
     # Each passive population step owns independent axes for Whole-cell and LFP.
+    "wn_group_plot_mode": "choice:Group A only|Compare A vs B",
+    "wn_group_a_cell_type": "dynamic_cell_type_all",
+    "wn_group_a_behavior": "choice:Naive|Expert",
+    "wn_group_a_go_tone": "choice:All|5.6 kHz|11 kHz",
+    "wn_group_b_cell_type": "dynamic_cell_type_all",
+    "wn_group_b_behavior": "choice:Naive|Expert",
+    "wn_group_b_go_tone": "choice:All|5.6 kHz|11 kHz",
+    "wn_group_timebin_test": "choice:Mann-Whitney|Wilcoxon|None",
+    "wn_group_bin_ms": "int",
     "wn_group_xlim": "tuple", "wn_group_vm_ylim": "tuple_or_none",
     "wn_group_lfp_ylim": "tuple_or_none",
     "wn_group_vm_heatmap_vlim": "tuple_or_none",
     "wn_group_lfp_heatmap_vlim": "tuple_or_none",
     "wn_group_vm_min_trials": "int", "wn_group_lfp_min_trials": "int",
+    "ch_group_plot_mode": "choice:Group A only|Compare A vs B",
+    "ch_group_a_cell_type": "dynamic_cell_type_all",
+    "ch_group_a_behavior": "choice:Naive|Expert",
+    "ch_group_a_go_tone": "choice:All|5.6 kHz|11 kHz",
+    "ch_group_b_cell_type": "dynamic_cell_type_all",
+    "ch_group_b_behavior": "choice:Naive|Expert",
+    "ch_group_b_go_tone": "choice:All|5.6 kHz|11 kHz",
+    "ch_group_timebin_test": "choice:Mann-Whitney|Wilcoxon|None",
+    "ch_group_bin_ms": "int",
     "ch_group_xlim": "tuple", "ch_group_vm_ylim": "tuple_or_none",
     "ch_group_lfp_ylim": "tuple_or_none",
     "ch_group_vm_heatmap_vlim": "tuple_or_none",
@@ -1387,6 +1405,24 @@ _ANALYSIS_PARAM_KIND = {
     "gonogo_rep_xlim": "tuple", "gonogo_rep_vm_ylim": "tuple_or_none",
     "gonogo_rep_lfp_ylim": "tuple_or_none",
     # passive movement params — editable ON the movement steps (like §3.2)
+    "wn_movement_plot_mode": "choice:Group A only|Compare A vs B",
+    "wn_movement_group_a_cell_type": "dynamic_cell_type_all",
+    "wn_movement_group_a_behavior": "choice:Naive|Expert",
+    "wn_movement_group_a_go_tone": "choice:All|5.6 kHz|11 kHz",
+    "wn_movement_group_b_cell_type": "dynamic_cell_type_all",
+    "wn_movement_group_b_behavior": "choice:Naive|Expert",
+    "wn_movement_group_b_go_tone": "choice:All|5.6 kHz|11 kHz",
+    "wn_movement_timebin_test": "choice:Mann-Whitney|Wilcoxon|None",
+    "wn_movement_bin_ms": "int",
+    "ch_movement_plot_mode": "choice:Group A only|Compare A vs B",
+    "ch_movement_group_a_cell_type": "dynamic_cell_type_all",
+    "ch_movement_group_a_behavior": "choice:Naive|Expert",
+    "ch_movement_group_a_go_tone": "choice:All|5.6 kHz|11 kHz",
+    "ch_movement_group_b_cell_type": "dynamic_cell_type_all",
+    "ch_movement_group_b_behavior": "choice:Naive|Expert",
+    "ch_movement_group_b_go_tone": "choice:All|5.6 kHz|11 kHz",
+    "ch_movement_timebin_test": "choice:Mann-Whitney|Wilcoxon|None",
+    "ch_movement_bin_ms": "int",
     "wn_movement_onset_z": "float", "ch_movement_onset_z": "float",
     "wn_movement_z_ylim": "tuple", "wn_vm_onset_ylim": "tuple",
     "wn_lfp_onset_ylim": "tuple_or_none",
@@ -1400,6 +1436,21 @@ _ANALYSIS_PARAM_KIND = {
     "ch_movement_lfp_min_trials": "int",
     # Section 4.5 representative intrinsic cell (GoNoGo)
     "rep_mouse": "text", "rep_cell": "int", "rep_ctype": "text",
+    "intrinsic_resting_vm_ylim": "tuple_or_none",
+    "intrinsic_baseline_ap_ylim": "tuple_or_none",
+    "intrinsic_rheobase_ylim": "tuple_or_none",
+    "intrinsic_membrane_resistance_ylim": "tuple_or_none",
+    "intrinsic_voltage_sag_ylim": "tuple_or_none",
+    "intrinsic_ap_halfwidth_ylim": "tuple_or_none",
+    "intrinsic_fi_xlim": "tuple_or_none",
+    "intrinsic_fi_ylim": "tuple_or_none",
+    "rep_fi_xlim": "tuple_or_none", "rep_fi_ylim": "tuple_or_none",
+    "rep_char_xlim": "tuple_or_none",
+    "rep_char_vm_ylim": "tuple_or_none",
+    "rep_char_current_ylim": "tuple_or_none",
+    "rep_opto_xlim": "tuple_or_none",
+    "rep_opto_vm_ylim": "tuple_or_none",
+    "rep_opto_light_ylim": "tuple_or_none",
     # Section 2.1 (first-lick selected comparison)
     "firstlick_signal": "choice:Whole-cell|LFP",
     "firstlick_lfp_region": "dynamic_lfp_region",
@@ -1481,22 +1532,44 @@ _ANALYSIS_PARAM_OWNER = {
     "passive_stim_dur_sec": 1,
     "DLC_GOODTRACK_ROOT": 1,
     # cell 13 = WN groups; cell 14 = Chords groups
+    "wn_group_plot_mode": 13,
+    "wn_group_a_cell_type": 13, "wn_group_a_behavior": 13,
+    "wn_group_a_go_tone": 13, "wn_group_b_cell_type": 13,
+    "wn_group_b_behavior": 13, "wn_group_b_go_tone": 13,
+    "wn_group_timebin_test": 13, "wn_group_bin_ms": 13,
     "wn_group_xlim": 13, "wn_group_vm_ylim": 13,
     "wn_group_lfp_ylim": 13,
     "wn_group_vm_heatmap_vlim": 13,
     "wn_group_lfp_heatmap_vlim": 13,
     "wn_group_vm_min_trials": 13, "wn_group_lfp_min_trials": 13,
+    "ch_group_plot_mode": 14,
+    "ch_group_a_cell_type": 14, "ch_group_a_behavior": 14,
+    "ch_group_a_go_tone": 14, "ch_group_b_cell_type": 14,
+    "ch_group_b_behavior": 14, "ch_group_b_go_tone": 14,
+    "ch_group_timebin_test": 14, "ch_group_bin_ms": 14,
     "ch_group_xlim": 14, "ch_group_vm_ylim": 14,
     "ch_group_lfp_ylim": 14,
     "ch_group_vm_heatmap_vlim": 14,
     "ch_group_lfp_heatmap_vlim": 14,
     "ch_group_vm_min_trials": 14, "ch_group_lfp_min_trials": 14,
     # cell 15 = WN movement step; cell 16 = Chords movement step
+    "wn_movement_plot_mode": 15,
+    "wn_movement_group_a_cell_type": 15,
+    "wn_movement_group_a_behavior": 15, "wn_movement_group_a_go_tone": 15,
+    "wn_movement_group_b_cell_type": 15,
+    "wn_movement_group_b_behavior": 15, "wn_movement_group_b_go_tone": 15,
+    "wn_movement_timebin_test": 15, "wn_movement_bin_ms": 15,
     "wn_movement_onset_z": 15, "wn_movement_z_ylim": 15, "wn_vm_onset_ylim": 15,
     "wn_lfp_onset_ylim": 15,
     "wn_movement_z_xlim": 15, "wn_vm_onset_xlim": 15,
     "wn_movement_vm_min_trials": 15,
     "wn_movement_lfp_min_trials": 15,
+    "ch_movement_plot_mode": 16,
+    "ch_movement_group_a_cell_type": 16,
+    "ch_movement_group_a_behavior": 16, "ch_movement_group_a_go_tone": 16,
+    "ch_movement_group_b_cell_type": 16,
+    "ch_movement_group_b_behavior": 16, "ch_movement_group_b_go_tone": 16,
+    "ch_movement_timebin_test": 16, "ch_movement_bin_ms": 16,
     "ch_movement_onset_z": 16, "ch_movement_z_ylim": 16, "ch_vm_onset_ylim": 16,
     "ch_lfp_onset_ylim": 16,
     "ch_movement_z_xlim": 16, "ch_vm_onset_xlim": 16,
@@ -1549,8 +1622,20 @@ _ANALYSIS_PARAM_OWNER = {
     "movement_vm_onset_ylim": 7, "movement_lfp_onset_ylim": 7,
     "movement_z_heatmap_vlim": 7, "vm_onset_heatmap_vlim": 7,
     "lfp_onset_heatmap_vlim": 7,
-    # cell 11 = SECTION 4.5 representative intrinsic cell (GoNoGo)
+    # cells 10-12 = GoNoGo displayed Steps 12-14 intrinsic/representative axes
+    "intrinsic_resting_vm_ylim": 10,
+    "intrinsic_baseline_ap_ylim": 10,
+    "intrinsic_rheobase_ylim": 10,
+    "intrinsic_membrane_resistance_ylim": 10,
+    "intrinsic_voltage_sag_ylim": 10,
+    "intrinsic_ap_halfwidth_ylim": 10,
+    "intrinsic_fi_xlim": 10, "intrinsic_fi_ylim": 10,
     "rep_mouse": 11, "rep_cell": 11, "rep_ctype": 11,
+    "rep_fi_xlim": 11, "rep_fi_ylim": 11,
+    "rep_char_xlim": 11, "rep_char_vm_ylim": 11,
+    "rep_char_current_ylim": 11,
+    "rep_opto_xlim": 12, "rep_opto_vm_ylim": 12,
+    "rep_opto_light_ylim": 12,
 }
 
 # Prompt-substring -> (form label, widget kind, default). Used to build the
@@ -2007,7 +2092,8 @@ class CellTab(QWidget):
             if default is not None and w.findText(str(default)) >= 0:
                 w.setCurrentText(str(default))
             return w
-        if kind in ("dynamic_lfp_region", "dynamic_cell_type", "dynamic_mouse"):
+        if kind in ("dynamic_lfp_region", "dynamic_cell_type",
+                    "dynamic_cell_type_all", "dynamic_mouse"):
             w = QComboBox()
             w.setEditable(True)
             if default is not None:
@@ -2029,7 +2115,7 @@ class CellTab(QWidget):
             if isinstance(by_region, dict) and by_region:
                 return sorted(str(v) for v in by_region)
             df, column = ns.get("dataset_lfp"), "Brain_Region"
-        elif kind == "dynamic_cell_type":
+        elif kind in ("dynamic_cell_type", "dynamic_cell_type_all"):
             df, column = ns.get("dataset_cells"), "Cell_type"
         else:
             frames = [ns.get("dataset_cells"), ns.get("dataset_lfp")]
@@ -2042,13 +2128,16 @@ class CellTab(QWidget):
             return sorted(v for v in values if v)
         try:
             values = df[column].dropna().astype(str).str.strip()
-            return sorted(v for v in values.unique().tolist() if v)
+            result = sorted(v for v in values.unique().tolist() if v)
+            return (["All"] + [v for v in result if v.casefold() != "all"]
+                    if kind == "dynamic_cell_type_all" else result)
         except Exception:
-            return []
+            return ["All"] if kind == "dynamic_cell_type_all" else []
 
     def _refresh_dynamic_choices(self):
         for _name, (widget, kind) in self._param_widgets.items():
-            if kind not in ("dynamic_lfp_region", "dynamic_cell_type", "dynamic_mouse"):
+            if kind not in ("dynamic_lfp_region", "dynamic_cell_type",
+                            "dynamic_cell_type_all", "dynamic_mouse"):
                 continue
             current = widget.currentText().strip()
             values = self._dynamic_values(kind)
@@ -2126,9 +2215,24 @@ class CellTab(QWidget):
                              (not family_a) and is_lfp)
                 _set_enabled("lfp_onset_heatmap_vlim",
                              (not family_a) and is_lfp)
+            for prefix in ("wn_group", "ch_group",
+                           "wn_movement", "ch_movement"):
+                mode_name = f"{prefix}_plot_mode"
+                if mode_name not in self._param_widgets:
+                    continue
+                compare = (self._param_widgets[mode_name][0].currentText()
+                           == "Compare A vs B")
+                group_b_prefix = (f"{prefix}_b" if prefix.endswith("_group")
+                                  else f"{prefix}_group_b")
+                for suffix in ("cell_type", "behavior", "go_tone"):
+                    _set_enabled(f"{group_b_prefix}_{suffix}", compare)
+                _set_enabled(f"{prefix}_timebin_test", compare)
+                _set_enabled(f"{prefix}_bin_ms", compare)
         for name in ("comparison_signal", "gonogo_rep_signal",
                      "firstlick_signal", "spont_lick_signal",
-                     "movement_family", "movement_signal"):
+                     "movement_family", "movement_signal",
+                     "wn_group_plot_mode", "ch_group_plot_mode",
+                     "wn_movement_plot_mode", "ch_movement_plot_mode"):
             if name in self._param_widgets:
                 self._param_widgets[name][0].currentTextChanged.connect(
                     lambda _text, fn=_update: fn())
@@ -2201,7 +2305,7 @@ class CellTab(QWidget):
                 applied.add(ns_name)
             except ValueError:
                 self._append_log(f"[warn] could not parse {ns_name}={raw!r}\n")
-        self._apply_exclusions_to_ns()
+        applied.update(self._apply_exclusions_to_ns())
         self._applied_params = applied
         return applied
 
@@ -2210,21 +2314,28 @@ class CellTab(QWidget):
 
         ``EXCLUDE_MICE`` / ``EXCLUDE_CELLS`` drive Whole-cell filtering.
         ``LFP_EXCLUDE_MICE`` is independent and applies only to LFP animal-level
-        datasets. For Section 3.1/3.2, the Whole-cell mouse list is also mirrored
-        into the section-specific Whole-cell lists.
+        datasets. Section 3.1/3.2 use their own Whole-cell mouse list and must
+        not overwrite the global Whole-cell list used by other sections.
         """
         ns = self.runner.ns
+        applied = set()
         if self._excl_mice is not None:
             raw_mice = self._excl_mice.text().strip()
             if raw_mice:
                 mice = ([] if raw_mice.upper() in {"NONE", "CLEAR"} else
                         [m for m in re.split(r"[,\s]+", raw_mice) if m])
-                ns["EXCLUDE_MICE"] = mice
+                if self._is_section3_cell():
+                    ns["SECTION3_EXCLUDE_MICE"] = list(mice)
+                    ns["SECTION32_EXCLUDE_MICE"] = list(mice)
+                    applied.update({"SECTION3_EXCLUDE_MICE",
+                                    "SECTION32_EXCLUDE_MICE"})
+                else:
+                    ns["EXCLUDE_MICE"] = mice
+                    applied.add("EXCLUDE_MICE")
             else:
-                mice = list(ns.get("EXCLUDE_MICE", []))
-            if self._is_section3_cell():
-                ns["SECTION3_EXCLUDE_MICE"] = list(mice)
-                ns["SECTION32_EXCLUDE_MICE"] = list(mice)
+                mice = list(ns.get(
+                    "SECTION3_EXCLUDE_MICE" if self._is_section3_cell()
+                    else "EXCLUDE_MICE", []))
         if self._excl_cells is not None:
             raw_cells = self._excl_cells.text().strip()
             cells = ([] if raw_cells.upper() in {"NONE", "CLEAR"}
@@ -2244,12 +2355,15 @@ class CellTab(QWidget):
                                      f"(use MOUSE:CELL)\n")
             if raw_cells:
                 ns["EXCLUDE_CELLS"] = cells
+                applied.add("EXCLUDE_CELLS")
         if self._lfp_excl_mice is not None:
             raw_lfp = self._lfp_excl_mice.text().strip()
             if raw_lfp:
                 ns["LFP_EXCLUDE_MICE"] = (
                     [] if raw_lfp.upper() in {"NONE", "CLEAR"} else
                     [m for m in re.split(r"[,\s]+", raw_lfp) if m])
+                applied.add("LFP_EXCLUDE_MICE")
+        return applied
 
     def _collect_input_answers(self):
         self._refresh_metadata_choices(preserve_region=True)

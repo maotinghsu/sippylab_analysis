@@ -273,7 +273,8 @@ each side. Counts/reasons are shown in the ramp tab and ramps.csv; missing ramps
 do not block Vm/LFP, and unavailable continuous signals do not discard ramps.
 Ramp units are cells split like Vm, not characterization step rheobase.
 
-The ten group tabs include movement review/results, SD, ramp rheobase, Vm/LFP traces and raw/AP-removed Vm. Native
+The twelve group tabs include movement review/results, SD, intrinsic properties,
+Optopatch, ramp rheobase, Vm/LFP traces and raw/AP-removed Vm. Native
 traces load on demand from the unchanged source; every native sample is retained
 in previews and exports, with line-path simplification disabled. No downsampling
 or min/max envelopes. Display ranges are relative to first onset and never crop the
@@ -300,6 +301,20 @@ the per-recording configurable dV/dt method (defaults CIN 10, others 15 mV/ms, 2
 Average recordings within cells/mice before metric-specific mean/SEM/N; repeated
 recordings do not inflate unit counts. Export additive HDF5 bins and
 bins_recordings/bins_units/bins_groups CSVs with validity and coverage provenance.
+
+Updated 2026-10-01: step 6 replaces the interval results above with centered
+overlapping moving windows. Width and step are editable (defaults 10 s and 1 s);
+centers align to first measured infusion onset, and only complete in-recording
+windows are shown. Native-sample means, unique AP count / valid Vm seconds, and
+complete Hann PSD windows inside each moving window provide the three metrics.
+Signal-specific QC exclusions invalidate crossing windows. Each metric subtracts
+its own selected recording PRE baseline before repeat and equal-biological-unit
+averaging. Group and Individual previews remain separate; Compare overlays any
+two distinct curves with matching signal and metric, including mixed levels.
+Batch saves `moving_recordings`, `moving_units`, `moving_groups` CSVs and HDF5
+schema `infusion_group_v8`; the legacy interval helper remains callable for old
+scripts but does not drive step 6 or its exports. General Qt settings use
+`setup_v4`, mapping an older saved `interval_s` to moving width when migrating.
 
 Voltage, power and rate interval plots show each recording's metric minus its selected PRE-window
 baseline, before repeat/unit averaging. Compute baselines directly from that
@@ -358,13 +373,32 @@ figures (also SD/rheobase) show paired units, means/SEM and unadjusted two-sided
 (N<2 unavailable, all-zero differences p=1). No between-condition or heatmap-pixel
 tests. Figures preview in Qt with navigation; output is a NEW
 Infusion_Group/run_NNN with selection/parameters JSON, numerical group_results.h5
-(group schema v6), recordings/ramps/units/statistics/skipped/bins and movement CSVs and optional SVG/PNG. Figure folders use
+(group schema v8), recordings/ramps/units/statistics/skipped/moving and movement CSVs and optional SVG/PNG. Figure folders use
 Whole_cell/<region> or LFP/<region>. Completion is published last; cancellations
 leave incomplete runs rather than overwriting old ones. Parameter/selection edits
 invalidate displayed results, preventing stale exports.
 
 The group tabs are now Datasets, AP removal, Movement detection QC, Individual movement QC,
-Movement groups, Intervals, Power, SD, Ramps, Traces.
+Movement groups, Moving summaries / compare, Power, SD, Intrinsic properties, Optopatch, Ramps, Traces.
+Updated 2026-09-28: the two saved-test tabs immediately precede Ramps. They work
+before group analysis and independently of signal inclusion, with separate
+dataset-revision, raw-cell, recording and sweep selectors. Repeated sessions
+share one cell entry per dataset; revisions are never merged. Read only the
+selected cell's characterization/Optopatch branches and intrinsic summaries,
+not its infusion/video arrays. Source stamps are checked before/after loading
+and before cached redraws; changed selections and cancelled loads clear previews.
+Vm is above saved current or measured optical TTL, on native sweep-relative time;
+saved resistance baseline/injection windows remain visible. Show saved F-I
+points, resistance/rest/sag/step-rheobase/AP summaries, counts, unavailable fields,
+rejected-sweep decisions and optical classification/override/skip reasons.
+No detection, classification, inclusion or metric is recalculated or edited.
+LFP-only sources have no cell-test entries. The toolbar exports the visible figure;
+group results and intermediate schemas are unchanged.
+Validation: 131 focused infusion regressions passed in ephys_behavior_analysis;
+the nine saved-test checks also passed after the final QC-title adjustment.
+Synthetic offscreen GUI views and PNG/SVG exports were inspected under
+`C:\CodexWorkspace\test\infusion_saved_test_views_20260928`. Real saved
+experimental cell tests were not supplied for this extension.
 Step 2 loads Vm immediately from selected catalog rows, before analysis. Per-recording
 controls expose dV/dt threshold, onset/recovery padding, minimum separation, and
 advanced onset/peak/recovery search limits. Correct the former peak-based onset
@@ -378,7 +412,7 @@ matched axes. Apply and preview persists per-recording settings; edits invalidat
 downstream results. All Vm metrics and firing-rate detections share the applied
 helper. Source intermediates stay read-only. Group v5 exports AP parameters,
 peaks/onsets/recoveries, half-open native cut indices and processing flags.
-Step 6 retains native saved ramp Vm/current with reviewed thresholds and QC.
+Ramp rheobase (step 11) retains native saved ramp Vm/current with reviewed thresholds and QC.
 General settings now use setup_v3; migration preserves valid parameters/time/bins
 and resets obsolete LFP z-score colors. AP overrides are separate ap_recordings_v1
 entries keyed by hashed source path/revision and cell/session identity. Changed
@@ -425,6 +459,173 @@ previews. Synthetic six-tab previews and all 13 exported PNG/SVG figures are in
 `.validation_infusion_group_extensions_views_01`; filter/heatmap/ramp displays were
 visually inspected. No real group dataset was analyzed. Protected legacy runners,
 video cache matching and DLC worker/training hashes match the pre-change state.
+
+## Standalone infusion-video workflow (updated 2026-09-14)
+
+`run_gui.bat` launches the analysis environment; the first screen chooses Videos
+only, Videos with WaveSurfer (new infusion GUI), Infusion group analysis, or Previous intermediate / analysis
+workflows. `video_session.py` loads standalone
+cam0 sessions, validates every decoded frame against timestamp rows and tracking,
+and computes pupil diameter, Whisker_1/face_2 displacement, and piezo baseline
+z-scores. Baseline is all finite samples before the first DO2 rising edge, using
+population SD. Empty/constant baselines produce unavailable/NaN normalized values.
+Pupil closures remain NaN, and displacement across camera-clock gaps is excluded.
+
+The video clock is the actual `host_elapsed_s` column, including its nonzero
+origin and irregular intervals. Piezo `harp_elapsed_s` was confirmed by the user
+to share session zero with video/DO2. Camera nanosecond timestamps diagnose gaps;
+host jitter and differences in camera-pulse counts cannot alone establish drops.
+Potential missing-frame detection uses only `camera_timestamp_ns`, the camera's
+accurate hardware timestamp. PC `host_elapsed_s` jitter is diagnostic only; it
+does not change detected gap rows or missing-frame estimates. Host timestamps
+still place the detected frame pairs on the existing session display axis.
+Some acquisition CSVs omit `frame_index` and `pulse_index`. For a missing
+`frame_index`, the loader assigns saved-frame row ordinals in memory and still
+requires the decoded AVI count to match timestamp rows; those ordinals do not
+establish acquisition continuity. Without `pulse_index`, the camera-pulse
+index-discontinuity audit is unavailable rather than zero. Recorded clock
+columns remain required and are never synthesized.
+Do not apply the WaveSurfer frame/FPS conversion rules to this standalone branch.
+
+`video_gui.py` has three top panels (pupil/whisker/face), two bottom panels
+(piezo/video), explicit synchronized time ranges, timestamp-driven playback,
+tracking points, infusion overlays, and raw/z-score viewing. Its wider lower
+panels require explicit x-range synchronization: pyqtgraph setXLink aligns screen
+pixels and would show different time windows across these unequal-width panels.
+The existing WaveSurfer QC APIs and layouts are unchanged.
+The visible overlay legend distinguishes yellow dashed camera-gap boundaries
+(possible missing acquisitions) from the solid yellow current-frame time marker;
+red shading is infusion TTL ON and grey pupil shading is eye closure.
+
+Tracking runs in `run_video_tracking.py` under the separate DEEPLABCUT interpreter.
+It reuses the sibling project's model configuration, DLC analyze/filter calls,
+and `clean_dlc_tracking`, with user-drawn safe zones. It never calls the destructive
+shared-temp runner. Each session output has independent tracking/analysis run
+directories with completion markers published last; raw/filtered predictions,
+cleanup settings, scorer/config, and ROIs are retained. Reopening reuses completed
+matching tracking; explicit retracking creates a separate run. See README for
+output files and validation commands. No group statistics are introduced here.
+
+Server video and sidecars are now copied with SHA-256 verification into
+`C:\DLC\VideoCache`, under treatment/dose/date-mouse folders. `video_storage.py`
+is shared stdlib code usable by both environments. A session keeps original
+source identity separate from its local processing video and records both in
+parameters. Never compare the local path/mtime with the original server identity
+when deciding whether tracking belongs to this recording.
+
+Verified copies and digest reads use extended Windows drive/UNC paths internally.
+Long DLC filenames plus `.partial` can exceed MAX_PATH even when the final name
+fits; this must work with `LongPathsEnabled=0`. Preserve ordinary paths in source
+identities and publication metadata. A failed publication can be retried from
+completed local tracking into the next numbered run without rerunning DLC.
+
+Durable outputs use `<Treatment>/<dose>mg_kg/YYYY-MM-DD_MouseID`, adding `_2`,
+`_3`, etc. for different source sessions with the same date/mouse. Reopening an
+identical source reuses its assigned folder. Undosed Saline is 0 mg/kg by explicit
+user choice. `tracking/run_001`, `analysis/run_001`, and numbered action/log
+folders replace UUID output names. Legacy manifests remain readable.
+
+Only face_2 is displayed on the QC video, alongside pupil and Whisker_1; all eight
+model points remain saved. `baseline_z` uses the mean AND population SD of valid
+samples before the FIRST DO2 rising edge. The brief proposed whole-recording SD
+change was withdrawn by the user and must not be implemented.
+
+The QC refinement action prepares/reuses raw outliers with read-only image-path
+checks and launches `whisker_dlc.refine_launch` as a directly owned
+DLC process. A durable project video is registered in `video_sets` before training.
+After napari saves/closes, the GUI asks whether to merge/train/evaluate using the
+existing training settings with guarded versioning (see below). Successful training triggers new tracking
+and QC. A failed/cancelled training leaves a session-level `inference_model.json`
+pointing to the prior completed tracking's immutable model config, even if the
+live project iteration advanced. Raw results and prior models are preserved.
+
+Refinement subset fix (2026-09-16): MTH147 Cocaine10 saved 18 CollectedData rows
+for 20 extracted images; img63352.png and img63383.png were intentionally omitted.
+The old count-equality gate incorrectly blocked both retraining and reopening.
+`run_video_refinement.validate_refinement_labels` now accepts saved subsets,
+checks table readability/coordinate columns and unique existing frame paths in
+the selected folder, and still requires CollectedData before training. It never
+adds predictions as labels, edits points, deletes images, or requires every
+bodypart to be visible. Both prepare and retrain use the same rule. Successful
+training manifests retain label counts and omitted image names. The training
+workflow still merges existing project labels; only the saved rows from this
+recording contribute. Sibling tracking code/model files are not edited.
+Validation: 248 tests passed (six existing warnings), compilation passed, and
+the actual 18-row file passed read-only validation in DEEPLABCUT. File digests
+confirmed labels, extracted images and config were unchanged; no training ran.
+
+Follow-up native-library regression: the subset validator opened pandas HDFStore
+before importing `whisker_dlc.training` (which imports h5py). On this DEEPLABCUT
+environment, h5py 3.16/HDF5 2.0.0 cannot load after PyTables 3.8/HDF5 1.14.2.
+Initialize h5py inside the validator BEFORE importing pandas/opening HDFStore.
+Reproduced both orders in fresh processes; h5py-first allows label validation,
+the full training-helper import and both HDF5 readers to work. Do not reinstall
+packages or alter model/label files for this import-order issue. Native startup
+tests must use a fresh DEEPLABCUT subprocess, not only the analysis test process
+where h5py may already be loaded. Never call retrain as part of these checks.
+Verification: 250 tests passed (six existing warnings), compile passed, and the
+actual 18-row labels plus full training-helper import passed in DEEPLABCUT with
+the GUI-style inherited analysis PATH. No real training or project changes.
+
+Iteration safety fix (2026-09-16): the user's retrain_003 exposed a separate bug:
+DLC merge_datasets warned about unfinished MTH146 Cocaine10 labels and returned
+without advancing 27. The sibling wrapper then recreated/trained iteration-27.
+The user stopped it. Dataset/model configs/logs had been rewritten; inspected
+checkpoints still had September 14 modification dates. This fix does not restore
+or claim byte-for-byte preservation of files touched by that earlier run.
+
+`video_training.py` now replaces that unsafe wrapper in this worker only; sibling
+code is unchanged. In this installed DLC, merge_datasets merely advances the
+iteration after a global-folder check; create_training_dataset does the actual
+label merge. We explicitly reserve an unused iteration above all live/dataset/
+model/evaluation numbers, select registered videos with saved CollectedData for
+the project scorer, then call the same create/train/evaluate functions/settings.
+Unfinished folders remain on disk and remain registered in the live config.
+No predictions substitute for human labels. The selected recording must qualify.
+
+A temporary project-root config contains the new iteration and eligible videos.
+Before training, compare the merged HDF5 with all selected source rows/coordinates
+and check source digests plus resolved project/iteration. Failure/cancellation
+leaves live config/old iterations untouched; a partial new iteration is occupied
+and skipped on retry. Only successful training/evaluation with new checkpoints
+activates the new iteration, atomically updating live config while retaining ALL
+video_sets entries. Live config therefore stays 27 while iteration-28 is training.
+Each run saves training_plan.json, effective_training_config.yaml and before/
+after project configs. Explicit GUI confirmation and h5py-first order remain.
+Real read-only preflight selects 28/shuffle7, 594 saved rows in 22 folders including
+MTH147's 18, and skips only unfinished MTH146 Cocaine10. No training was started.
+Validation: 272 tests passed (six existing warnings), including silent/no-op
+creation, wrong-iteration guards, merged-row/coordinate mismatches, cancellation,
+failed evaluation, missing checkpoints, concurrent edits and occupied retries.
+A fresh DEEPLABCUT subprocess exercises the actual YAML writer/reader and label
+merger on a synthetic project with model operations stubbed. The actual 594-row
+label merge was also verified in `.validation_training_real_labels_01` only;
+source-label/config digests stayed unchanged. No real training or DLC project
+writes occurred during validation.
+
+DLC 3.0.0rc9's `auxiliaryfunctions.read_config` unconditionally rewrites
+`project_path` to the config file's parent. Passing the saved config directly
+from refinement/cache or tracking/output therefore searches the wrong project
+and can create an empty shuffle registry there. `video_dlc.dlc_config_path` gives
+refinement and fallback tracking a temporary config directly in the real project
+root, with the selected snapshot's settings; it does not replace live config.yaml
+or edit saved provenance. The temporary file is removed on normal/exception exit.
+Validated against MTH146 Cocaine10 tracking: shuffle 7/snapshot 130 resolved, all
+72,008 predictions loaded, and 3,110 jump candidates reached the real DLC extraction
+handoff. Validation intercepted image/label writes; no actual retraining occurred.
+
+Explicit local-cache cleanup closes QC, checks active OS locks and durable output,
+and removes only the selected managed session's payload folders. Completed but
+unsaved local tracking blocks cleanup; partial cancelled runs may be discarded.
+Training-project videos live outside the cache and must never be removed by it.
+
+Validation on 2026-09-14: 103 tests passed. The restored project at
+`C:\DLC\Pupil_Whisker_movement-MTH-2026-01-07\config.yaml` tracked a 200-frame
+example clip from `C:\DLC\VideoCache` using DEEPLABCUT, iteration 27/shuffle 7,
+snapshot-best-130. Video, timestamp, and prediction counts matched; verified
+publication and five-panel QC rendering passed. Artifacts are in
+`.validation_video_local_02`. This was not full-recording inference or actual
+human label correction/retraining; real model weights and labels were unchanged.
 
 ## Module map
 - `config.py` — sampling rates (`WS_FS=20000`, `CAM0_FS=200`, `CAM1_FS=60`),
@@ -625,6 +826,26 @@ cropped Vm/light plot keeps the requested absolute time on its x-axis. These
 must remain literal `input()` prompts so terminal runs ask interactively and
 `run_gui.py` can expose the same values through `_INPUT_FORMS`.
 
+GoNoGo Steps 12-14 expose display-only axis limits. Step 12 owns one y-limit per
+intrinsic metric plus F-I x/y limits; categorical x positions stay automatic.
+Step 13 owns representative F-I x/y and independent continuous current-step
+time, Vm, and injected-current limits. Step 14 owns absolute-time, Vm, and light
+limits for the selected Optopatch clip. `None`/`AUTO` preserves established
+autoscaling (including the raw representative F-I -200..200 pA fallback). Axis
+limits never crop the data used for metrics or statistics.
+
+One characterization WaveSurfer file is stored as one flat master row containing
+many 2 s protocol sweeps. Before intrinsic metrics or representative plotting,
+remove only exact duplicate rows (same mouse/cell/sample rate and byte-identical
+Vm/current traces), keeping the last copy so its summary metrics survive. Split
+each remaining row into complete 2 s sweeps once and ignore an aborted trailing
+fragment. Representative output stems use compact identifiers (`C`, `FI`,
+`Char`, and `Opto`) and omit the redundant word `representative`; the enclosing
+`Representative` directory already supplies that context. The representative
+F-I curve is recalculated from those complete raw sweeps so recorded negative,
+zero, and positive current steps are retained; its displayed current axis is
+fixed at -200..200 pA, without inventing a point for an unrecorded step.
+
 ### Randomized QC preview sampling (2026-07-13)
 GoNoGo Step 6 spontaneous-lick QC, GoNoGo Section 3.1 DLC QC, and the passive
 Whitenoise/Chords movement steps prompt for how many QC samples to preview. A
@@ -681,10 +902,12 @@ Including catch rows in the tone list silently deleted good spontaneous data.
   Only the *exclusion anchor* drops them.
 - Passive (Whitenoise/Chords) sweeps have no catch trials, so they are unaffected.
 
-### Group figures split by CELL TYPE × BEHAVIOR GROUP (2026-07-09)
-Every group-level figure — GoNoGo **and** passive (Whitenoise / Chords) — is
-separated two ways: by `Cell_type` (D1 / D2 / CIN) **and** by behavior group
-(**Naive** / **Expert**). Never plot one without the other.
+### Selected passive group comparisons (updated 2026-07-21)
+Whitenoise/Chords group and movement steps each expose one selected Group A and
+an optional Group B. A group specifies `Cell_type` (D1/D2/CIN/`All`), behavior
+(`Naive`/`Expert`), and Go tone (`All`/5.6/11 kHz). Solo mode plots A only;
+comparison mode overlays A/B and supports Mann-Whitney, exact-identity Wilcoxon,
+or no test. GoNoGo retains its own selected-comparison controls.
 
 The metadata-selected **LFP** path is the explicit exception: LFP has no neuronal
 cell type, so figures split by behavior group only and use one animal as the
@@ -700,20 +923,44 @@ animal N.
   mode — that branch skips the GoNoGo pooling loop entirely.
 - Cells classifying as `'Other'` are **dropped**, not lumped into a third bucket.
   This matches GoNoGo Section 2, which only ever loops `['Naive', 'Expert']`.
-- Passive helpers take a `behavior_group=` kwarg beside `cell_type=`:
-  `_build_passive_dataset(...)` filters rows. Passive movement Family A pools
-  tone-aligned DLC trials across every cell of a mouse, applies eligibility after
-  pooling, and plots one mean per mouse by behavioral subgroup (Chords retains
-  its Expert Go-tone split). Family B remains cell type × plain Naive/Expert;
-  it never uses the Go-tone split, so missing tone assignment cannot remove a
-  cell from spontaneous-movement Vm/LFP.
+- A concrete cell type keeps cells as the statistical unit for passive response
+  and movement Family B figures. `All` pools every selected cell within a mouse
+  before minimum-trial eligibility, producing one mouse mean. Movement Family A
+  always uses mice; its cell-type selector controls which recordings contribute.
+  A specific-type-vs-`All` comparison is visual only because its statistical
+  units differ.
 - Only make the output directory **after** the `n_cells == 0` guard — with the
   split there are 2× the combinations and most are empty for any given dataset.
 
-**Chords only:** the Expert group is additionally sub-split by the mouse's **Go
-tone** (5.6 kHz vs 11 kHz) → subgroups `Naive`, `Expert_5p6kHz`, `Expert_11kHz`.
-Naive stays whole (the Go tone only carries meaning once the mouse has learned it).
-Whitenoise and GoNoGo keep the plain Naive/Expert split.
+Go-tone filtering is available for either behavior group in both passive tasks
+and both movement families. `All` does not require a recovered assignment;
+choosing 5.6 or 11 kHz excludes and logs mice without a usable GoNoGo tone row.
+
+Passive Chords Sound IDs are eight real frequency bands (there is no ID-9
+`No Chord` bucket): 2=4.0-5.7, 3=5.1-7.3, 4=6.5-9.4, 5=8.3-12,
+6=10.6-15.3, 7=13.6-19.6, 8=17.4-25, and 9=22.2-31.9 kHz. Keep
+`config.CHORD_MAP` as the canonical label source for response, movement, and
+representative panels.
+
+Selected passive Chords panels use the Go/NoGo `bwr` heatmap style and original
+font sizes. A solo Group A trace is black; in A-vs-B mode, A is blue and B is
+red. Panels use compact frequency-plus-`n` headings and sample-counted filenames
+(for example,
+`Chords_D1_Naive_dVm_by_band_group_n10`). Keep their output directory shallow
+because the dated lab-share path is already close to the Windows path limit.
+Passive movement outputs follow the same rule: no group-name directory, compact
+sample-counted stems, abbreviated `TA`/`On` folders and signal names, and
+path-safe `_pvals.csv`/`_samples.csv` companions. **Keep output filenames
+abbreviated** throughout future work; the dated UNC lab-share prefix is already
+long, so never reintroduce verbose phrases when a clear short token exists.
+GoNoGo Step 9 tone-aligned movement stems must include the selected
+`movement_tone_signal` value using the abbreviated token `MovTone_<signal>`.
+
+Analysis output hierarchy is recording type before brain region:
+`<date>/<Analysis>/Whole_cell/<region>` and
+`<date>/<Analysis>/LFP/<region>`. Never place the brain region directly beneath
+the analysis folder. This shared hierarchy applies to GoNoGo, Whitenoise, and
+Chords.
 
 - Go/NoGo tone assignment is **counterbalanced per mouse**, so the tone is a
   property of the MOUSE, not of a sweep — and there is **no metafile column** for
@@ -722,8 +969,8 @@ Whitenoise and GoNoGo keep the plain Naive/Expert split.
   in `final_master_dataset` even when `ANALYSIS_TYPE == 'chords'`. Passive sweeps
   carry chord/noise Sound IDs, so the tone can never be read from them. Cached per
   mouse (`_GO_TONE_CACHE`), including the `None` result.
-- A mouse with Chords sweeps but **no usable GoNoGo sweep** has no derivable Go
-  tone; those cells are **skipped and named in the log**, never silently pooled.
+- A mouse with passive sweeps but **no usable GoNoGo sweep** has no derivable Go
+  tone; it remains eligible for `All` and is skipped/logged for a specific tone.
 - `_tone_tag('5.6 kHz') -> '5p6kHz'` for paths/filenames (no spaces or dots);
   `_group_display('Expert_5p6kHz') -> 'Expert, 5.6 kHz Go tone'` for figure titles.
   Never put the raw label in a path.
@@ -814,15 +1061,19 @@ not render a separate `analysis_pipeline` figure; parameter snapshots are text
 only.
 
 ### Event ↔ WaveSurfer alignment — THE canonical rule (read this before touching any slicing)
-There are **two clocks** in every sweep and they are **offset by seconds** (not
-a rate/drift difference — the slope is exactly `WS_FS/CAM0_FS`; only the origin
-differs, because WaveSurfer arms before the camera starts):
+There are **two clocks** in every sweep. They are offset by seconds and some
+recordings also have a different effective cam0 rate than the configured/video-
+header value. Fit the stored pre-aligned pairs as
+`Wavesurfer = slope * cam0_index + offset`; do not force
+`slope = WS_FS/CAM0_FS`. MTH066, for example, fits about 199.992 WS samples per
+frame, or 100.004 Hz at `WS_FS=20000`, although its AVI header reports 200 FPS:
 
 - **WaveSurfer clock** (`WS_FS = 20000`): Vm, LFP, the lick analog trace
   (`Sweep_ws_Vm` / `Sweep_ws_LFP` / `Sweep_ws_licks`), and the tone
   **`Wavesurfer`** column in `Bonsai_StateTransitions`.
-- **Camera clock** (`CAM0_FS = 200`): all DLC / movement signals (pupil, whisker,
-  face — one sample per video frame). The video-aligned camera frame of each
+- **Camera clock** (`CAM0_FS = 200` is the standardized output-grid default):
+  all DLC / movement signals (pupil, whisker, face — one sample per native video
+  frame). The video-aligned camera frame of each
   Bonsai row is the **`cam0_index`** column (built by `align_gostate_behavior`
   from `Camera_timestamp` / `Camera_harp_timestamp`).
 
@@ -836,9 +1087,9 @@ differs, because WaveSurfer arms before the camera starts):
   the naive `_ws_to_cam` is a **fallback only** for old data with no `cam0_index`.
 - Detecting a movement onset in **camera frames** and then slicing **Vm**
   (WaveSurfer-native) around it? Map the frame to a WaveSurfer sample with the
-  **per-sweep offset**: `ws = (WS_FS/CAM0_FS) * cam_frame + offset`, where
-  `offset = median(tone_Wavesurfer − ratio * tone_cam0_index)` over that sweep's
-  tone rows. This is the `offset=` argument of
+  **per-sweep affine fit**: `ws = slope * cam_frame + offset`, with
+  `cam_fs = WS_FS/slope`. The analysis passes that effective `cam_fs` plus the
+  fitted `offset=` through
   `filter_spontaneous_movements` (threaded through `spontaneous_pupil_events`,
   `directional_pupil_onsets`, `spontaneous_movement_events`); `run_analysis.py`
   Section 3.1 computes `_cam_ws_offset` per sweep and prints an `[align]` line.

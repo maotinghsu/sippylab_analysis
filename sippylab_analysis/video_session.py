@@ -87,7 +87,15 @@ def load_session(video, log=lambda message: None, cancel=lambda: False,
     folder = video.parent
     identity = video_identity(video)
     frames = _read_csv(folder / "VideoTimestamps_cam0.csv",
-                       ["frame_index", "host_elapsed_s", "camera_timestamp_ns"])
+                       ["host_elapsed_s", "camera_timestamp_ns"])
+    frame_index_source = "recorded" if "frame_index" in frames else "row_order"
+    if frame_index_source == "recorded":
+        frames["frame_index"] = pd.to_numeric(frames.frame_index, errors="raise")
+    else:
+        # An omitted frame_index means saved-frame row order, not acquisition
+        # continuity. Only the camera hardware clock can diagnose missed frames.
+        frames.insert(0, "frame_index", np.arange(len(frames), dtype=np.int64))
+        log("VideoTimestamps_cam0.csv has no frame_index; using saved-frame row order.")
     if not np.array_equal(frames.frame_index.to_numpy(), np.arange(len(frames))):
         raise ValueError("VideoTimestamps_cam0.csv: frame_index must be consecutive from 0.")
     _ordered(frames.host_elapsed_s, "Video host clock")
@@ -97,6 +105,7 @@ def load_session(video, log=lambda message: None, cancel=lambda: False,
     camera_s = (frames.camera_timestamp_ns - frames.camera_timestamp_ns.iloc[0]).to_numpy() / 1e9
     camera = interval_report(camera_s)
     camera["timestamp_column"] = "camera_timestamp_ns"
+    camera["frame_index_source"] = frame_index_source
     # PC intervals are reported as jitter diagnostics, never as missing frames.
     host = interval_report(frames.host_elapsed_s)
     host["long_interval_count"] = len(host.pop("gaps"))
@@ -126,11 +135,16 @@ def load_session(video, log=lambda message: None, cancel=lambda: False,
     pulse_audit = None
     camera_pulses = folder / "CameraPulses_cam0.csv"
     if camera_pulses.exists():
-        pulses = _read_csv(camera_pulses, ["pulse_index", "harp_elapsed_s"])
+        pulses = _read_csv(camera_pulses, ["harp_elapsed_s"])
         if len(pulses):
             _ordered(pulses.harp_elapsed_s, "Camera pulse clock")
             pulse_audit = interval_report(pulses.harp_elapsed_s)
-            pulse_audit["index_discontinuities"] = int(np.sum(np.diff(pulses.pulse_index) != 1))
+            if "pulse_index" in pulses:
+                pulses["pulse_index"] = pd.to_numeric(pulses.pulse_index, errors="raise")
+                pulse_audit["index_discontinuities"] = int(np.sum(np.diff(pulses.pulse_index) != 1))
+            else:
+                # A missing index cannot establish whether pulses were skipped.
+                pulse_audit["index_discontinuities"] = None
     log("Decoding every cam0 frame to verify video/timestamp correspondence...")
     cap = cv2.VideoCapture(str(video))
     if not cap.isOpened():

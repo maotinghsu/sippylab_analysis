@@ -216,31 +216,33 @@ intermediates, not videos, raw acquisitions, characterization files or DLC.
    once across cell rows. Vm, Power and Ramps also separate
    existing Group and Individual result lists; SD remains group-only and Traces
    remains individual-only.
-3. **Vm / interval summaries:** select a treatment/dose/Whole-cell-region/cell-type result.
+3. **Moving summaries / compare:** select a treatment/dose/Whole-cell-region/cell-type result.
    Review paired cell means, means/SEM and POST−PRE change. Complete recording
    pairs are averaged equally within each mouse/date/raw-cell before group
    summaries. Mice counts are reported alongside cell N.
-   The **Vm / interval summaries** tab also offers recording and group time
+   The **Moving summaries / compare** tab offers recording and group time
    courses for mean Vm, mean filtered LFP, Vm/LFP band power and Vm firing rate.
-   Set **Interval duration (s)** in the tab, then **Apply / recalculate intervals**.
-   The default is 10 seconds. Bins align to first infusion onset: [-10,0), [0,10), [10,20), etc.,
-   over the full recording. Mean Vm and its power use AP-removed Vm. Firing rate
+   Set **Moving window (s)** and **Step (s)** in the tab, then apply/recalculate.
+   Defaults are 10 and 1 seconds. Window centers align to first infusion onset;
+   only full windows inside the recording are shown. Mean Vm and its power use AP-removed Vm. Firing rate
    counts unique AP peaks on recorded Vm using the applied per-recording AP
-   detector and divides by valid recorded seconds; silent valid bins are zero.
-   **Interval power band low/high** controls default to 1-10 Hz and affect only
-   these summaries. Average complete Hann windows within each bin, then integrate
+   detector and divides by valid recorded seconds; silent valid windows are zero.
+   **Moving power band low/high** controls default to 1-10 Hz and affect only
+   these summaries. Average complete Hann windows within each moving window, then integrate
    PSD over that band (mV² or µV²). Existing minimum coverage applies to full
-   selected-duration bins, including partial edges; missing coverage remains a gap.
-   Voltage, firing-rate and power curves show **interval value minus that recording's PRE baseline**.
+   selected-duration windows; windows crossing QC exclusions remain unavailable.
+   Voltage, firing-rate and power curves show **moving value minus that recording's PRE baseline**.
    Power differences use **mV² for Vm** and **µV² for LFP**, without division by SD.
    PRE is the window selected in step 1. Baselines use native
    processed-sample means, mean PSD integrated over the same selected band, or
    AP count / valid seconds. They are calculated directly from PRE, independently
-   of bin boundaries. Missing baseline coverage makes differences unavailable;
+   of moving boundaries. Missing baseline coverage makes differences unavailable;
    valid silent baselines are zero. Absolute values and baselines remain exported.
    Group curves average repeats within cells (Vm) or mice (LFP) before group
-   mean/SEM, with metric-specific N. Exported bins_recordings/bins_units/
-   bins_groups CSVs and HDF5 contain absolute values, baselines, differences,
+   mean/SEM, with metric-specific N. Group, Individual and Compare preview tabs
+   separate result lists; Compare overlays any two distinct curves with the same
+   signal and metric, including one group plus one recording. Exported
+   moving_recordings/moving_units/moving_groups CSVs and HDF5 contain absolute values, baselines, differences,
    counts, coverage and unavailable-value reasons. Differences are formed within
    recordings before averaging repeats and biological units.
 4. **Power / heatmaps:** choose individual or group heatmaps, pre/post PSD curves
@@ -270,7 +272,25 @@ intermediates, not videos, raw acquisitions, characterization files or DLC.
    These windows affect SD only; other comparisons and interval baselines retain
    step 1's windows. Defaults are PRE=-60..0 from first infusion onset and
    POST=0..60 from final infusion offset. SD-specific bounds and coverage are exported.
-6. **Ramp rheobase:** inspect saved reviewed PRE/POST means in pA, accepted/expected
+6. **Intrinsic properties and Optopatch previews (tabs 9 and 10):** after loading
+   intermediates, select a **Dataset / revision**, **Raw cell**, and **Load saved tests**.
+   These tabs work before group analysis and are independent of Vm/LFP/ramp
+   selection checkboxes. Each raw cell appears once per dataset, even with multiple
+   infusion sessions; source revisions remain explicit separate choices.
+   Select **Recording** and **Sweep** to inspect every native sample, with Vm above
+   injected current or measured optical TTL and time from the test sweep's start.
+   Intrinsic previews shade stored baseline/injection windows and offer a **Saved
+   F-I (all cell sweeps)** view using stored points without averaging.
+   The scrollable summary shows stored resistance, resting Vm, sag, step rheobase,
+   available AP amplitude/half-width values, counts, and sweep QC reasons.
+   Optopatch shows saved ON/OFF means, response difference, thresholds, genotype,
+   proposed/final type, confirmation and override/skip reasons. Rejected sweeps
+   remain browsable. Older absent fields display **Not saved**, and missing tests
+   or LFP-only datasets show explanatory messages rather than fabricated results.
+   These are read-only previews: no reanalysis, classification or QC edits, no new
+   approval gates, and no source-file writes. Use the plot toolbar to zoom/pan or
+   save the displayed figure; these previews are separate from bulk group exports.
+7. **Ramp rheobase (tab 11):** inspect saved reviewed PRE/POST means in pA, accepted/expected
    sweep counts and eligibility reasons. Default: at least one accepted sweep and
    a finite mean on each side. **Require all three accepted ramp sweeps per side**
    switches to strict 3/3 PRE and POST. Missing ramps only exclude this comparison.
@@ -282,7 +302,7 @@ intermediates, not videos, raw acquisitions, characterization files or DLC.
    threshold marker, acceptance and exclusion reason. Every native sample is
    retained. Missing ramps show an unavailable message. Figure export includes
    each recorded PRE/POST sweep, including rejected sweeps with their QC status.
-7. **Vm / LFP traces:** select a recording and click **Load / refresh traces**.
+8. **Vm / LFP traces (tab 12):** select a recording and click **Load / refresh traces**.
    Recorded Vm with APs is above filtered LFP, with shared time and independent
    voltage axes; a single available signal uses one panel. The separate LFP
    before/after selector choice retains filter diagnostics. Grey is infusion, purple is
@@ -300,7 +320,7 @@ Heatmap display-only edits retain numerical results; display_settings.json
 and the HDF5 preserve the applied display choices.
 
 Successful analysis settings and valid heatmap settings persist between launches
-in user-local Qt settings (`Sippylab/InfusionGroup`, `setup_v3`). Migrate older
+in user-local Qt settings (`Sippylab/InfusionGroup`, `setup_v4`). Migrate older
 settings while retaining analysis parameters and display time/bin controls; reset
 old z-score colors to automatic nonnegative PSD limits. Recording selections and
 paths are not stored. AP overrides use separate `ap_recordings_v1` entries keyed by
@@ -336,9 +356,9 @@ each heatmap column is one segment's spectrum, not a separate multi-segment Welc
 average. Integrating the chosen band yields power. Absolute PSD (mV²/Hz or µV²/Hz)
 and power (mV² or µV²) are used for plots and exports. No group power z-scores
 are computed. Heatmaps average density within their display bands. PRE/POST plots
-show absolute values; interval plots subtract mean PRE power in the same band
+show absolute values; moving plots subtract mean PRE power in the same band
 before averaging repeats and biological units. Missing baseline coverage prevents
-interval differences but does not suppress otherwise valid absolute POST spectra.
+moving differences but does not suppress otherwise valid absolute POST spectra.
 Constant valid PRE power is a usable baseline.
 
 Individual grey shading marks actual measured infusion ON intervals, retaining
@@ -357,11 +377,11 @@ Saved output:
 ```text
 Infusion_Group/run_NNN/
   parameters.json, selection.json, display_settings.json
-  group_results.h5             # infusion_group_v7; movement QC/events/epochs plus group minimum and included counts
+  group_results.h5             # infusion_group_v8; moving summaries and movement QC/groups
   recordings.csv              # bounds, means, SD, coverage, power, processing, reasons
   ramps.csv                   # reviewed means, accepted/expected counts, eligibility
   units.csv, statistics.csv, skipped.csv
-  bins_recordings.csv, bins_units.csv, bins_groups.csv
+  moving_recordings.csv, moving_units.csv, moving_groups.csv
   movement_reviews.csv, movement_events.csv, movement_recordings.csv
   movement_units.csv, movement_groups.csv
   Movement/<event_type>/<region>/*.png, *.svg
@@ -376,7 +396,7 @@ If a source changes after
 selection, reload/reanalyze before previewing it. Exported trace figures cover the
 full recording; an interactive shorter preview range is display-only.
 
-Group v6 numerical structure:
+Group v8 numerical structure:
 
 ```text
 records[]/metadata/ap_removal/                  # effective per-recording settings
@@ -384,9 +404,10 @@ records[]/signals/{vm,lfp}/spectrum/
   psd, pre/post_psd, normalization=none, psd_units, power_units
   pre/post_comparison_power, coverage, windows, reason
   native_frequency_spacing_hz, effective_window_s
-records[]/signals/{vm,lfp}/bins/
+records[]/signals/{vm,lfp}/moving/
   power, baseline_power, power_delta, power_units, power_normalization=pre_subtraction
-  coverage, reasons, means and mean_delta; Vm firing_rate and firing_rate_delta
+  start_s, end_s, time_s, window_s, step_s, coverage, reasons, means and mean_delta
+  Vm firing_rate and firing_rate_delta
 records[]/signals/vm/ap_removal/
   parameters/, method, sampling_rate_hz
   peak_indices, onset_indices, recovery_indices
@@ -394,7 +415,7 @@ records[]/signals/vm/ap_removal/
   flags, flagged_spikes, window_convention
 groups[]/
   power_normalization=none, comparison_power_statistics, units[]/comparison_power_pair
-  native_frequency_spacings_hz, bins/metrics/power_delta/
+  native_frequency_spacings_hz, moving/metrics/power_delta/
 records[]/movement/
   approvals, events (including infusion-period detections), types/{event_type}/periods/{pre,post}/
   count, valid_duration_s, coverage, rate_hz, traces/{vm,lfp}/events, mean

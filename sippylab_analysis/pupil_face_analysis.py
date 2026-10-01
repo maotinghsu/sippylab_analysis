@@ -304,6 +304,7 @@ def analyze_dlc_sweep(df_dlc, sound_ws_indices,
         'whisker_spont_ws_indices': whisk_spont,
         'sound_ws_indices': list(sound_ws_indices or []),
         'offset': float(offset),
+        'cam_fs': float(cam_fs),
     }
 
 

@@ -27,6 +27,7 @@ from sippylab_analysis.analysis_helpers import (
 
 def plot_vm_with_stimulus(vm_traces, stimulus_traces, fs, stimulus_ylabel,
                           title, stimulus_color='#2b6cb0', time_start_s=0.0,
+                          xlim=None, vm_ylim=None, stimulus_ylim=None,
                           save_dir=None, save_name_base=None, preview=False,
                           **save_kwargs):
     """Plot synchronized black Vm traces above current or optical stimulus.
@@ -59,6 +60,12 @@ def plot_vm_with_stimulus(vm_traces, stimulus_traces, fs, stimulus_ylabel,
     ax_vm.set_title(title, fontweight='bold')
     ax_stim.set_xlabel('Time (s)', fontweight='bold')
     ax_stim.set_ylabel(stimulus_ylabel, fontweight='bold')
+    if xlim is not None:
+        ax_stim.set_xlim(*xlim)
+    if vm_ylim is not None:
+        ax_vm.set_ylim(*vm_ylim)
+    if stimulus_ylim is not None:
+        ax_stim.set_ylim(*stimulus_ylim)
     sns.despine(ax=ax_vm)
     sns.despine(ax=ax_stim)
     save_figure_multi(fig, save_dir, save_name_base, **save_kwargs)
@@ -904,7 +911,7 @@ def _draw_brackets(ax, stats, groups_dict, x_positions):
 
 def scatter_with_mean(ax, groups_dict, ylabel, title,
                       celltype_order, celltype_color,
-                      x_positions=None, show_stats=True):
+                      x_positions=None, show_stats=True, ylim=None):
     """
     Open-circle individual cells + closed mean ± SEM per group.
     Pairwise Mann-Whitney brackets above.
@@ -954,12 +961,16 @@ def scatter_with_mean(ax, groups_dict, ylabel, title,
             ax.set_title(f"{title}\nKruskal-Wallis p = {kw_p:.3g}", fontweight='bold')
         _draw_brackets(ax, dunn_results, groups_dict, x_positions)
 
+    if ylim is not None:
+        ax.set_ylim(*ylim)
+
     sns.despine(ax=ax)
     return ax
 
 
 def plot_fi_curve(df_intr, celltype_order, celltype_color,
                   fi_rate_scale=1.0, fi_current_scale=1.0,
+                  xlim=None, ylim=None,
                   save_dir=None, save_name_base='PanelG_FIcurve',
                   save_figures=True, save_svg=True, save_png=True,
                   png_dpi=300, preview=True):
@@ -1034,6 +1045,10 @@ def plot_fi_curve(df_intr, celltype_order, celltype_color,
     ax.set_xlabel('Current (pA)', fontweight='bold')
     ax.set_ylabel('AP (Hz)', fontweight='bold')
     ax.set_title('F-I curve', fontweight='bold')
+    if xlim is not None:
+        ax.set_xlim(*xlim)
+    if ylim is not None:
+        ax.set_ylim(*ylim)
     sns.despine(ax=ax)
     save_figure_multi(fig, save_dir, save_name_base,
                       save_figures, save_svg, save_png, png_dpi)
@@ -1043,6 +1058,7 @@ def plot_fi_curve(df_intr, celltype_order, celltype_color,
     
 def intrinsic_by_expertise_plot(df_intr, metric_col, ylabel, title,
                                  celltype_order, celltype_color,
+                                 ylim=None,
                                  save_dir=None, save_name_base=None,
                                  save_figures=True, save_svg=True,
                                  save_png=True, png_dpi=300,
@@ -1145,6 +1161,8 @@ def intrinsic_by_expertise_plot(df_intr, metric_col, ylabel, title,
         ax.set_ylabel(ylabel, fontweight='bold')
         ax.set_title(f'{ctype}', fontweight='bold', color=color)
         ax.axhline(0, color='k', linewidth=0.8, alpha=0.4)
+        if ylim is not None:
+            ax.set_ylim(*ylim)
         sns.despine(ax=ax)
 
     fig.suptitle(title, fontweight='bold', fontsize=13)
@@ -1647,11 +1665,23 @@ def _baseline_subtract_trials(trials, time_x, baseline_window=(-0.2, 0.0)):
     return out
 
 
+def _passive_level_display(label):
+    """Show only the frequency range for canonical Chords panel labels."""
+    text = str(label)
+    if text.casefold().startswith('chord ') and '(' in text and text.endswith(')'):
+        return text[text.find('(') + 1:-1]
+    return text
+
+
 def plot_passive_level_panels(level_traces, level_labels,
                               fs=20000, baseline_sec=0.2, record_sec=0.3,
                               stim_dur_sec=0.1, xlim=None, ylim=None,
                               title='', ylabel='ΔVm (mV)',
                               stim_colors=None, ncols=4, unit='cell',
+                              level_traces_b=None, label_a='Group A',
+                              label_b='Group B', color_a='#1f77b4',
+                              color_b='#d62728', unit_b=None,
+                              timebin_test='None', pval_bin_ms=50,
                               baseline_window=(-0.2, 0.0),
                               save_dir=None, save_name_base=None,
                               save_figures=True, save_svg=True, save_png=True,
@@ -1660,12 +1690,12 @@ def plot_passive_level_panels(level_traces, level_labels,
 
     Matches the reference passive figures (Whitenoise dB / Chords): a shaded
     stimulus window [0, ``stim_dur_sec``], time on the x-axis (stimulus at 0), a
-    bold black mean. Traces are baseline-subtracted (pre-stimulus mean) so ΔVm≈0
-    before the stimulus.
+    group means styled like Go/NoGo (blue for A, red for B). Traces are
+    baseline-subtracted (pre-stimulus mean) so ΔVm≈0 before the stimulus.
 
     What is drawn AROUND the mean depends on the statistical unit:
       * GROUP analysis -> one MEAN trace per ``cell``, ``animal``, or ``mouse``:
-        a grey band showing the CORRECTED SEM across samples when N > 1.
+        a matching translucent band showing the corrected SEM when N > 1.
         Individual sample traces are NOT drawn. With N = 1, only the mean is
         drawn because SEM is undefined.
       * REPRESENTATIVE analysis -> one trace PER TRIAL for a single cell
@@ -1696,37 +1726,109 @@ def plot_passive_level_panels(level_traces, level_labels,
     time_x = np.linspace(-baseline_sec, record_sec,
                          int((baseline_sec + record_sec) * fs) + 1)
     any_data = False
+    comparison = level_traces_b is not None
+    unit_b = unit if unit_b is None else unit_b
+    pvalue_rows = []
     for ax, label in zip(axes_flat, labels):
+        display_label = _passive_level_display(label)
         traces = _baseline_subtract_trials(level_traces.get(label, []), time_x,
                                            baseline_window)
+        traces_b = (_baseline_subtract_trials(
+            level_traces_b.get(label, []), time_x, baseline_window)
+            if comparison else [])
         # Shaded stimulus window.
         shade = (stim_colors or {}).get(label, '#cccccc')
         ax.axvspan(0.0, stim_dur_sec, color=shade, alpha=0.45, lw=0, zorder=0)
-        ax.axvline(0, color='k', lw=0.8, alpha=0.5, zorder=1)
-        if traces:
+        ax.axvline(0, color='orange', lw=1.2, alpha=0.9, zorder=1)
+        if traces or traces_b:
             any_data = True
-            mat = np.vstack(traces)
-            mean = np.nanmean(mat, axis=0)
+            if comparison:
+                for selected, color, group_label in (
+                        (traces, color_a, label_a),
+                        (traces_b, color_b, label_b)):
+                    if not selected:
+                        continue
+                    mat = np.vstack(selected)
+                    mean = np.nanmean(mat, axis=0)
+                    if mat.shape[0] > 1:
+                        se = sem(mat, axis=0, nan_policy='omit')
+                        ax.fill_between(time_x, mean - se, mean + se,
+                                        facecolor=color, edgecolor='none',
+                                        alpha=0.18, lw=0, zorder=5)
+                    ax.plot(time_x, mean, color=color, lw=1.8,
+                            label=group_label, zorder=6)
+                ax.set_title(
+                    f'{display_label}\n(n={len(traces)} vs n={len(traces_b)})',
+                    fontweight='bold')
+                ax.legend(frameon=False, fontsize=8, loc='upper right')
+
+                centers = pvalues = None
+                if timebin_test == 'Mann-Whitney':
+                    centers, pvalues = per_bin_mannwhitney(
+                        traces, traces_b, fs=fs, bin_ms=pval_bin_ms,
+                        baseline_sec=baseline_sec)
+                elif timebin_test == 'Wilcoxon':
+                    if traces and len(traces) == len(traces_b):
+                        arr_a, arr_b = np.vstack(traces), np.vstack(traces_b)
+                        n_samples = min(arr_a.shape[1], arr_b.shape[1])
+                        bin_size = max(1, int((pval_bin_ms / 1000.0) * fs))
+                        n_bins = n_samples // bin_size
+                        pvalues = np.full(n_bins, np.nan)
+                        for i in range(n_bins):
+                            start, stop = i * bin_size, (i + 1) * bin_size
+                            va = np.nanmean(arr_a[:, start:stop], axis=1)
+                            vb = np.nanmean(arr_b[:, start:stop], axis=1)
+                            keep = np.isfinite(va) & np.isfinite(vb)
+                            va, vb = va[keep], vb[keep]
+                            if len(va) >= 2:
+                                try:
+                                    pvalues[i] = (
+                                        1.0 if np.allclose(va, vb) else
+                                        wilcoxon(va, vb,
+                                                 alternative='two-sided').pvalue)
+                                except ValueError:
+                                    pvalues[i] = np.nan
+                        centers = ((np.arange(n_bins) * bin_size
+                                    + bin_size / 2.0) / fs - baseline_sec)
+                elif timebin_test != 'None':
+                    raise ValueError(
+                        "timebin_test must be 'Mann-Whitney', 'Wilcoxon', or 'None'")
+                if centers is not None and pvalues is not None:
+                    for center, pvalue in zip(centers, pvalues):
+                        pvalue_rows.append({
+                            'level': label, 'time_s': float(center),
+                            'p_value': float(pvalue), 'test': timebin_test,
+                        })
+                    significant = np.asarray(pvalues) < 0.05
+                    if np.any(significant):
+                        ax.scatter(np.asarray(centers)[significant],
+                                   np.full(np.count_nonzero(significant), 0.02),
+                                   marker='s', s=9, color='black', clip_on=False,
+                                   transform=ax.get_xaxis_transform(), zorder=10)
+            elif traces:
+                mat = np.vstack(traces)
+                mean = np.nanmean(mat, axis=0)
             # GROUP figure: mean ± SEM across statistical samples ONLY — the
             # individual cell/animal/mouse traces are NOT drawn. With one
             # sample, draw only its mean because SEM is undefined.
             # REPRESENTATIVE figure (unit='trial'): one cell's raw trials + their
             # mean, with NO SEM band (a single cell's trial-to-trial spread is not
             # a population estimate, so a SEM band there is misleading).
-            if unit in ('cell', 'animal', 'mouse'):
-                if mat.shape[0] > 1:
-                    se = sem(mat, axis=0, nan_policy='omit')
-                    ax.fill_between(time_x, mean - se, mean + se,
-                                    facecolor='0.7', edgecolor='none',
-                                    alpha=0.9, lw=0, zorder=5)
-            else:
-                for tr in traces:                   # representative: show trials
-                    ax.plot(time_x, tr, color='0.75', lw=0.6, alpha=0.55, zorder=2)
-            ax.plot(time_x, mean, color='k', lw=1.6, zorder=6)
-            ax.set_title(f'{label}\n(n={mat.shape[0]} {unit}s)',
-                         fontweight='bold')
+                if unit in ('cell', 'animal', 'mouse'):
+                    if mat.shape[0] > 1:
+                        se = sem(mat, axis=0, nan_policy='omit')
+                        ax.fill_between(time_x, mean - se, mean + se,
+                                        facecolor='0.7', edgecolor='none',
+                                        alpha=0.9, lw=0, zorder=5)
+                else:
+                    for tr in traces:               # representative: show trials
+                        ax.plot(time_x, tr, color='0.75', lw=0.6,
+                                alpha=0.55, zorder=2)
+                ax.plot(time_x, mean, color='k', lw=1.6, zorder=6)
+                ax.set_title(f'{display_label}\n(n={mat.shape[0]})',
+                             fontweight='bold')
         else:
-            ax.set_title(f'{label}\n(no {unit}s)', fontweight='bold')
+            ax.set_title(f'{display_label}\n(n=0)', fontweight='bold')
         if xlim:
             ax.set_xlim(*xlim)
         if ylim:
@@ -1750,6 +1852,8 @@ def plot_passive_level_panels(level_traces, level_labels,
     if preview:
         plt.show(block=True)
     plt.close(fig)
+    return pd.DataFrame(pvalue_rows,
+                        columns=['level', 'time_s', 'p_value', 'test'])
 
 
 def plot_passive_level_heatmaps(level_cell_means, level_labels,
@@ -1757,6 +1861,7 @@ def plot_passive_level_heatmaps(level_cell_means, level_labels,
                                 xlim=None, cmap='bwr', vmin=-15, vmax=15,
                                 title='', cbar_label='ΔVm (mV)',
                                 row_unit='cell',
+                                row_ids=None, return_order=False,
                                 sort_window=(0.0, 0.1),
                                 baseline_window=(-0.2, 0.0),
                                 ncols=4, save_dir=None, save_name_base=None,
@@ -1794,19 +1899,28 @@ def plot_passive_level_heatmaps(level_cell_means, level_labels,
 
     any_data = False
     last_mesh = None
+    ordered_rows = {}
     for ax, label in zip(axes_flat, labels):
+        display_label = _passive_level_display(label)
         means = _baseline_subtract_trials(level_cell_means.get(label, []),
                                           time_x, baseline_window)
         if not means:
-            ax.set_title(f'{label}\n(no {row_unit}s)', fontweight='bold')
+            ax.set_title(f'{display_label}\n(n=0)', fontweight='bold')
             ax.set_yticks([])
             ax.set_xlabel('Time (s)', fontweight='bold')
             continue
         any_data = True
         mat = np.vstack(means)
+        ids = list((row_ids or {}).get(label, []))
+        if ids and len(ids) != len(mat):
+            raise ValueError(
+                f'row_ids[{label!r}] must match the number of heatmap rows')
         change = (np.nanmean(mat[:, sort_mask], axis=1)
                   - np.nanmean(mat[:, base_mask], axis=1))
-        mat = mat[np.argsort(change)[::-1]]
+        order = np.argsort(change)[::-1]
+        mat = mat[order]
+        ordered_rows[label] = ([str(ids[i]) for i in order]
+                               if ids else [str(i + 1) for i in order])
         n_cells = mat.shape[0]
         y_edges = np.arange(0.5, n_cells + 1.5)
         _dt = (time_x[1] - time_x[0]) if len(time_x) > 1 else 1.0
@@ -1814,14 +1928,15 @@ def plot_passive_level_heatmaps(level_cell_means, level_labels,
         last_mesh = ax.pcolormesh(x_edges, y_edges, mat, cmap=cmap,
                                   vmin=vmin, vmax=vmax, shading='flat',
                                   rasterized=True)
-        ax.axvline(0, color='k', linewidth=1.5)
+        ax.axvline(0, color='orange', linewidth=1.5)
         if xlim:
             ax.set_xlim(*xlim)
         ax.set_ylim(n_cells + 0.5, 0.5)
         _yt = _integer_cell_ticks(n_cells)
         ax.set_yticks(_yt)
         ax.set_yticklabels([str(int(v)) for v in _yt])
-        ax.set_title(f'{label}\n(n={n_cells} {row_unit}s)', fontweight='bold')
+        ax.set_title(f'{display_label}\n(n={n_cells})', fontweight='bold',
+                     )
         ax.set_xlabel('Time (s)', fontweight='bold')
         ax.set_ylabel(f'{row_unit.capitalize()} #'
                       if ax in (axes[r][0] for r in range(nrows)) else '',
@@ -1833,7 +1948,7 @@ def plot_passive_level_heatmaps(level_cell_means, level_labels,
     if not any_data:
         print(f"No passive-heatmap data for {title!r} — skip")
         plt.close(fig)
-        return
+        return {} if return_order else None
     if last_mesh is not None:
         cb = fig.colorbar(last_mesh, ax=axes.ravel().tolist(), location='right',
                           fraction=0.02, pad=0.02)
@@ -1845,3 +1960,4 @@ def plot_passive_level_heatmaps(level_cell_means, level_labels,
     if preview:
         plt.show(block=True)
     plt.close(fig)
+    return ordered_rows if return_order else None

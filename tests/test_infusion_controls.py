@@ -99,19 +99,19 @@ def test_delta_grouping_uses_recording_baselines_before_equal_unit_averages():
     third["metadata"]["mouse_id"] = "M2"
     for record, value, baseline in ((first, 10, 7), (second, 100, 91), (third, 40, 20)):
         for signal in record["signals"].values():
-            bins = signal["bins"]
+            bins = signal["moving"]
             bins["mean"][:] = value
             bins["baseline_mean"] = baseline
             bins["mean_delta"][:] = value-baseline
-    third["signals"]["vm"]["bins"]["mean_delta"][0] = np.nan
+    third["signals"]["vm"]["moving"]["mean_delta"][0] = np.nan
     groups = build_groups([first, second, third])
     vm = next(g for g in groups if g["signal"] == "vm")
-    delta = vm["bins"]["metrics"]["mean_delta"]
+    delta = vm["moving"]["metrics"]["mean_delta"]
     assert delta["mean"][1] == 13 and delta["sem"][1] == 7
     assert delta["mean"][0] == 6 and delta["contributing_units"][0] == 1
-    assert vm["bins"]["metrics"]["mean"]["mean"][0] == 47.5
-    second["signals"]["vm"]["bins"]["interval_s"] = 5
-    with pytest.raises(ValueError, match="different interval"):
+    assert vm["moving"]["metrics"]["mean"]["mean"][0] == 47.5
+    second["signals"]["vm"]["moving"]["window_s"] = 5
+    with pytest.raises(ValueError, match="different moving"):
         build_groups([first, second])
 
 
@@ -124,7 +124,7 @@ def test_sd_windows_are_independent_and_export_their_bounds():
     for signal in ("vm", "lfp"):
         left, right = original["signals"][signal], changed["signals"][signal]
         for metric in ("mean", "power", "firing_rate") if signal == "vm" else ("mean", "power"):
-            np.testing.assert_equal(left["bins"][metric+"_delta"], right["bins"][metric+"_delta"])
+            np.testing.assert_equal(left["moving"][metric+"_delta"], right["moving"][metric+"_delta"])
         np.testing.assert_equal(left["spectrum"]["psd"], right["spectrum"]["psd"])
         assert left["windows"] == right["windows"]
     assert changed["signals"]["lfp"]["sd_windows"]["post"]["sd"] > original["signals"]["lfp"]["sd_windows"]["post"]["sd"]
@@ -211,9 +211,9 @@ def test_result_exports_absolute_baseline_delta_and_display_settings(tmp_path):
     result["display_settings"] = dict(heatmaps=dict(vm=asdict(HeatmapDisplay(auto_color=False, color_min=.1, color_max=10)),
                                                    lfp=asdict(HeatmapDisplay(scale="linear"))))
     folder = save_group_results(result, tmp_path, save_figures=False)
-    frame = pd.read_csv(folder / "bins_recordings.csv")
-    assert {"mean", "baseline_mean", "mean_delta", "firing_rate_delta", "baseline_power_reason"} <= set(frame.columns)
-    np.testing.assert_allclose(frame.mean_delta, frame["mean"]-frame.baseline_mean, equal_nan=True)
+    frame = pd.read_csv(folder / "moving_recordings.csv")
+    assert {"metric", "value", "baseline", "delta", "center_s", "window_s", "step_s"} <= set(frame.columns)
+    np.testing.assert_allclose(frame.delta, frame.value-frame.baseline, equal_nan=True, atol=1e-12)
     display = json.loads((folder / "display_settings.json").read_text())
     assert display["heatmaps"]["vm"]["color_min"] == .1
     assert display["heatmaps"]["lfp"]["scale"] == "linear"
@@ -249,7 +249,7 @@ def test_gui_controls_invalidation_and_display_only_redraw(app):
         assert window.result is None and not window.save_button.isEnabled()
         assert window.spins["post_end_s"].value() == 60
         window.analysis_ready(synthetic_result())
-        window.spins["interval_s"].setValue(2.5)
+        window.spins["moving_window_s"].setValue(2.5)
         assert window.result is None and "2.5-second" in window.method_label.text()
     finally:
         window.close()
@@ -266,12 +266,12 @@ def test_gui_apply_recalculates_and_returns_to_the_requested_tab(app, saved_data
     try:
         window.catalog_ready(read_catalog([path]))
         window.spins["pre_start_s"].setValue(-10)
-        window.spins["interval_s"].setValue(2.5)
+        window.spins["moving_window_s"].setValue(2.5)
         window.recalculate("vm")
         wait_until(app, lambda: window.worker is None)
         assert not errors and window.tabs.currentIndex() == list(window.pages).index("vm")
-        assert window.result["parameters"]["interval_s"] == 2.5
-        before = window.result["records"][0]["signals"]["vm"]["bins"]["mean_delta"].copy()
+        assert window.result["parameters"]["moving_window_s"] == 2.5
+        before = window.result["records"][0]["signals"]["vm"]["moving"]["mean_delta"].copy()
         window.spins["sd_pre_start_s"].setValue(-5)
         window.spins["sd_post_end_s"].setValue(5)
         window.recalculate("variability")
@@ -279,7 +279,7 @@ def test_gui_apply_recalculates_and_returns_to_the_requested_tab(app, saved_data
         assert not errors and window.tabs.currentIndex() == list(window.pages).index("variability")
         assert window.result["parameters"]["pre_start_s"] == -10
         assert window.result["parameters"]["sd_pre_start_s"] == -5
-        np.testing.assert_equal(before, window.result["records"][0]["signals"]["vm"]["bins"]["mean_delta"])
+        np.testing.assert_equal(before, window.result["records"][0]["signals"]["vm"]["moving"]["mean_delta"])
     finally:
         window.close()
         window.deleteLater()

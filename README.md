@@ -1,5 +1,198 @@
 # sippylab_analysis
 
+## Double-click GUI and standalone video analysis
+
+Double-click **`run_gui.bat`**. It launches `run_gui.py` using the existing
+`ephys_behavior_analysis` environment. If that environment is elsewhere, set
+`SIPPYLAB_PYTHON` to its `python.exe`. Startup errors remain visible in the console.
+The first screen offers **Videos only**, **Videos with WaveSurfer — infusion**,
+**Infusion group analysis — saved intermediates**, or
+**Previous intermediate / analysis workflows**. Direct launch flags are
+`--videos-only`, `--infusion-wavesurfer`, `--infusion-group`, and `--wavesurfer` (previous workflow);
+`--check-launcher` checks imports and exits.
+
+## New infusion + WaveSurfer intermediate dataset
+
+Choose **Videos with WaveSurfer — infusion** for the independent seven-stage
+workflow. It keeps raw cell IDs, characterization/Optopatch, pre/post ramp
+rheobase, native Harp piezo, and camera/DLC data on an audited WaveSurfer timebase.
+MSN resistance averages within current level first, then across available levels
+from −200 to −25 pA, using the full 500 ms injection and preceding 500 ms baseline.
+The previous runners and their intermediate format are not changed.
+
+Select characterization files for multiple cells together. The workflow reviews
+all cells stage-by-stage: mouse metadata → characterization → Optopatch → explicit
+session pairing → pre/post ramps → alignment/QC → save. Raw IDs come from filenames;
+Whole-cell region is confirmed per cell, and LFP region is requested at pairing.
+Optional recording-sheet import previews a chosen Information row without editing
+the workbook. Optopatch typing checks genotype eligibility and per-file agreement,
+with explicit final-type confirmation. Continue, Retry and Stop retain completed
+reviews in the current window; closing QC pauses rather than accepts/rejects it.
+
+PRE and POST ramps are **independently optional**. In Session pairing choose
+**Not recorded** for each missing test. Only recorded ramps require QC; neither
+test is needed to proceed with alignment, saving or group analysis. Missing
+rheobase is saved as unavailable/NaN, never zero.
+
+For **LFP-only recordings without a patch**, enter mouse information, go directly
+to **Session pairing → Add LFP-only recordings**, and confirm video, treatment/dose
+and LFP region. Then start **Alignment / QC** and save. No characterization,
+Optopatch or ramps are needed. LFP/DO3/DO2 remain channels 2/3/4; channel 1 may be
+disabled or unused. Cam0 video and Harp files remain required. Patched cells and
+unpatched LFP sessions can coexist in the same mouse dataset; no fake Vm or cell
+intrinsics are created. LFP-only QC offers LFP-only/all-signal exclusions.
+
+Infusion QC now has **Edit exclusions**: multiple bad periods, default Vm-only
+scope (or LFP-only/Vm+LFP/all signals), required reasons, a draggable selection and a
+cursor-to-end shortcut. Apply, inspect the masked traces, then accept QC. Raw
+data and time axes are preserved; affected behavior/piezo baselines are recomputed
+from valid pre-first-infusion samples. Reopened HDF5 edits save the whole mouse
+as a new numbered v3 run without retracking or overwriting the original. V1/v2
+remain readable. See the
+[compact conversation handoff](CONVERSATION_HANDOFF.md) for project context.
+
+New output: `<output>/Infusion_Intermediate/<MouseID>/run_001/<MouseID>_infusion.h5`,
+with `session_summary.csv` for all sessions and `intrinsic_summary.csv` for patched
+sessions (headers only if none). Reopening this HDF5 uses saved tracking/metrics and
+does not rerun DLC. See [the workflow and complete HDF5 structure](INFUSION_WORKFLOW.md)
+for steps, units, QC rules, limitations, and example validation.
+
+## Infusion group analysis
+
+Restart the GUI and choose **Infusion group analysis — saved intermediates**
+(or `python run_gui.py --infusion-group`).
+
+1. **Datasets:** add multiple saved `<MouseID>_infusion.h5` files or discover a
+   folder. Review the independent Vm/LFP/Ramp checkboxes. Duplicate saved revisions
+   start unchecked: choose one version of each recording.
+2. Set PRE offsets from the **first infusion onset** and POST offsets from the
+   **final infusion end**. Defaults are 60 seconds before and 60 seconds after,
+   with 80% valid coverage. LFP filtering defaults to **1–50 Hz**. Spectra default
+   to **2-second Hann windows / 0.5-second steps (75% overlap)**; both are editable.
+   Click **Analyze selected recordings**.
+3. **Pre/post Vm:** inspect paired cell means, POST−PRE changes and paired
+   Wilcoxon results. Vm uses the existing AP removal; exclusions remain excluded.
+4. **Power / heatmaps:** choose individual/group Vm or LFP results. Heatmaps show
+   absolute 1–10 Hz PSD on log colors with infusion shading and valid-unit counts.
+   Vm groups use cells; LFP groups use mice. Treatments/doses/regions stay separate.
+5. **Pre/post SD** compares spike-removed Vm and filtered LFP variability.
+   **Ramp rheobase** compares saved reviewed means and shows sweep counts; enable
+   the optional three-accepted-sweeps-per-side requirement for stricter inclusion.
+6. **LFP filter traces:** choose a recording and **Load / refresh traces** for
+   synchronized before/after panels. Infusion, QC gaps and filter-edge guards have
+   separate legends; a shorter display range can be loaded without changing metrics.
+7. **Save new group-analysis run** writes numerical HDF5/CSV, selections and
+   parameters under `<output>/Infusion_Group/run_NNN`. PNG/SVG export is optional.
+
+No DLC, source recordings or videos are needed for group analysis. Saved v1/v2/v3
+infusion intermediates are supported; the previous intermediate format is separate.
+See [detailed group-analysis definitions](INFUSION_WORKFLOW.md#group-analysis-of-saved-intermediates).
+
+## Videos-only workflow
+
+For Videos only, select a recording folder and an output parent folder, then click
+**Analyze / reopen QC**. Only `*_cam0.avi` is analyzed. Results go under
+`<output>/<Treatment>/<dose>mg_kg/<YYYY-MM-DD_MouseID>/`. Recording details are
+inferred from the folder name and can be corrected before starting. For example,
+`MTH144_Cocaine15_2026-09-10T10-56-55` saves under
+`Cocaine/15mg_kg/2026-09-10_MTH144/`. Undosed Saline is explicitly `Saline/0mg_kg`.
+A different recording on the same date for that mouse gets `_2`, `_3`, etc.;
+reopening the same recording reuses its folder. A full decode verifies that video frames and
+`VideoTimestamps_cam0.csv` rows match before analysis. Camera timestamps and pulse
+counts diagnose acquisition gaps separately from host timestamp jitter.
+
+Server recordings are first copied with SHA-256 verification into
+`C:\DLC\VideoCache`, using the same treatment/dose/date-mouse hierarchy. Video
+decoding, ROI selection, DLC inference/filtering, and QC playback use this local
+copy. The original server identity is retained so existing tracking still matches.
+The **Local video cache** field (or `SIPPYLAB_VIDEO_CACHE`) changes this root.
+Copies remain available for reuse until **Clean local cache** is selected.
+Cleanup closes QC, refuses active work or completed-but-unsaved tracking, and
+checks durable results before deleting only that session's cached payloads.
+Server originals, saved outputs, and training-project videos are retained.
+
+Completed matching tracking is reused. Legacy matching H5 files can be selected
+explicitly as **already cleaned** tracking. If tracking is missing, draw the pupil,
+face, and whisker safe zones; a separate `DEEPLABCUT` process runs the existing
+`Pupil_whisker_tracking` model, filtering, and cleanup. `WHISKER_DLC_*` configuration
+overrides remain supported; `SIPPYLAB_DLC_PYTHON` overrides the worker interpreter.
+The **Trained DLC config** field selects the current model's `config.yaml`;
+its default follows `WHISKER_DLC_CONFIG`. Both interpreter paths are logged.
+The batch file starts only the analysis GUI; it does not activate two environments
+in one shell. The GUI starts a separate `DEEPLABCUT\python.exe` for each DLC job.
+**New tracking / redraw ROIs** creates a new tracking run without overwriting old
+results. Ordinary tracking never retrains the model.
+
+**Refine tracking** in QC reuses raw predictions, checks/reuses existing extracted
+labels, and opens the established napari-deeplabcut interface. Move visible points
+to correct them; delete points only when they are occluded. Save the CollectedData
+layer and close napari. The GUI then asks whether to merge, retrain, and evaluate.
+You may save only a subset of the extracted frames (for example, 18 of 20).
+Only saved label rows from this folder are used; unlabeled images stay on disk
+and are not automatically filled from predictions. Missing images, duplicate
+frame entries, and unreadable labels still stop the process.
+Declining preserves labels and existing results; success reruns tracking and QC.
+Refinement stores a durable video in the DLC project's `videos` folder and
+registers it in `video_sets`, so later cache cleanup cannot invalidate training.
+Retraining reserves a fresh iteration (28 after 27); it never reuses an existing
+dataset/model/evaluation iteration, including a failed one. Other unfinished
+folders are left untouched and omitted from this training run. Saved historical
+labels and your selected folder's saved rows are merged and checked before training.
+The log reports the new iteration and any skipped folders. Live `config.yaml`
+advances only after training and evaluation succeed; it stays at the previous
+iteration while the new model trains. If training fails or is cancelled,
+`inference_model.json` retains the previous inference config for this session.
+Copied model configs are supplied to DLC through temporary files in the real
+project root: DLC's loader otherwise relocates the project to the copy's folder
+and cannot find its trained shuffle. Saved snapshots remain intact. A failed
+preparation can be retried from QC without rerunning tracking.
+
+The QC has pupil diameter, whisker displacement, and face displacement across
+the top; piezo and video below. Click traces, scrub, step frames, or play at a
+selected speed. All traces use recorded session seconds. Video tracking dots and
+infusion ON/OFF text follow the displayed frame. Red intervals show DO2 pulses;
+grey pupil shading marks eye closures. A visible legend distinguishes yellow dashed
+camera-gap boundaries (detected only from `camera_timestamp_ns`, never PC jitter) from the solid yellow line
+showing the current video frame time. The overlay shows the four pupil points,
+Whisker_1, and only **face_2**, which is the point used for the face trace; all eight
+model points are retained in saved predictions. Switch between baseline z-scores and raw
+units. Closing QC does not discard saved data.
+
+Baseline z-scores use finite samples before the **first DO2 rising edge**, with
+population standard deviation (`ddof=0`):
+
+```python
+z_scores = (pixel_values - baseline_mean) / baseline_std
+```
+
+Both mean and standard deviation come from the pre-infusion baseline, and those
+fixed values normalize the entire recording. The readable implementation is
+`baseline_z` in `sippylab_analysis/video_session.py`. Closed-eye pupil samples and movement
+differences across acquisition gaps remain NaN. Piezo keeps native samples and
+uses `harp_elapsed_s`, confirmed to share the video/DO2 session time zero. Missing
+infusions, empty baseline, or zero baseline variance leave z-scores unavailable
+while retaining raw data. This branch does not perform a new WaveSurfer alignment.
+
+Each completed `analysis/run_001/` (then `run_002`, etc.) contains `frames.csv`, `piezo.csv`,
+`infusions.csv`, `baseline.json`, `timing_qc.json`, and reproducibility parameters.
+`tracking/run_001/` retains raw, filtered, and cleaned predictions plus model/ROI
+provenance. `complete.json` marks successful runs; incomplete runs are not reused.
+`latest_analysis.json` points to the most recent completed analysis. Detailed DLC
+logs are in readable numbered folders under `requests/`. Legacy session folders
+and UUID-named tracking remain discoverable without renaming. Cancel stops ongoing
+copying/tracking/training; save and close napari to finish interactive refinement.
+Saved completed runs survive cancellation.
+
+Verification: run `python -m pytest tests/test_video_session.py tests/test_video_storage.py`. The optional
+`tests/video_model_smoke.py --video <cam0.avi> --output <new-test-folder>` exercises
+the real installed model on a 200-frame clip and saves a QC screenshot. This smoke
+test uses no ROI restrictions and is not an analysis of the full source recording.
+Use `--cache-root C:\DLC\VideoCache` to exercise the workstation cache and
+`--config <trained-config.yaml>` if the model has moved. No real labels or models
+are changed by the smoke test; refinement/training tests use isolated mocks.
+
+## Existing electrophysiology package
+
 A deduplicated Python package assembled from your five scripts. Every function
 body was **lifted verbatim** from your real source files (`Individual_analysis_v2`,
 `Intermediate_structure`, `Intermediate_structure_v2`) — the logic is unchanged.

@@ -485,8 +485,9 @@ def extract_chord_epochs(ws_data, timeframe, result_dict, sampling_rate,
     """Slice Vm/LFP around each passive Chords stimulus, keyed by chord band.
 
     Thin wrapper over :func:`extract_passive_epochs` using ``config.CHORD_MAP``
-    (Sound IDs 2..9 -> 'Chord 1'..'Chord 7' + 'No Chord'). Pass ``chord_map`` to
-    override. Returns ``{chord_label: {'vm': [...], 'lfp': [...]}}``.
+    (Sound IDs 2..9 -> eight overlapping frequency bands, Chord 1..8). Pass
+    ``chord_map`` to override. Returns
+    ``{chord_label: {'vm': [...], 'lfp': [...]}}``.
     """
     if chord_map is None:
         from .config import CHORD_MAP as chord_map

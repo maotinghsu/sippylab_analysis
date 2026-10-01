@@ -23,6 +23,7 @@ from .dlc_kinematics import (compute_whisker_kinematics, compute_bodypart_kinema
                              compute_pupil_diameter,
                              detect_movement_onsets, filter_spontaneous_movements,
                              filter_events_near_licks, filter_onsets_clean_baseline,
+                             CameraWSAlignment, estimate_cam_ws_alignment,
                              estimate_cam_ws_offset, ws_indices_to_cam_frames,
                              PUPIL_PARTS, PUPIL_CLOSE_P, PUPIL_MIN_OPEN_POINTS,
                              PUPIL_CLOSE_MIN_FRAMES)
@@ -69,3 +70,6 @@ from .bonsai_compat import (find_behavior_videos, read_sounds, read_cam_timestam
                             camera_sort_priority as camera_sort_priority_both, detect_format)
 from .analysis_helpers import *
 from .analysis_plotting import *
+from .timebase import (WaveSurferTrim, CameraTrim, resolve_ws_trim,
+                       resolve_camera_trim, event_rows_in_trim,
+                       complete_event_indices)

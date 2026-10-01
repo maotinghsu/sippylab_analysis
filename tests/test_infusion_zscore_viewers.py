@@ -88,10 +88,10 @@ def test_group_absolute_and_delta_power_equal_unit_weights():
             spec = signal["spectrum"]
             spec["psd"][:] = value
             spec["pre_comparison_power"], spec["post_comparison_power"] = 0., value
-            signal["bins"]["power_delta"][:] = value
+            signal["moving"]["power_delta"][:] = value
     group = next(g for g in build_groups([first,second,third]) if g["signal"] == "lfp")
     np.testing.assert_allclose(group["psd"], 7)
-    np.testing.assert_allclose(group["bins"]["metrics"]["power_delta"]["mean"], 7)
+    np.testing.assert_allclose(group["moving"]["metrics"]["power_delta"]["mean"], 7)
     np.testing.assert_allclose(group["comparison_power_statistics"]["mean"], [0,7])
 
 
@@ -137,9 +137,9 @@ def test_settings_roundtrip_and_invalid_fallback(tmp_path):
     display = dict(heatmaps={s: asdict(HeatmapDisplay(color_min=0, color_max=8, auto_color=False)) for s in ("vm","lfp")})
     settings.save(params, display)
     assert settings.load() == (params, display)
-    saved = json.loads(store.value("setup_v3"))
+    saved = json.loads(store.value("setup_v4"))
     saved["parameters"]["pre_start_s"] = 20
-    store.setValue("setup_v3", json.dumps(saved))
+    store.setValue("setup_v4", json.dumps(saved))
     restored, _ = settings.load()
     assert restored["pre_start_s"] == -60 and restored["interval_s"] == 7.5
     settings.reset()
@@ -148,15 +148,15 @@ def test_settings_roundtrip_and_invalid_fallback(tmp_path):
 
 def test_gui_restores_applied_parameters_and_display(app, tmp_path):
     store = QSettings(str(tmp_path/"restart.ini"), QSettings.IniFormat)
-    params = asdict(GroupParameters(interval_s=7.5, vm_frequency_high_hz=20, comparison_power_high_hz=6))
+    params = asdict(GroupParameters(moving_window_s=7.5, vm_frequency_high_hz=20, comparison_power_high_hz=6))
     display = dict(heatmaps={s: asdict(HeatmapDisplay(frequency_bin_hz=2, auto_color=False, color_min=0, color_max=7)) for s in ("vm","lfp")})
     GroupSettings(store).save(params, display)
     window = InfusionGroupWindow(store)
     try:
         assert asdict(window.parameters()) == params
         assert window.display_settings == display
-        window.spins["interval_s"].setValue(3)  # unapplied draft is not persisted
-        assert GroupSettings(store).load()[0]["interval_s"] == 7.5
+        window.spins["moving_window_s"].setValue(3)  # unapplied draft is not persisted
+        assert GroupSettings(store).load()[0]["moving_window_s"] == 7.5
         window.reset_defaults()
         assert asdict(window.parameters()) == asdict(GroupParameters())
     finally:
@@ -175,7 +175,7 @@ def test_gui_native_ramp_and_ap_load(app, saved_dataset, monkeypatch):
         window.catalog_ready(read_catalog([path]))
         window.analyze()
         wait_until(app, lambda: window.worker is None)
-        assert not errors and window.tabs.count() == 10
+        assert not errors and window.tabs.count() == 12
         selector = window.individual_selectors["ramp"]
         selector.setCurrentIndex(next(i for i in range(selector.count()) if selector.itemData(i)["kind"] == "ramp_trace"))
         window.load_ramps()

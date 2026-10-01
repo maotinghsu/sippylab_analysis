@@ -18,7 +18,7 @@ from scipy.stats import wilcoxon
 from .infusion_group_ap import APRemovalParameters, parameters_for_row, remove_action_potentials
 from .infusion_dataset import SUPPORTED_SCHEMAS, _read_node, load_dataset, get_session, session_ramp
 from .infusion_group_traces import finite_runs, filter_lfp, check_source, sample_ceiling
-from .infusion_trimming import analysis_view
+from .infusion_trimming import analysis_view, merged_ranges
 from .video_storage import check_cancel
 from .infusion_group_spectral import add_normalization
 from .infusion_group_movement import (MOVEMENT_TYPES, MovementParameters, MovementGroupParameters,
@@ -41,6 +41,8 @@ class GroupParameters:
     bin_power_low_hz: float = 1.
     bin_power_high_hz: float = 10.
     interval_s: float = 10.
+    moving_window_s: float = 10.
+    moving_step_s: float = 1.
     sd_pre_start_s: float = -60.
     sd_pre_end_s: float = 0.
     sd_post_start_s: float = 0.
@@ -66,9 +68,11 @@ class GroupParameters:
         if not 0 < self.lfp_low_hz < self.lfp_high_hz:
             raise ValueError("LFP cutoffs require 0 < low < high")
         if not 0 < self.bin_power_low_hz < self.bin_power_high_hz:
-            raise ValueError("Interval power band requires 0 < low < high")
+            raise ValueError("Moving power band requires 0 < low < high")
         if self.interval_s <= 0:
             raise ValueError("Interval duration must be positive")
+        if not 0 < self.moving_step_s <= self.moving_window_s:
+            raise ValueError("Moving timing requires 0 < step <= window duration")
         for prefix in ("vm_frequency", "lfp_frequency", "comparison_power"):
             if not 0 < getattr(self, prefix+"_low_hz") < getattr(self, prefix+"_high_hz"):
                 raise ValueError(f"{prefix} requires 0 < low < high")
@@ -372,6 +376,109 @@ def interval_bins(values, fs, onset, intervals, spectrum, parameters, raw_vm=Non
     return result
 
 
+def moving_windows(values, fs, onset, intervals, spectrum, parameters, raw_vm=None,
+                   peaks=None, exclusions=(), cancel=lambda: False):
+    """Centered overlapping windows on the native clock, relative to first DO2."""
+    values = np.asarray(values, float)
+    width, step = parameters.moving_window_s, parameters.moving_step_s
+    if width*fs < 1:
+        raise ValueError("Moving window must include at least one native sample")
+    first = int(np.ceil((width/2-onset)/step-1e-9))
+    last = int(np.floor((len(values)/fs-onset-width/2)/step+1e-9))
+    count = max(0, last-first+1)
+    if count > 100000:
+        raise ValueError("Moving step creates more than 100,000 points; increase the step")
+    centers = np.arange(first, first+count, dtype=np.int64)*step
+    starts, ends = centers-width/2, centers+width/2
+    absolute_starts, absolute_ends = onset+starts, onset+ends
+    result = dict(start_s=starts, end_s=ends, time_s=centers,
+                  window_s=width, step_s=step,
+                  power_low_hz=parameters.bin_power_low_hz,
+                  power_high_hz=parameters.bin_power_high_hz)
+
+    def native_summary(data):
+        data = np.asarray(data, float)
+        finite = np.isfinite(data)
+        counts = np.r_[0, np.cumsum(finite, dtype=np.int64)]
+        totals = np.r_[0., np.cumsum(np.where(finite, data, 0.), dtype=float)]
+        def bounds(times):
+            scaled = times*fs
+            nearest = np.rint(scaled)
+            index = np.where(np.abs(scaled-nearest) <= 1e-6, nearest, np.ceil(scaled))
+            return np.clip(index.astype(np.int64), 0, len(data))
+        lo, hi = bounds(absolute_starts), bounds(absolute_ends)
+        valid = counts[hi]-counts[lo]
+        coverage = np.minimum(1., valid/(width*fs))
+        mean = np.divide(totals[hi]-totals[lo], valid,
+                         out=np.full(count, np.nan), where=valid > 0)
+        mean[coverage+1e-12 < parameters.min_coverage] = np.nan
+        return mean, valid/fs, coverage, lo, hi
+
+    excluded = np.zeros(count, dtype=bool)
+    for start, stop in exclusions:
+        excluded |= (absolute_starts < stop) & (absolute_ends > start)
+    mean, valid_s, coverage, _, _ = native_summary(values)
+    mean[excluded] = np.nan
+    result.update(mean=mean, coverage=coverage, valid_duration_s=valid_s,
+                  mean_reason=["Overlaps QC exclusion" if bad else
+                               "" if np.isfinite(value) else "Insufficient valid window coverage"
+                               for bad, value in zip(excluded, mean)])
+    for field in ("power", "spectral_coverage", "spectral_windows", "infusion_fraction"):
+        result[field] = np.full(count, np.nan)
+    result["power_reason"] = []
+    for i, (start, stop) in enumerate(zip(absolute_starts, absolute_ends)):
+        check_cancel(cancel)
+        spectral = spectral_window_summary(spectrum, fs, onset, (start, stop), parameters, band=True)
+        reason = result["mean_reason"][i] or spectral["spectral_reason"]
+        if not reason:
+            result["power"][i] = spectral["power"]
+        result["spectral_windows"][i] = spectral["spectral_windows"]
+        result["spectral_coverage"][i] = spectral["spectral_coverage"]
+        result["power_reason"].append(reason)
+        result["infusion_fraction"][i] = sum(max(0., min(stop, b)-max(start, a))
+                                             for a, b in intervals)/width
+
+    peak_samples = np.unique(np.asarray(peaks if peaks is not None else [], dtype=np.int64))
+    if raw_vm is not None:
+        _, raw_valid_s, raw_coverage, lo, hi = native_summary(raw_vm)
+        spike_count = np.searchsorted(peak_samples, hi, side="left") - np.searchsorted(peak_samples, lo, side="left")
+        rate = np.divide(spike_count, raw_valid_s, out=np.full(count, np.nan), where=raw_valid_s > 0)
+        rate[(raw_coverage+1e-12 < parameters.min_coverage) | excluded] = np.nan
+        result.update(spike_count=spike_count, vm_valid_duration_s=raw_valid_s,
+                      firing_rate_coverage=raw_coverage, firing_rate=rate,
+                      firing_rate_reason=["Overlaps QC exclusion" if bad else
+                          "" if np.isfinite(value) else "Insufficient valid window coverage"
+                          for bad, value in zip(excluded, rate)])
+
+    baseline_bounds = (onset+parameters.pre_start_s, onset+parameters.pre_end_s)
+    baseline = window_summary(values, fs, baseline_bounds, parameters.min_coverage)
+    result.update({"baseline_"+key: value for key, value in baseline.items() if key != "sd"})
+    result["baseline_mean_reason"] = baseline["reason"]
+    power = spectral_window_summary(spectrum, fs, onset, baseline_bounds, parameters, band=True)
+    result.update({"baseline_"+key: value for key, value in power.items() if key != "psd"})
+    result["baseline_power_reason"] = power["spectral_reason"] or baseline["reason"]
+    if result["baseline_power_reason"]:
+        result["baseline_power"] = np.nan
+    metrics = ["mean", "power"]
+    if raw_vm is not None:
+        raw = window_summary(raw_vm, fs, baseline_bounds, parameters.min_coverage)
+        lo, hi = (sample_ceiling(t, fs) for t in baseline_bounds)
+        baseline_count = int(np.count_nonzero((peak_samples >= lo) & (peak_samples < hi)))
+        result.update(baseline_spike_count=baseline_count,
+                      baseline_vm_valid_duration_s=raw["valid_duration_s"],
+                      baseline_firing_rate_coverage=raw["coverage"],
+                      baseline_firing_rate_reason=raw["reason"],
+                      baseline_firing_rate=baseline_count/raw["valid_duration_s"] if not raw["reason"] else np.nan)
+        metrics.append("firing_rate")
+    for metric in metrics:
+        result[metric+"_delta"] = result[metric]-result["baseline_"+metric]
+        result[metric+"_delta_reason"] = ["Baseline: "+result["baseline_"+metric+"_reason"]
+            if result["baseline_"+metric+"_reason"] else reason for reason in result[metric+"_reason"]]
+    result["power_normalization"] = "pre_subtraction"
+    result["power_units"] = spectrum["power_units"]
+    return result
+
+
 # Backward-compatible entry point; duration now comes from GroupParameters.
 ten_second_bins = interval_bins
 
@@ -462,8 +569,9 @@ def analyze_recording(session, row, parameters, cancel=lambda: False,
             summaries = {period: window_summary(values, fs, span, parameters.min_coverage) for period, span in bounds.items()}
             sd_summaries = {period: window_summary(values, fs, span, parameters.min_coverage) for period, span in sd_bounds.items()}
             spectrum = spectral_series(values, fs, onset, zip(starts, stops), bounds, parameters, cancel, signal)
-            bins = interval_bins(values, fs, onset, list(zip(starts, stops)), spectrum, parameters, raw_vm, peaks, cancel)
-            # Retain compact per-bin results, not a second full spectral matrix.
+            moving = moving_windows(values, fs, onset, list(zip(starts, stops)), spectrum,
+                parameters, raw_vm, peaks, merged_ranges(result["qc_exclusions"].get("intervals", []), signal), cancel)
+            # Retain compact moving results, not a second full spectral matrix.
             spectrum.pop("bin_psd")
         except ValueError as error:
             result["issues"].append(dict(signal=signal, reason=str(error)))
@@ -475,7 +583,7 @@ def analyze_recording(session, row, parameters, cancel=lambda: False,
                 spectrum[period + "_spectral_reason"] = summaries[period]["reason"]
                 spectrum[period + "_comparison_power"] = np.nan
                 spectrum[period + "_comparison_reason"] = summaries[period]["reason"]
-        result["signals"][signal] = dict(windows=summaries, sd_windows=sd_summaries, spectrum=spectrum, filter=filter_info, bins=bins)
+        result["signals"][signal] = dict(windows=summaries, sd_windows=sd_summaries, spectrum=spectrum, filter=filter_info, moving=moving)
         if signal == "vm":
             result["signals"][signal]["ap_removal"] = ap_info
     if row.get("include_movement"):
@@ -568,6 +676,55 @@ def build_bin_groups(units, signal):
                 power_low_hz=first["power_low_hz"], power_high_hz=first["power_high_hz"])
 
 
+def build_moving_groups(units, signal):
+    """Align centered moving windows and weight repeats before biological units."""
+    members = [r for repeats in units.values() for r in repeats if "moving" in r["signals"][signal]]
+    if not members:
+        return {}
+    first = members[0]["signals"][signal]["moving"]
+    width, step = first["window_s"], first["step_s"]
+    if any((r["signals"][signal]["moving"]["window_s"], r["signals"][signal]["moving"]["step_s"]) != (width, step)
+           for r in members):
+        raise ValueError("Cannot group different moving window settings")
+    times = np.unique(np.concatenate([r["signals"][signal]["moving"]["time_s"] for r in members]))
+    absolute_metrics = ("mean", "power", "firing_rate") if signal == "vm" else ("mean", "power")
+    metrics = absolute_metrics + tuple(name+"_delta" for name in absolute_metrics)
+    results = []
+    for unit, repeats in sorted(units.items()):
+        item = dict(unit=list(unit), metrics={})
+        for metric in metrics:
+            values, shades = [], []
+            for record in repeats:
+                moving = record["signals"][signal].get("moving")
+                if moving is None:
+                    continue
+                positions = np.searchsorted(times, moving["time_s"])
+                value, shade = np.full(len(times), np.nan), np.full(len(times), np.nan)
+                measurement = moving.get(metric, np.full(len(positions), np.nan))
+                value[positions] = measurement
+                shade[positions] = np.where(np.isfinite(measurement), moving["infusion_fraction"], np.nan)
+                values.append(value)
+                shades.append(shade)
+            if not values:
+                values = [np.full(len(times), np.nan)]
+                shades = [np.full(len(times), np.nan)]
+            item["metrics"][metric] = dict(values=mean_finite(values),
+                contributing_recordings=np.isfinite(values).sum(axis=0), infusion_fraction=mean_finite(shades))
+        results.append(item)
+    summary = {}
+    for metric in metrics:
+        values = np.asarray([unit["metrics"][metric]["values"] for unit in results])
+        count = np.isfinite(values).sum(axis=0)
+        mean = mean_finite(values)
+        squared = np.where(np.isfinite(values), (values-mean)**2, 0.).sum(axis=0)
+        sem = np.sqrt(np.divide(squared, count*(count-1), out=np.full(len(times), np.nan), where=count > 1))
+        summary[metric] = dict(mean=mean, sem=sem, contributing_units=count,
+            infusion_fraction=mean_finite([unit["metrics"][metric]["infusion_fraction"] for unit in results]))
+    return dict(start_s=times-width/2, end_s=times+width/2, time_s=times,
+                window_s=width, step_s=step, units=results, metrics=summary,
+                power_low_hz=first["power_low_hz"], power_high_hz=first["power_high_hz"])
+
+
 def build_groups(records):
     """Average repeats within units before giving each cell/mouse equal weight."""
     grouped = defaultdict(list)
@@ -624,7 +781,7 @@ def build_groups(records):
                 psd=mean_finite(matrices), infusion_fraction=mean_finite(shades)))
         psds = np.asarray([u["psd"] for u in unit_results])
         groups.append(dict(signal=signal, treatment=key[1], dose_mg_kg=key[2], region=key[3], cell_type=key[4],
-            bins=build_bin_groups(units, signal),
+            moving=build_moving_groups(units, signal),
             unit_type="cell" if signal == "vm" else "mouse", units=unit_results,
             mouse_count=len({u["mouse_id"] for u in unit_results}),
             frequency_hz=frequency.copy(), time_s=times, psd=mean_finite(psds),
@@ -742,11 +899,11 @@ def analyze_datasets(rows, parameters=None, log=lambda message: None, cancel=lam
                 movement_groups=build_movement_groups(records, movement_group_parameters),
                 methods=dict(sd="Within-window population SD, ddof=0; paired repeats averaged within biological units",
                     movement="Reviewed pre-infusion-reference onset z-score; valid-camera-time event rates; complete, baseline-subtracted event-aligned epochs",
-                    power_normalization="Absolute PSD and PRE/POST power in mV²/Hz, mV² (Vm) and µV²/Hz, µV² (LFP); interval power subtracts each recording PRE mean before unit averaging.",
-                    bins="Editable half-open intervals from first infusion onset; full-duration coverage; metric-specific equal-unit means/SEM",
+                    power_normalization="Absolute PSD and PRE/POST power in mV²/Hz, mV² (Vm) and µV²/Hz, µV² (LFP); moving power subtracts each recording PRE mean before unit averaging.",
+                    moving="Centered overlapping windows from first infusion onset; full window bounds; metric-specific equal-unit means/SEM",
                     baseline="Selected PRE window per recording; differences calculated before repeat/unit averaging; original units",
                     sd_windows="Independent SD PRE relative to first onset / POST relative to final offset",
-                    bin_power="Mean complete Hann PSD windows within each bin, then trapezoidal integration over selected band",
+                    moving_power="Mean complete Hann PSD windows within each moving window, then trapezoidal integration over selected band",
                     firing_rate="Unique peaks from applied per-recording AP detection on finite original Vm segments / valid seconds; same detections as AP removal",
                     spectrum="Mean Hann modified periodograms; constant detrend; density; complete windows only",
                     overlap_fraction=parameters.overlap_fraction, nominal_frequency_spacing_hz=1/parameters.spectral_window_s,

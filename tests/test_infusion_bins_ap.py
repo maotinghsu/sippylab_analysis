@@ -123,9 +123,11 @@ def test_recording_firing_rate_uses_spikes_before_interpolation():
     row = metadata()
     row["include_lfp"] = False
     result = analyze_recording(session, row, GroupParameters())
-    bins = result["signals"]["vm"]["bins"]
-    np.testing.assert_equal(bins["spike_count"], [2, 3])
-    np.testing.assert_allclose(bins["firing_rate"], [.2, .3])
+    moving = result["signals"]["vm"]["moving"]
+    index = np.flatnonzero(moving["time_s"] == 0)[0]
+    assert moving["spike_count"][index] == 2
+    assert moving["firing_rate"][index] == pytest.approx(.2)
+    assert len(result["signals"]["vm"]["ap_removal"]["peak_indices"]) == 5
     assert set(result["signals"]) == {"vm"}
     assert vm[100000] == 30  # Analysis does not mutate the recorded signal.
 
@@ -161,15 +163,15 @@ def test_equal_unit_weighting_and_metric_specific_missingness():
     third["metadata"]["mouse_id"] = "M2"
     for item, value in zip((record, second, third), (1, 3, 10)):
         for signal in item["signals"].values():
-            signal["bins"]["mean"][:] = value
-        item["signals"]["vm"]["bins"]["firing_rate"][:] = value
-    third["signals"]["vm"]["bins"]["firing_rate"][2] = np.nan
+            signal["moving"]["mean"][:] = value
+        item["signals"]["vm"]["moving"]["firing_rate"][:] = value
+    third["signals"]["vm"]["moving"]["firing_rate"][2] = np.nan
     group = next(g for g in build_groups([record, second, third]) if g["signal"] == "vm")
-    np.testing.assert_allclose(group["bins"]["metrics"]["mean"]["mean"], 6)
-    assert group["bins"]["metrics"]["firing_rate"]["mean"][2] == 2
-    assert group["bins"]["metrics"]["firing_rate"]["contributing_units"][2] == 1
-    assert np.isnan(group["bins"]["metrics"]["firing_rate"]["sem"][2])
-    assert group["bins"]["metrics"]["mean"]["sem"][2] == 4
+    np.testing.assert_allclose(group["moving"]["metrics"]["mean"]["mean"], 6)
+    assert group["moving"]["metrics"]["firing_rate"]["mean"][2] == 2
+    assert group["moving"]["metrics"]["firing_rate"]["contributing_units"][2] == 1
+    assert np.isnan(group["moving"]["metrics"]["firing_rate"]["sem"][2])
+    assert group["moving"]["metrics"]["mean"]["sem"][2] == 4
 
 
 @pytest.mark.parametrize("signals", [("vm", "lfp"), ("vm",), ("lfp",)])
@@ -192,14 +194,14 @@ def test_preview_layout_and_signal_specific_gaps(signals):
     fig.clear()
 
 
-def test_bins_exports_hdf5_and_figures(tmp_path, monkeypatch):
+def test_moving_exports_hdf5_and_figures(tmp_path, monkeypatch):
     result = synthetic_result()
     tables = export_tables(result)
-    assert "bins_recordings" in tables and "bins_groups" in tables and "bins_units" in tables
-    assert "firing_rate" in tables["bins_recordings"][0]
-    for row in tables["bins_recordings"]:
+    assert "moving_recordings" in tables and "moving_groups" in tables and "moving_units" in tables
+    assert any(row["metric"] == "firing_rate" for row in tables["moving_recordings"])
+    for row in tables["moving_recordings"]:
         if row["signal"] == "lfp":
-            assert "firing_rate" not in row
+            assert row["metric"] != "firing_rate"
     # Use synthetic native traces for saved previews; exercise actual figure exports.
     import sippylab_analysis.infusion_group_plots as plots
     monkeypatch.setattr(plots, "load_lfp_preview", lambda *args, **kwargs: lfp_preview(numerical_session(), metadata(), GroupParameters()))
@@ -209,11 +211,11 @@ def test_bins_exports_hdf5_and_figures(tmp_path, monkeypatch):
     folder = save_group_results(result, tmp_path, save_figures=True)
     assert (folder / "complete.json").exists()
     assert len(list(folder.rglob("*.png"))) == len(figure_choices(result))
-    frame = pd.read_csv(folder / "bins_recordings.csv")
-    assert frame.loc[frame.signal == "vm", "firing_rate"].notna().all()
+    frame = pd.read_csv(folder / "moving_recordings.csv")
+    assert frame.loc[(frame.signal == "vm") & (frame.metric == "firing_rate"), "value"].notna().all()
     with h5py.File(folder / "group_results.h5") as handle:
         restored = _read_node(handle["records"])
-    assert "firing_rate" in restored[0]["signals"]["vm"]["bins"]
+    assert "firing_rate" in restored[0]["signals"]["vm"]["moving"]
 
 
 def test_gui_bin_band_controls_and_all_metric_choices(app):
@@ -221,7 +223,9 @@ def test_gui_bin_band_controls_and_all_metric_choices(app):
     try:
         window.analysis_ready(synthetic_result())
         choices = [window.selectors["vm"].itemData(i) for i in range(window.selectors["vm"].count())]
-        assert sum(c.get("metric") == "firing_rate" for c in choices) == 2
+        assert sum(c.get("metric") == "firing_rate" for c in choices) == 1
+        assert sum(window.individual_selectors["vm"].itemData(i).get("metric") == "firing_rate"
+                   for i in range(window.individual_selectors["vm"].count())) == 1
         window.spins["bin_power_high_hz"].setValue(30)
         assert window.result is None and window.parameters().bin_power_high_hz == 30
         assert "1–30 Hz" in window.method_label.text()

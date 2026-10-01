@@ -6,6 +6,8 @@ WARNING: these three were lifted from INLINE procedural code (not clean function
 defs) by the earlier audit. Logic transcribed from the audit; verify once against
 your original analysis loop before trusting downstream numbers.
 """
+from dataclasses import dataclass
+
 import numpy as np
 import pandas as pd
 from .config import (CAM0_FS, WS_FS, MOVEMENT_THRESHOLD_Z, MOVEMENT_MIN_ITI_SEC,
@@ -20,6 +22,33 @@ PUPIL_PARTS = ('Pupil_up', 'Pupil_down', 'Pupil_left', 'Pupil_right')
 PUPIL_CLOSE_P = 0.25
 PUPIL_MIN_OPEN_POINTS = 3
 PUPIL_CLOSE_MIN_FRAMES = 2
+
+
+@dataclass(frozen=True)
+class CameraWSAlignment:
+    """Robust affine mapping between cam0 frames and WaveSurfer samples.
+
+    ``ws_sample = slope_ws_per_frame * cam_frame + offset_ws``.  The effective
+    camera rate is derived from the WaveSurfer rate, so callers can continue to
+    use the existing ``cam_fs``/``offset`` APIs without assuming the configured
+    camera rate matches the stored timestamp alignment.
+    """
+
+    slope_ws_per_frame: float
+    offset_ws: float
+    cam_fs: float
+    n_pairs: int
+    n_inliers: int
+    residual_mad_ws: float
+    residual_p95_ws: float
+
+    def cam_to_ws(self, cam_frame):
+        return (np.asarray(cam_frame, dtype=float) * self.slope_ws_per_frame
+                + self.offset_ws)
+
+    def ws_to_cam(self, ws_sample):
+        return ((np.asarray(ws_sample, dtype=float) - self.offset_ws)
+                / self.slope_ws_per_frame)
 
 
 def compute_bodypart_kinematics(df_dlc, bodypart, fs=CAM0_FS):
@@ -232,6 +261,85 @@ def estimate_cam_ws_offset(aligned_events, cam_fs=CAM0_FS, ws_fs=WS_FS):
             "camera/WaveSurfer alignment has no paired finite rows with cam0_index > 0")
 
     return float(np.median(ws[valid] - (ws_fs / cam_fs) * cam[valid]))
+
+
+def estimate_cam_ws_alignment(aligned_events, ws_fs=WS_FS, min_pairs=3):
+    """Robustly fit the camera-frame to WaveSurfer-sample affine mapping.
+
+    Unlike :func:`estimate_cam_ws_offset`, this estimates both the slope and
+    origin.  This matters for recordings whose stored cam0 timestamps reveal an
+    effective rate different from ``config.CAM0_FS`` (for example, MTH066 is
+    approximately 100 Hz although its video header reports 200 FPS).
+
+    A Theil-Sen fit supplies an outlier-resistant starting line.  Rows farther
+    than four robust standard deviations (with a 1.5-frame floor for timestamp
+    quantization) are removed before a final least-squares fit.  The fit is
+    rejected when fewer than ``min_pairs`` distinct aligned rows remain, the
+    slope is not positive, or the 95th-percentile residual exceeds 1.25 camera
+    frames.
+    """
+    required = {'Wavesurfer', 'cam0_index'}
+    missing = required.difference(aligned_events.columns)
+    if missing:
+        raise ValueError(
+            "camera/WaveSurfer alignment requires metadata column(s): "
+            + ", ".join(sorted(missing)))
+
+    ws = pd.to_numeric(
+        aligned_events['Wavesurfer'], errors='coerce').to_numpy(float)
+    cam = pd.to_numeric(
+        aligned_events['cam0_index'], errors='coerce').to_numpy(float)
+    valid = np.isfinite(ws) & np.isfinite(cam) & (cam > 0)
+    ws, cam = ws[valid], cam[valid]
+    if len(ws) < int(min_pairs) or np.unique(cam).size < int(min_pairs):
+        raise ValueError(
+            f"camera/WaveSurfer alignment needs at least {int(min_pairs)} "
+            "paired rows with distinct cam0_index values")
+
+    # Bound Theil-Sen's quadratic work for unusually large transition tables
+    # while retaining the full recording span deterministically.
+    if len(cam) > 500:
+        take = np.linspace(0, len(cam) - 1, 500, dtype=int)
+        cam_seed, ws_seed = cam[take], ws[take]
+    else:
+        cam_seed, ws_seed = cam, ws
+    try:
+        from scipy.stats import theilslopes
+        slope0, offset0, _, _ = theilslopes(ws_seed, cam_seed)
+    except Exception:
+        slope0, offset0 = np.polyfit(cam_seed, ws_seed, 1)
+    if not np.isfinite(slope0) or slope0 <= 0:
+        raise ValueError("camera/WaveSurfer alignment produced a non-positive slope")
+
+    residual0 = ws - (slope0 * cam + offset0)
+    center0 = float(np.median(residual0))
+    mad0 = float(np.median(np.abs(residual0 - center0)))
+    robust_sigma = 1.4826 * mad0
+    threshold = max(4.0 * robust_sigma, 1.5 * abs(float(slope0)), 1.0)
+    inlier = np.abs(residual0 - center0) <= threshold
+    if int(inlier.sum()) < int(min_pairs) or np.unique(cam[inlier]).size < int(min_pairs):
+        raise ValueError("camera/WaveSurfer alignment has too few robust inliers")
+
+    slope, offset = np.polyfit(cam[inlier], ws[inlier], 1)
+    if not np.isfinite(slope) or slope <= 0 or not np.isfinite(offset):
+        raise ValueError("camera/WaveSurfer alignment fit is not finite and positive")
+    residual = ws[inlier] - (slope * cam[inlier] + offset)
+    center = float(np.median(residual))
+    residual_abs = np.abs(residual - center)
+    residual_mad = float(np.median(residual_abs))
+    residual_p95 = float(np.percentile(residual_abs, 95))
+    if residual_p95 > 1.25 * abs(float(slope)):
+        raise ValueError(
+            "camera/WaveSurfer alignment residual exceeds 1.25 camera frames "
+            f"(p95={residual_p95:.1f} ws samples, slope={slope:.3f})")
+
+    cam_fs = float(ws_fs) / float(slope)
+    if not np.isfinite(cam_fs) or cam_fs <= 0:
+        raise ValueError("camera/WaveSurfer alignment produced an invalid camera rate")
+    return CameraWSAlignment(
+        slope_ws_per_frame=float(slope), offset_ws=float(offset),
+        cam_fs=cam_fs, n_pairs=int(len(ws)), n_inliers=int(inlier.sum()),
+        residual_mad_ws=residual_mad, residual_p95_ws=residual_p95)
 
 
 def ws_indices_to_cam_frames(ws_indices, cam_fs=CAM0_FS, ws_fs=WS_FS, offset=0.0):

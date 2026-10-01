@@ -219,7 +219,8 @@ def qc_preview_dlc_sweep(df_dlc, behavior_df=None, cam_fs=CAM0_FS, ws_fs=WS_FS,
                          pupil_min_close_frames=None,
                          pre_exclusion_sec=SOUND_PRE_EXCLUSION_SEC,
                          post_exclusion_sec=SOUND_POST_EXCLUSION_SEC,
-                         video_path=None, onset_frames=None):
+                         video_path=None, onset_frames=None,
+                         video_frame_offset=0):
     """PyQt QC preview of one sweep's DLC tracking, optionally with the video.
 
     Movement panels (z-score, x-axis in seconds, linked): Pupil ΔDiameter
@@ -247,6 +248,8 @@ def qc_preview_dlc_sweep(df_dlc, behavior_df=None, cam_fs=CAM0_FS, ws_fs=WS_FS,
     three movement panels tracks the current video frame (frame ``f`` ↔ time
     ``f / cam_fs`` s, since DLC tracked the cam0 video at ``cam_fs``). Without a
     usable video it falls back to the original stacked 3-panel layout.
+    ``video_frame_offset`` is the first original-video frame represented by
+    ``df_dlc`` after applying ``Trimmed_time``.
 
     Blocks until the window is closed. Returns None.
     """
@@ -448,7 +451,8 @@ def qc_preview_dlc_sweep(df_dlc, behavior_df=None, cam_fs=CAM0_FS, ws_fs=WS_FS,
                 _track_legend.append((_label, _col))
         if _qc_video_layout(video_path, cam_fs, time_s, n,
                             pupil_z, whisk_z, face_z, _style_panel, title,
-                            track_points=_track, track_legend=_track_legend):
+                            track_points=_track, track_legend=_track_legend,
+                            video_frame_offset=video_frame_offset):
             return                                # video window shown + closed
         # else: fell through (video unopenable) -> stacked layout below
 
@@ -475,7 +479,8 @@ def qc_preview_dlc_sweep(df_dlc, behavior_df=None, cam_fs=CAM0_FS, ws_fs=WS_FS,
 
 def _qc_video_layout(video_path, cam_fs, time_s, n,
                      pupil_z, whisk_z, face_z, style_panel, title,
-                     track_points=None, track_legend=None):
+                     track_points=None, track_legend=None,
+                     video_frame_offset=0):
     """2x2 QC layout with a draggable/playable video (bottom-right) synced to a
     playhead on the three movement panels. ``track_points`` (list of
     ``(x_array, y_array, (r,g,b))``) is overlaid on the video as scatter dots,
@@ -497,10 +502,12 @@ def _qc_video_layout(video_path, cam_fs, time_s, n,
               f"using 3-panel layout.")
         return False
     n_video = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-    fps = cap.get(cv2.CAP_PROP_FPS) or cam_fs
+    header_fps = cap.get(cv2.CAP_PROP_FPS) or 0.0
+    video_frame_offset = max(0, int(video_frame_offset or 0))
     if n_video <= 0:
-        n_video = n                               # trust the tracking length
-    n_frames = min(n_video, n) if n else n_video
+        n_video = video_frame_offset + n          # trust tracking length
+    available_video = max(0, n_video - video_frame_offset)
+    n_frames = min(available_video, n) if n else available_video
     if n_frames <= 0:
         cap.release()
         print("   [QC video] zero frames; using 3-panel layout.")
@@ -561,7 +568,8 @@ def _qc_video_layout(video_path, cam_fs, time_s, n,
     btn = QPushButton("Play")
     slider = QSlider(Qt.Horizontal)
     slider.setRange(0, max(0, n_frames - 1))
-    lbl = QLabel(f"frame 0 / {n_frames - 1}   t=0.000 s")
+    lbl = QLabel(
+        f"frame 0 / {n_frames - 1} (source {video_frame_offset})   t=0.000 s")
     hbox.addWidget(btn)
     hbox.addWidget(slider, stretch=1)
     hbox.addWidget(lbl)
@@ -584,12 +592,14 @@ def _qc_video_layout(video_path, cam_fs, time_s, n,
         t = f / cam_fs
         for ln in playheads:
             ln.setValue(t)
-        lbl.setText(f"frame {f} / {n_frames - 1}   t={t:.3f} s")
+        lbl.setText(
+            f"frame {f} / {n_frames - 1} "
+            f"(source {video_frame_offset + f})   t={t:.3f} s")
         state['frame'] = f
 
     def seek(f):
         f = int(max(0, min(f, n_frames - 1)))
-        cap.set(cv2.CAP_PROP_POS_FRAMES, f)
+        cap.set(cv2.CAP_PROP_POS_FRAMES, video_frame_offset + f)
         ok, fr = cap.read()
         if ok:
             _display(fr, f)
@@ -607,8 +617,11 @@ def _qc_video_layout(video_path, cam_fs, time_s, n,
         if state['frame'] >= n_frames - 1:
             seek(0)
 
+    if header_fps and abs(header_fps - cam_fs) / cam_fs > 0.01:
+        print(f"   [QC video] header FPS {header_fps:.3f} differs from aligned "
+              f"rate {cam_fs:.3f}; playback uses the aligned rate")
     timer = QTimer()
-    timer.setInterval(int(1000.0 / (fps if fps and fps > 0 else cam_fs)))
+    timer.setInterval(max(1, int(round(1000.0 / cam_fs))))
     timer.timeout.connect(advance)
 
     def on_slider(v):                             # user drag (programmatic sets
@@ -737,7 +750,8 @@ class DLCQCRunner:
 
     def analyze(self, df_dlc, sound_ws_indices, behavior_df=None, cell_id=None,
                 cam_fs=CAM0_FS, ws_fs=WS_FS, video_path=None,
-                offset=0.0, onset_offset=None, preview=None, **analyze_kwargs):
+                offset=0.0, onset_offset=None, preview=None,
+                video_frame_offset=0, **analyze_kwargs):
         """Run :func:`analyze_dlc_sweep`, then optionally preview it. Returns the dict.
 
         The analysis runs FIRST so the preview can mark the DETECTED MOVEMENT
@@ -777,6 +791,7 @@ class DLCQCRunner:
                 df_dlc, behavior_df=behavior_df,
                 cam_fs=cam_fs, ws_fs=ws_fs,
                 title=f"DLC QC — {label}", video_path=video_path,
+                video_frame_offset=video_frame_offset,
                 onset_frames=onset_frames_from_result(
                     res, df_dlc=df_dlc, cam_fs=cam_fs, ws_fs=ws_fs,
                     offset=offset))

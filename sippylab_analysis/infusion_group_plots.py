@@ -72,13 +72,13 @@ def figure_choices(result):
             continue
         if group["signal"] == "vm":
             choices.append(dict(tab="vm", kind="mean", index=index, title=title + " | Pre/post Vm"))
-        if group.get("bins"):
+        if group.get("moving"):
             for metric in ("mean", "power", "firing_rate") if group["signal"] == "vm" else ("mean", "power"):
-                choices.append(dict(tab="vm", kind="bins", metric=metric, index=index,
-                    title=title + f" | {group['bins']['interval_s']:g}-second Δ" + metric.replace("_", " ")))
+                choices.append(dict(tab="vm", kind="moving", metric=metric, index=index, signal=group["signal"],
+                    title=title + f" | {group['moving']['window_s']:g}-s moving Δ" + metric.replace("_", " ")))
                 if metric == "power":
                     unit = "mV²" if group["signal"] == "vm" else "µV²"
-                    choices[-1]["title"] = title + f" | {group['bins']['interval_s']:g}-second Δpower ({unit})"
+                    choices[-1]["title"] = title + f" | {group['moving']['window_s']:g}-s moving Δpower ({unit})"
         choices.append(dict(tab="variability", kind="sd", index=index, title=title + " | Pre/post trace SD"))
         power_units = "mV²" if group["signal"] == "vm" else "µV²"
         psd_units = "mV²/Hz" if group["signal"] == "vm" else "µV²/Hz"
@@ -103,11 +103,11 @@ def figure_choices(result):
         for signal in record["signals"]:
             choices.append(dict(tab="power", kind="individual", index=index, signal=signal,
                 title=f"{meta['mouse_id']} / {meta['session_id']} | {signal.upper()} | Individual heatmap"))
-            bins = record["signals"][signal].get("bins")
-            if bins is not None:
+            moving = record["signals"][signal].get("moving")
+            if moving is not None:
                 for metric in (("mean", "power", "firing_rate") if signal == "vm" else ("mean", "power")):
-                    choices.append(dict(tab="vm", kind="individual_bins", metric=metric, index=index, signal=signal,
-                        title=f"{meta['mouse_id']} / {meta['session_id']} | {signal.upper()} | {bins['interval_s']:g}-second Δ{metric.replace('_', ' ')}"))
+                    choices.append(dict(tab="vm", kind="individual_moving", metric=metric, index=index, signal=signal,
+                        title=f"{meta['mouse_id']} / {meta['session_id']} | {signal.upper()} | {moving['window_s']:g}-s moving Δ{metric.replace('_', ' ')}"))
                     if metric == "power":
                         unit = "mV²" if signal == "vm" else "µV²"
                         choices[-1]["title"] = choices[-1]["title"].replace("Δpower", f"Δpower ({unit})")
@@ -148,7 +148,7 @@ def figure_choices(result):
 
 def choice_level(choice):
     """Preview location; descriptors remain shared with batch figure export."""
-    return ("individual" if choice["kind"] in {"individual", "individual_bins", "trace", "ramp_trace",
+    return ("individual" if choice["kind"] in {"individual", "individual_bins", "individual_moving", "trace", "ramp_trace",
                                                   "movement_individual_rate", "movement_individual_trace"}
             else "group")
 
@@ -422,6 +422,88 @@ def bin_figure(result, choice):
     return fig
 
 
+def moving_series(result, choice):
+    """Return one comparable moving curve without altering the saved result."""
+    individual = choice["kind"] == "individual_moving"
+    if choice["kind"] not in {"moving", "individual_moving"}:
+        raise ValueError("Select a moving group or individual curve")
+    metric, signal = choice["metric"], choice["signal"]
+    field = metric+"_delta"
+    if individual:
+        record = result["records"][choice["index"]]
+        data = record["signals"][signal]["moving"]
+        mean = data[field]
+        sem = None
+        count = np.isfinite(mean).astype(int)
+        label = f"{record['metadata']['mouse_id']} / {record['metadata']['session_id']}"
+    else:
+        group = result["groups"][choice["index"]]
+        if group["signal"] != signal:
+            raise ValueError("Moving choice signal does not match its group")
+        data = group["moving"]
+        summary = data["metrics"][field]
+        mean, sem, count = summary["mean"], summary["sem"], summary["contributing_units"]
+        label = group_title(group)
+    return dict(individual=individual, signal=signal, metric=metric, data=data,
+                time=data["time_s"], mean=mean, sem=sem, count=count, label=label)
+
+
+def moving_ylabel(series):
+    signal, metric, data = series["signal"], series["metric"], series["data"]
+    if metric == "power":
+        unit = "mV²" if signal == "vm" else "µV²"
+        return f"Δ {data['power_low_hz']:g}–{data['power_high_hz']:g} Hz power ({unit})"
+    if metric == "firing_rate":
+        return "Δ Vm firing rate (Hz)"
+    return f"Δ mean {'subthreshold Vm (mV)' if signal == 'vm' else 'LFP (µV)'}"
+
+
+def moving_figure(result, choice):
+    series = moving_series(result, choice)
+    fig = Figure(figsize=(11, 7), constrained_layout=True)
+    ax = fig.subplots()
+    if not series["individual"]:
+        for unit in series["data"]["units"]:
+            ax.plot(series["time"], unit["metrics"][series["metric"]+"_delta"]["values"],
+                    color=".7", linewidth=.8, alpha=.6)
+    ax.plot(series["time"], series["mean"], color="black", label="Recording" if series["individual"] else "Group mean")
+    if series["sem"] is not None:
+        ax.fill_between(series["time"], series["mean"]-series["sem"],
+                        series["mean"]+series["sem"], color="black", alpha=.15)
+    if series["individual"]:
+        record = result["records"][choice["index"]]
+        for start, stop in record["infusion_intervals_s"]:
+            ax.axvspan(start, stop, color="grey", alpha=.2)
+    ax.axvline(0, color=".5", linestyle="--", linewidth=.7)
+    ax.axhline(0, color=".5", linestyle=":", linewidth=.7)
+    ax.set(xlabel="Seconds from first measured infusion onset",
+           ylabel=moving_ylabel(series), title=choice["title"])
+    ax.legend(fontsize="small")
+    return fig
+
+
+def moving_compare_figure(result, first, second):
+    left, right = moving_series(result, first), moving_series(result, second)
+    if (left["signal"], left["metric"]) != (right["signal"], right["metric"]):
+        raise ValueError("Comparison curves must have the same signal and metric")
+    if first == second:
+        raise ValueError("Choose two different moving curves")
+    fig = Figure(figsize=(11, 7), constrained_layout=True)
+    ax = fig.subplots()
+    for series, color in ((left, "#1766a1"), (right, "#c45b20")):
+        ax.plot(series["time"], series["mean"], color=color, linewidth=1.6,
+                label=series["label"] + (" (group)" if not series["individual"] else " (individual)"))
+        if series["sem"] is not None:
+            ax.fill_between(series["time"], series["mean"]-series["sem"],
+                            series["mean"]+series["sem"], color=color, alpha=.15)
+    ax.axvline(0, color=".5", linestyle="--", linewidth=.7)
+    ax.axhline(0, color=".5", linestyle=":", linewidth=.7)
+    ax.set(xlabel="Seconds from first measured infusion onset", ylabel=moving_ylabel(left),
+           title=f"Moving {left['metric'].replace('_', ' ')} comparison")
+    ax.legend(fontsize="small")
+    return fig
+
+
 def trace_figure(preview, title, view="signals"):
     fig = Figure(figsize=(11, 6), constrained_layout=True)
     if preview is None:
@@ -476,6 +558,11 @@ def trace_figure(preview, title, view="signals"):
 
 def method_caption(result, choice):
     p = GroupParameters(**result["parameters"])
+    if choice["kind"] == "moving_compare":
+        return (f"Centered {p.moving_window_s:g}-s moving windows every {p.moving_step_s:g} s; "
+                f"coverage ≥ {p.min_coverage:.0%}; each curve subtracts its recording PRE baseline "
+                f"({p.pre_start_s:g}…{p.pre_end_s:g} s from first onset). "
+                "Group curves average repeats within biological units, then weight units equally.")
     if choice["kind"].startswith("movement_"):
         m = MovementParameters(**result.get("movement_parameters", {}))
         minimum = result.get("movement_group_parameters", {}).get("min_events_per_unit_period", 5)
@@ -510,7 +597,7 @@ def method_caption(result, choice):
             f"LFP: {p.lfp_low_hz:g}–{p.lfp_high_hz:g} Hz Butterworth, zero phase; edges {3/p.lfp_low_hz:g} s excluded"
             if p.lfp_filter_enabled else "LFP: unfiltered")
     if choice["kind"] in {"power", "psd", "heatmap", "individual"} or choice.get("metric") == "power":
-        if choice["kind"] in {"individual", "individual_bins"}:
+        if choice["kind"] in {"individual", "individual_bins", "individual_moving"}:
             spec = result["records"][choice["index"]]["signals"][signal]["spectrum"]
             spacings = [spec["native_frequency_spacing_hz"]]
         else:
@@ -525,6 +612,11 @@ def method_caption(result, choice):
         if choice["metric"] == "power":
             text += f"; integrated {p.bin_power_low_hz:g}–{p.bin_power_high_hz:g} Hz power"
         text += f"\nΔ = interval − recording PRE baseline ({p.pre_start_s:g}…{p.pre_end_s:g} s from first onset)"
+    if choice["kind"] in {"moving", "individual_moving"}:
+        text += f"\nCentered {p.moving_window_s:g}-s moving windows every {p.moving_step_s:g} s; coverage ≥ {p.min_coverage:.0%}"
+        if choice["metric"] == "power":
+            text += f"; integrated {p.bin_power_low_hz:g}–{p.bin_power_high_hz:g} Hz power"
+        text += f"\nΔ = moving window − recording PRE baseline ({p.pre_start_s:g}…{p.pre_end_s:g} s from first onset)"
     if choice["kind"] in {"power", "psd", "heatmap", "individual"}:
         units = "mV²" if signal == "vm" else "µV²"
         text += f"\nAbsolute PSD ({units}/Hz); integrated band power ({units})"
@@ -549,6 +641,10 @@ def make_figure(result, choice, trace_data=None):
 
 
 def _make_figure(result, choice, trace_data=None):
+    if choice["kind"] == "moving_compare":
+        return moving_compare_figure(result, choice["first"], choice["second"])
+    if choice["kind"] in {"moving", "individual_moving"}:
+        return moving_figure(result, choice)
     if choice["kind"] in {"movement_individual_rate", "movement_individual_trace"}:
         return movement_individual_figure(result, choice)
     if choice["kind"].startswith("movement_"):
@@ -695,7 +791,7 @@ def export_tables(result):
                 **{k: stats[k] for k in ("delta_mean", "delta_sem", "p_value", "test", "test_status")}))
     skipped = [dict(path=r["metadata"]["path"], session_id=r["metadata"]["session_id"], signal=r.get("signal", ""), reason=r["reason"]) for r in result["skipped"]]
     return dict(recordings=recordings, ramps=ramps, units=units, statistics=statistics, skipped=skipped,
-                **export_bin_tables(result), **export_movement_tables(result))
+                **export_moving_tables(result), **export_movement_tables(result))
 
 
 def export_movement_tables(result):
@@ -760,6 +856,55 @@ def export_movement_tables(result):
                 movement_units=units, movement_groups=groups)
 
 
+def export_moving_tables(result):
+    """Long-format native-window, biological-unit, and group moving results."""
+    recordings, units, groups = [], [], []
+    metrics = ("mean", "power", "firing_rate")
+    for record in result["records"]:
+        meta = record["metadata"]
+        identity = {key: meta.get(key) for key in ("path", "mouse_id", "recording_date", "raw_cell_id",
+                    "session_id", "treatment", "dose_mg_kg", "cell_type", "vm_region", "lfp_region")}
+        for signal, item in record["signals"].items():
+            moving = item.get("moving")
+            if moving is None:
+                continue
+            for i, center in enumerate(moving["time_s"]):
+                base = dict(identity, signal=signal, center_s=center,
+                    start_s=moving["start_s"][i], end_s=moving["end_s"][i],
+                    window_s=moving["window_s"], step_s=moving["step_s"],
+                    power_low_hz=moving["power_low_hz"], power_high_hz=moving["power_high_hz"],
+                    infusion_fraction=moving["infusion_fraction"][i])
+                for metric in metrics if signal == "vm" else metrics[:2]:
+                    recordings.append(dict(base, metric=metric, value=moving[metric][i],
+                        baseline=moving["baseline_"+metric], delta=moving[metric+"_delta"][i],
+                        reason=moving[metric+"_reason"][i],
+                        delta_reason=moving[metric+"_delta_reason"][i],
+                        valid_duration_s=moving["vm_valid_duration_s"][i] if metric == "firing_rate" else moving["valid_duration_s"][i],
+                        coverage=moving["firing_rate_coverage"][i] if metric == "firing_rate" else
+                                 moving["spectral_coverage"][i] if metric == "power" else moving["coverage"][i],
+                        spectral_windows=moving["spectral_windows"][i] if metric == "power" else "",
+                        spike_count=moving["spike_count"][i] if metric == "firing_rate" else ""))
+    for group in result["groups"]:
+        moving = group.get("moving")
+        if not moving:
+            continue
+        identity = {key: group[key] for key in ("signal", "treatment", "dose_mg_kg", "region", "cell_type", "unit_type")}
+        for metric, summary in moving["metrics"].items():
+            for i, center in enumerate(moving["time_s"]):
+                base = dict(identity, metric=metric, center_s=center, start_s=moving["start_s"][i],
+                    end_s=moving["end_s"][i], window_s=moving["window_s"], step_s=moving["step_s"],
+                    power_low_hz=moving["power_low_hz"], power_high_hz=moving["power_high_hz"])
+                groups.append(dict(base, mean=summary["mean"][i], sem=summary["sem"][i],
+                    contributing_units=summary["contributing_units"][i],
+                    infusion_fraction=summary["infusion_fraction"][i]))
+                for unit in moving["units"]:
+                    item = unit["metrics"][metric]
+                    units.append(dict(base, unit=json.dumps(unit["unit"]), value=item["values"][i],
+                        contributing_recordings=item["contributing_recordings"][i],
+                        infusion_fraction=item["infusion_fraction"][i]))
+    return dict(moving_recordings=recordings, moving_units=units, moving_groups=groups)
+
+
 def export_bin_tables(result):
     recordings, units, groups = [], [], []
     for record in result["records"]:
@@ -805,7 +950,7 @@ def save_group_results(result, output_root, save_figures=True, cancel=lambda: Fa
     atomic_json(folder / "selection.json", result["selection"])
     atomic_json(folder / "display_settings.json", result["display_settings"])
     with h5py.File(folder / "group_results.h5", "x") as handle:
-        handle.attrs["schema_version"] = "infusion_group_v7"
+        handle.attrs["schema_version"] = "infusion_group_v8"
         for key, value in result.items():
             check_cancel(cancel)
             _write_node(handle, key, value)
@@ -837,7 +982,7 @@ def save_group_results(result, output_root, save_figures=True, cancel=lambda: Fa
                 signal, region = group["signal"], group["region"] or "behavior"
                 figure_folder = (folder / "Movement" / safe_component(group["movement_type"], "Movement type") /
                                  "Group" / safe_component(region, "Brain region"))
-            elif choice["kind"] in {"individual", "individual_bins", "trace", "ramp_trace"}:
+            elif choice["kind"] in {"individual", "individual_bins", "individual_moving", "trace", "ramp_trace"}:
                 signal = choice["signal"]
                 region = result["records"][choice["index"]]["metadata"][signal+"_region"]
                 figure_folder = folder / ("LFP" if signal == "lfp" else "Whole_cell") / safe_component(region, "Brain region")
@@ -856,5 +1001,5 @@ def save_group_results(result, output_root, save_figures=True, cancel=lambda: Fa
                         save_figure_multi(fig, str(figure_folder), f"Fig{index+1:03d}_ramp_{period}_{sweep_index+1:03d}")
                         fig.clear()
     check_cancel(cancel)
-    atomic_json(folder / "complete.json", dict(schema="infusion_group_v7", dataset="group_results.h5"))
+    atomic_json(folder / "complete.json", dict(schema="infusion_group_v8", dataset="group_results.h5"))
     return folder

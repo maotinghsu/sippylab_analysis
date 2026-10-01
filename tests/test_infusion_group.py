@@ -319,8 +319,8 @@ def test_figures_and_versioned_export(tmp_path):
     result = synthetic_result()
     choices = figure_choices(result)
     assert len(choices) == 25
-    assert sum(c["kind"] == "bins" for c in choices) == 5
-    assert sum(c["kind"] == "individual_bins" for c in choices) == 5
+    assert sum(c["kind"] == "moving" for c in choices) == 5
+    assert sum(c["kind"] == "individual_moving" for c in choices) == 5
     for choice in choices:
         fig = make_figure(result, choice)
         assert fig.axes
@@ -331,7 +331,7 @@ def test_figures_and_versioned_export(tmp_path):
     assert (first / "complete.json").is_file()
     assert len(pd.read_csv(first / "recordings.csv")) == 2
     with h5py.File(first / "group_results.h5", "r") as handle:
-        assert handle.attrs["schema_version"] == "infusion_group_v7"
+        assert handle.attrs["schema_version"] == "infusion_group_v8"
     with pytest.raises(InterruptedError):
         save_group_results(result, tmp_path, cancel=lambda: True)
     assert not (first.parent / "run_003" / "complete.json").exists()
@@ -343,14 +343,14 @@ def test_group_gui_select_preview_and_invalidate(app, saved_dataset):
     try:
         window.show()
         window.catalog_ready(read_catalog([path]))
-        assert window.tabs.count() == 10 and window.table.rowCount() == 1
+        assert window.tabs.count() == 12 and window.table.rowCount() == 1
         window.analysis_ready(synthetic_result())
         app.processEvents()
         assert window.selectors["vm"].count() == 6
         assert window.individual_selectors["vm"].count() == 5
         assert window.selectors["power"].count() == 6
         assert window.individual_selectors["power"].count() == 2
-        assert set(window.figures) == {"vm", "vm_individual", "power", "power_individual",
+        assert set(window.figures) == {"vm", "vm_individual", "vm_compare", "power", "power_individual",
                                        "variability", "traces", "ramp_individual"}
         window.table.item(0, 0).setCheckState(Qt.Unchecked)
         assert window.result is None and not window.save_button.isEnabled()

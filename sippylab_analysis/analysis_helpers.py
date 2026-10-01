@@ -25,6 +25,26 @@ from sippylab_analysis.ephys_processing import find_ap_peaks
 BRAIN_REGION_PAIR_SCHEMA = 'whole_lfp_pair_v2'
 
 
+def recording_region_output_folders(base_dir, analysis_name, whole_region,
+                                    lfp_regions=()):
+    """Return output roots ordered as recording type, then brain region.
+
+    Example: ``<date>/Chords_Passive_Analysis/Whole_cell/DMS`` and
+    ``<date>/Chords_Passive_Analysis/LFP/RSC``.
+    """
+    root = os.path.join(str(base_dir), str(analysis_name))
+
+    def _tag(region):
+        return str(region).strip().replace(' ', '_')
+
+    whole_folder = os.path.join(root, 'Whole_cell', _tag(whole_region))
+    lfp_folders = {
+        region: os.path.join(root, 'LFP', _tag(region))
+        for region in lfp_regions
+    }
+    return whole_folder, lfp_folders
+
+
 def canonical_brain_region(value):
     """Return a cleaned canonical brain-region label.
 
@@ -901,28 +921,98 @@ def _wrap_figure_titles(fig, chars_per_inch=11, min_chars=24):
         fig._suptitle.set_text(_wrapped(fig._suptitle.get_text(), width))
 
 
-def _path_safe_figure_base(save_dir, save_name_base, max_path_chars=259):
-    """Shorten only overlong Windows export paths using a stable hash suffix."""
+def path_safe_output_base(save_dir, save_name_base, extension='.png',
+                          max_path_chars=259):
+    """Shorten only overlong Windows output paths with a stable hash suffix.
+
+    ``extension`` includes any trailing descriptor used by the caller. This is
+    shared by figure and table exports so a Windows-safe PNG name cannot still
+    fail when the matching ``_pvalues.csv`` file is written.
+    """
     base = str(save_name_base)
     if os.name != 'nt':
         return base
     directory = os.path.normpath(str(save_dir))
-    longest_path = os.path.join(directory, base + '.png')
+    extension = str(extension)
+    if extension and not extension.startswith(('.', '_')):
+        extension = '.' + extension
+    longest_path = os.path.join(directory, base + extension)
     if len(longest_path) <= int(max_path_chars):
         return base
 
     digest = hashlib.sha1(base.encode('utf-8')).hexdigest()[:10]
     available = (int(max_path_chars) - len(directory)
-                 - 1 - len('.png'))
+                 - 1 - len(extension))
     if available < len(digest):
         raise OSError(
-            f'Figure output directory is too long for Windows ({len(directory)} '
+            f'Output directory is too long for Windows ({len(directory)} '
             f'characters): {directory}')
     prefix_length = available - len(digest) - 1
     prefix = base[:max(prefix_length, 0)].rstrip(' ._-')
     shortened = f'{prefix}_{digest}' if prefix else digest
-    print(f"[save] shortened overlong figure filename: {base} -> {shortened}")
+    print(f"[save] shortened overlong output filename: {base} -> {shortened}")
     return shortened
+
+
+def _path_safe_figure_base(save_dir, save_name_base, max_path_chars=259):
+    """Backward-compatible figure-specific wrapper."""
+    return path_safe_output_base(
+        save_dir, save_name_base, extension='.png',
+        max_path_chars=max_path_chars)
+
+
+def _compact_passive_group_tag(spec, *, ignore_cell_type=False):
+    """Return a short file-safe tag for one selected passive group."""
+    parts = [] if ignore_cell_type else [str(spec['cell_type']).strip()]
+    parts.append(str(spec['behavioral_group']).strip())
+    tone = str(spec.get('go_tone', 'All')).strip()
+    if tone.casefold() != 'all':
+        tone = tone.replace('kHz', '').strip().replace('.', 'p') + 'kHz'
+        parts.append(tone)
+    return '_'.join(re.sub(r'[^A-Za-z0-9]+', '', part) for part in parts)
+
+
+def passive_group_output_base(sweep_type, group_a, n_a, group_b=None,
+                              n_b=None, *, lfp=False):
+    """Build a compact, sample-counted selected-passive output filename."""
+    tag_a = _compact_passive_group_tag(group_a, ignore_cell_type=lfp)
+    quantity = 'dLFP' if lfp else 'dVm'
+    level_kind = 'band' if str(sweep_type).casefold() == 'chords' else 'level'
+    if group_b is None:
+        groups = tag_a
+        counts = f'n{int(n_a)}'
+    else:
+        tag_b = _compact_passive_group_tag(group_b, ignore_cell_type=lfp)
+        groups = f'{tag_a}_vs_{tag_b}'
+        counts = f'nA{int(n_a)}_nB{int(n_b)}'
+    return (f'{sweep_type}_{groups}_{quantity}_by_{level_kind}_group_'
+            f'{counts}')
+
+
+def passive_movement_output_base(sweep_type, family, signal_name,
+                                 group_a, n_a, group_b=None, n_b=None,
+                                 *, lfp=False):
+    """Build a compact, sample-counted passive-movement output filename."""
+    tag_a = _compact_passive_group_tag(group_a, ignore_cell_type=lfp)
+    if group_b is None:
+        groups = tag_a
+        counts = f'n{int(n_a)}'
+    else:
+        tag_b = _compact_passive_group_tag(group_b, ignore_cell_type=lfp)
+        groups = f'{tag_a}_v_{tag_b}'
+        counts = f'nA{int(n_a)}-B{int(n_b)}'
+    signal = {
+        'PupilDilation': 'PupDil',
+        'PupilConstriction': 'PupCon',
+        'Whisker': 'Whisk',
+    }.get(str(signal_name), str(signal_name))
+    signal = re.sub(r'[^A-Za-z0-9]+', '', signal)
+    if str(family).casefold() == 'tone_aligned':
+        measurement = f'{signal}_TA'
+    else:
+        quantity = 'dLFP' if lfp else 'dVm'
+        measurement = f'{quantity}_{signal}_On'
+    return f'{sweep_type}_{groups}_{measurement}_grp_{counts}'
 
 
 def save_figure_multi(fig, save_dir, save_name_base,
@@ -1501,6 +1591,96 @@ def stars_from_p(p):
     if p < 0.01:    return "**"
     if p < 0.05:    return "*"
     return "ns"
+
+
+def pool_passive_entries(entries, spec, min_trials=5, *, force_mouse=False,
+                         ignore_cell_type=False, animal_unit=False):
+    """Filter and pool identity-bearing passive epochs for one selected group.
+
+    ``entries`` contains dictionaries with ``mouse_id``, ``cell_counter``,
+    ``cell_type``, ``behavior_group``, ``go_tone``, and ``trials``. A concrete
+    cell type keeps cells as the statistical unit. Selecting ``All`` (or
+    setting ``force_mouse``) combines every qualifying cell within a mouse
+    before applying ``min_trials``. LFP callers set ``ignore_cell_type`` and
+    ``animal_unit`` so the same operation yields one animal mean.
+    """
+    if int(min_trials) < 1:
+        raise ValueError("min_trials must be at least 1")
+    spec = dict(spec or {})
+    selected_cell_type = str(spec.get('cell_type', 'All')).strip() or 'All'
+    selected_behavior = str(spec.get('behavioral_group', '')).strip()
+    selected_tone = str(spec.get('go_tone', 'All')).strip() or 'All'
+    pool_by_mouse = (force_mouse or ignore_cell_type
+                     or selected_cell_type.casefold() == 'all')
+
+    grouped = {}
+    metadata = {}
+    order = []
+    for entry in entries or []:
+        behavior = str(entry.get('behavior_group', '')).strip()
+        if selected_behavior and behavior != selected_behavior:
+            continue
+        tone = entry.get('go_tone')
+        if selected_tone.casefold() != 'all' and str(tone) != selected_tone:
+            continue
+        cell_type = str(entry.get('cell_type', '')).strip()
+        if (not ignore_cell_type
+                and selected_cell_type.casefold() != 'all'
+                and cell_type != selected_cell_type):
+            continue
+        mouse = str(entry.get('mouse_id', '')).strip()
+        if not mouse:
+            continue
+        cell = entry.get('cell_counter')
+        if pool_by_mouse:
+            key = mouse
+            sample_id = mouse
+        else:
+            try:
+                cell = int(cell)
+            except (TypeError, ValueError):
+                continue
+            key = (mouse, cell)
+            sample_id = f"{mouse}:{cell}"
+        if key not in grouped:
+            grouped[key] = []
+            metadata[key] = {
+                'sample_id': sample_id, 'mouse_id': mouse,
+                'cell_counter': (pd.NA if pool_by_mouse else cell),
+            }
+            order.append(key)
+        for trial in safe_array_list(entry.get('trials')):
+            try:
+                arr = np.asarray(trial, dtype=float).ravel()
+            except (TypeError, ValueError):
+                continue
+            if arr.size:
+                grouped[key].append(arr)
+
+    sample_ids, means, trial_counts, sample_rows = [], [], [], []
+    for key in order:
+        trials = grouped[key]
+        if not trials:
+            continue
+        lengths = pd.Series([len(t) for t in trials]).value_counts()
+        keep_length = int(lengths.index[0])
+        trials = [t for t in trials if len(t) == keep_length]
+        if len(trials) < int(min_trials):
+            continue
+        row = metadata[key]
+        sample_ids.append(row['sample_id'])
+        means.append(np.nanmean(np.vstack(trials), axis=0))
+        trial_counts.append(len(trials))
+        sample_rows.append({**row, 'trial_count': len(trials)})
+
+    unit = ('animal' if animal_unit else ('mouse' if pool_by_mouse else 'cell'))
+    return {
+        'unit': unit,
+        'sample_ids': sample_ids,
+        'means': means,
+        'trial_counts': trial_counts,
+        'samples': sample_rows,
+    }
 
 
 # =========================================================

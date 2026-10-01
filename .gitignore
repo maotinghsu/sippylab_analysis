@@ -153,5 +153,9 @@ credentials.json
 config.local.py
 *_local.py
 
-# Local infusion validation artifacts
+# Local standalone-video validation artifacts
+.pytest_video_*
+.validation_video_*/
 .validation_infusion_*/
+.validation_*/
+run_gui_layout.json

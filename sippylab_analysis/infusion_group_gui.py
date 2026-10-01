@@ -15,6 +15,7 @@ from .infusion_group_plots import (figure_choices, make_figure, save_group_resul
     movement_review_figure, movement_detail_figure, choice_level)
 from .infusion_group_traces import load_lfp_preview, load_ap_preview, load_ramp_preview, check_source
 from .infusion_group_settings import GroupSettings
+from .infusion_group_intrinsic_gui import SavedCellTestPreview
 from .infusion_group_ap import APRemovalParameters, parameters_for_row, recording_key
 from .infusion_group_movement import (MOVEMENT_TYPES, MovementParameters, load_movement_review,
     MovementGroupParameters, build_movement_groups, load_movement_detail, review_signature)
@@ -47,9 +48,10 @@ class InfusionGroupWindow(QWidget):
                            ("movement_qc", "3 Movement detection QC"),
                            ("movement_detail", "4 Individual movement QC"),
                            ("movement_results", "5 Movement groups"),
-                           ("vm", "6 Vm / interval summaries"), ("power", "7 Power / heatmaps"),
-                           ("variability", "8 Pre/post SD"), ("ramp", "9 Ramp rheobase"),
-                           ("traces", "10 Vm / LFP traces")):
+                           ("vm", "6 Moving summaries / compare"), ("power", "7 Power / heatmaps"),
+                           ("variability", "8 Pre/post SD"), ("intrinsic", "9 Intrinsic properties"),
+                           ("optopatch", "10 Optopatch"), ("ramp", "11 Ramp rheobase"),
+                           ("traces", "12 Vm / LFP traces")):
             widget = QWidget()
             self.tabs.addTab(widget, title)
             self.pages[key] = QVBoxLayout(widget)
@@ -87,8 +89,8 @@ class InfusionGroupWindow(QWidget):
                 ("spectral_step_s", "Spectral step (s)", (.01, 600)),
                 ("lfp_low_hz", "LFP low cutoff (Hz)", (.01, 10000)),
                 ("lfp_high_hz", "LFP high cutoff (Hz)", (.02, 10000)),
-                ("bin_power_low_hz", "Interval power band low (Hz)", (.01, 10000)),
-                ("bin_power_high_hz", "Interval power band high (Hz)", (.02, 10000))):
+                ("bin_power_low_hz", "Moving power band low (Hz)", (.01, 10000)),
+                ("bin_power_high_hz", "Moving power band high (Hz)", (.02, 10000))):
             spin = QDoubleSpinBox()
             spin.setRange(*limits)
             spin.setDecimals(2)
@@ -154,14 +156,16 @@ class InfusionGroupWindow(QWidget):
             if key == "vm":
                 controls = QHBoxLayout()
                 layout.addLayout(controls)
-                controls.addWidget(QLabel("Interval duration (s)"))
-                self.add_analysis_spin(controls, "interval_s", .1, 86400)
-                button = QPushButton("Apply / recalculate intervals")
+                controls.addWidget(QLabel("Moving window (s)"))
+                self.add_analysis_spin(controls, "moving_window_s", .1, 86400)
+                controls.addWidget(QLabel("Step (s)"))
+                self.add_analysis_spin(controls, "moving_step_s", .01, 86400)
+                button = QPushButton("Apply / recalculate moving summaries")
                 button.clicked.connect(lambda: self.recalculate("vm"))
                 controls.addWidget(button)
                 self.edit_controls.append(button)
                 note = QLabel("Power changes use mV² for Vm and µV² for LFP. Power, mean voltage and firing rate subtract the recording PRE baseline (step 1). "
-                              "Absolute values and baselines are exported. Bins align to first infusion onset.")
+                              "Absolute values and baselines are exported. Centered moving windows align to first infusion onset and do not cross QC exclusions.")
                 note.setWordWrap(True)
                 layout.addWidget(note)
             if key == "variability":
@@ -232,6 +236,24 @@ class InfusionGroupWindow(QWidget):
                     view = QVBoxLayout()
                     section.addLayout(view, 1)
                     self.preview_layouts[key if level == "group" else key+"_individual"] = view
+                if key == "vm":
+                    page = QWidget()
+                    sections.addTab(page, "Compare")
+                    section = QVBoxLayout(page)
+                    section.addWidget(QLabel("Overlay two group or individual curves with the same signal and metric."))
+                    self.moving_compare_first = QComboBox()
+                    self.moving_compare_second = QComboBox()
+                    for label, selector in (("First curve", self.moving_compare_first),
+                                            ("Second curve", self.moving_compare_second)):
+                        section.addWidget(QLabel(label))
+                        selector.setMinimumContentsLength(50)
+                        section.addWidget(selector)
+                        self.edit_controls.append(selector)
+                    self.moving_compare_first.currentIndexChanged.connect(self.populate_moving_second)
+                    self.moving_compare_second.currentIndexChanged.connect(self.preview_moving_compare)
+                    view = QVBoxLayout()
+                    section.addLayout(view, 1)
+                    self.preview_layouts["vm_compare"] = view
             else:
                 selector = QComboBox()
                 selector.setMinimumContentsLength(50)
@@ -285,6 +307,11 @@ class InfusionGroupWindow(QWidget):
                 layout.addLayout(preview, 1)
                 self.preview_layouts[key] = preview
         self.build_movement_qc()
+        self.saved_test_previews = {}
+        for kind in ("intrinsic", "optopatch"):
+            preview = SavedCellTestPreview(kind, self)
+            self.pages[kind].addWidget(preview)
+            self.saved_test_previews[kind] = preview
         self.status = QLabel("Load intermediate datasets to begin.")
         self.status.setWordWrap(True)
         root.addWidget(self.status)
@@ -837,7 +864,7 @@ class InfusionGroupWindow(QWidget):
         spin.setDecimals(2)
         spin.setValue(getattr(GroupParameters(), key))
         spin.valueChanged.connect(self.invalidate)
-        if key == "interval_s":
+        if key in {"moving_window_s", "moving_step_s"}:
             spin.valueChanged.connect(self.update_method_label)
         layout.addWidget(spin)
         self.spins[key] = spin
@@ -946,9 +973,9 @@ class InfusionGroupWindow(QWidget):
                      if self.filter_enabled.isChecked() else "LFP filter disabled: SD/power use unfiltered LFP.")
         self.method_label.setText(f"Power: Hann {window:g} s / step {step:g} s; {overlap}; nominal native frequency spacing: {1/window:g} Hz.\n"
             "PRE/POST power: Vm in mV²; LFP in µV². Vm uses applied per-recording AP settings.\n"
-            f"{self.spins['interval_s'].value() if 'interval_s' in self.spins else 10:g}-second intervals: means, Vm firing rate (AP count / valid seconds), and "
+            f"Centered {self.spins['moving_window_s'].value() if 'moving_window_s' in self.spins else 10:g}-second moving window / {self.spins['moving_step_s'].value() if 'moving_step_s' in self.spins else 1:g}-second step: means, Vm firing rate (AP count / valid seconds), and "
             f"{self.spins['bin_power_low_hz'].value():g}–{self.spins['bin_power_high_hz'].value():g} Hz power. "
-            "Interval power, voltage and rate subtract each recording's PRE mean.\n" + filtering)
+            "Moving power, voltage and rate subtract each recording's PRE mean.\n" + filtering)
 
     def parameters(self):
         return GroupParameters(**{key: spin.value() for key, spin in self.spins.items()},
@@ -969,6 +996,9 @@ class InfusionGroupWindow(QWidget):
         for key, selector in self.individual_selectors.items():
             selector.clear()
             self.clear_preview(key+"_individual")
+        self.moving_compare_first.clear()
+        self.moving_compare_second.clear()
+        self.clear_preview("vm_compare")
         self._movement_figure_choices = []
         self.refresh_ap_records()
         if not preserve_movement_qc:
@@ -988,7 +1018,7 @@ class InfusionGroupWindow(QWidget):
         if key in self.figures:
             self.figures.pop(key).clear()
 
-    def task(self, function, completed):
+    def task(self, function, completed, failed=None):
         if self.worker is not None:
             return
         for control in self.edit_controls:
@@ -1000,6 +1030,8 @@ class InfusionGroupWindow(QWidget):
         worker.log.connect(self.log.appendPlainText)
         worker.result.connect(completed)
         worker.error.connect(self.show_error)
+        if failed is not None:
+            worker.error.connect(failed)
         worker.finished.connect(self.finished)
         worker.start()
 
@@ -1070,6 +1102,8 @@ class InfusionGroupWindow(QWidget):
         self.refresh_ap_records()
         self.refresh_movement_records()
         self.status.setText(f"Loaded {len(rows)} recordings from {len(self.paths)} files. Review Vm/LFP/ramp/movement selections.")
+        for preview in self.saved_test_previews.values():
+            preview.set_catalog(rows)
 
     def clear(self):
         self.catalog_ready([])
@@ -1145,6 +1179,13 @@ class InfusionGroupWindow(QWidget):
             selectors = (self.individual_selectors if tab in self.split_tabs
                          and choice_level(choice) == "individual" else self.selectors)
             selectors[tab].addItem(choice["title"], choice)
+        self.moving_compare_first.blockSignals(True)
+        self.moving_compare_first.clear()
+        for choice in figure_choices(result):
+            if choice["kind"] in {"moving", "individual_moving"}:
+                self.moving_compare_first.addItem(choice["title"], choice)
+        self.moving_compare_first.blockSignals(False)
+        self.populate_moving_second()
         self.populate_movement_results()
         for record in result["records"]:
             row = record["metadata"]
@@ -1162,6 +1203,37 @@ class InfusionGroupWindow(QWidget):
             if self.selectors[key].count() or self.individual_selectors.get(key) and self.individual_selectors[key].count():
                 self.tabs.setCurrentIndex(list(self.pages).index(key))
                 break
+
+    def populate_moving_second(self, *_):
+        first = self.moving_compare_first.currentData()
+        second = self.moving_compare_second
+        previous = second.currentData()
+        second.blockSignals(True)
+        second.clear()
+        if first is not None:
+            for choice in figure_choices(self.result) if self.result is not None else []:
+                if (choice["kind"] in {"moving", "individual_moving"} and choice != first
+                        and (choice["signal"], choice["metric"]) == (first["signal"], first["metric"])):
+                    second.addItem(choice["title"], choice)
+            if previous is not None:
+                for index in range(second.count()):
+                    if second.itemData(index) == previous:
+                        second.setCurrentIndex(index)
+                        break
+        second.blockSignals(False)
+        self.preview_moving_compare()
+
+    def preview_moving_compare(self, *_):
+        first = self.moving_compare_first.currentData()
+        second = self.moving_compare_second.currentData()
+        self.clear_preview("vm_compare")
+        if self.result is None or first is None or second is None:
+            return
+        choice = dict(kind="moving_compare", first=first, second=second)
+        try:
+            self.show_figure("vm_compare", make_figure(self.result, choice))
+        except ValueError as error:
+            self.status.setText(str(error))
 
     def preview(self, tab, level="group"):
         if tab == "ap_traces":
@@ -1264,4 +1336,6 @@ class InfusionGroupWindow(QWidget):
             return
         for key in self.preview_layouts:
             self.clear_preview(key)
+        for preview in self.saved_test_previews.values():
+            preview.clear_data()
         event.accept()

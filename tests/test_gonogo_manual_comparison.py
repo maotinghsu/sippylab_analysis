@@ -16,11 +16,22 @@ from sippylab_analysis.gonogo_comparison import (
     representative_trials,
     run_manual_comparison,
 )
+from sippylab_analysis.aligned_comparison import aligned_output_base
 
 
 FS = 1000
 BASELINE = 1.0
 TIME = np.arange(3001) / FS - BASELINE
+
+
+def test_step9_movement_filename_contains_selected_tone_signal():
+    group_a = {
+        'filters': {'Behavior_Category': 'Expert'}, 'outcome': 'Hit'}
+    group_b = {
+        'filters': {'Behavior_Category': 'Expert'}, 'outcome': 'Miss'}
+    assert aligned_output_base(
+        'Whole-cell', group_a, group_b, 4, 5, 'MovTone_Pupil') == (
+            'Vm_exp_Hit_4_exp_Miss_5_MovTone_Pupil')
 
 
 def _trials(level, n=5, slope=0.0):

@@ -75,11 +75,11 @@ def test_detection_changes_firing_rate_and_preview_together():
     np.testing.assert_array_equal(vm["ap_removal"]["peak_indices"], preview["ap_removal"]["peak_indices"])
     expected = np.mean(preview["cleaned_vm"]["line"]["values"][10000:70000])
     assert vm["windows"]["pre"]["mean"] == pytest.approx(expected)
-    assert vm["bins"]["spike_count"].sum() == 1
+    assert np.max(vm["moving"]["spike_count"]) == 1
     row["ap_removal"] = asdict(APRemovalParameters(dvdt_threshold=10000))
     second = analyze_recording(session, row, p)
     unchanged = ap_preview(session, row)
-    assert second["signals"]["vm"]["bins"]["spike_count"].sum() == 0
+    assert np.max(second["signals"]["vm"]["moving"]["spike_count"]) == 0
     np.testing.assert_array_equal(unchanged["cleaned_vm"]["line"]["values"], raw)
     np.testing.assert_array_equal(first["signals"]["lfp"]["spectrum"]["psd"], second["signals"]["lfp"]["spectrum"]["psd"])
 
@@ -97,12 +97,12 @@ def test_known_sinusoid_absolute_and_delta_power_and_labels(signal, unit):
     data = record["signals"][signal]
     assert data["spectrum"]["pre_comparison_power"] == pytest.approx(.5)
     assert data["spectrum"]["post_comparison_power"] == pytest.approx(4.5)
-    bins = data["bins"]
+    bins = data["moving"]
     np.testing.assert_allclose(bins["power_delta"][bins["start_s"] >= 10], 4., atol=1e-10)
     result = dict(records=[record], groups=build_groups([record]), parameters=asdict(p))
     result["display_settings"] = dict(heatmaps={s:asdict(HeatmapDisplay(frequency_bin_hz=2)) for s in ("vm","lfp")})
     for choice in figure_choices(result):
-        if choice["kind"] not in {"bins", "individual_bins", "heatmap", "individual", "psd", "power"}:
+        if choice["kind"] not in {"moving", "individual_moving", "heatmap", "individual", "psd", "power"}:
             continue
         selected = choice.get("signal") or result["groups"][choice["index"]]["signal"]
         if selected != signal or choice.get("metric", "power") != "power":
@@ -117,7 +117,7 @@ def test_known_sinusoid_absolute_and_delta_power_and_labels(signal, unit):
         else:
             assert "Heatmap bin width" not in caption
             assert unit in fig.axes[0].get_ylabel()
-        if choice["kind"] in {"bins", "individual_bins"}:
+        if choice["kind"] in {"moving", "individual_moving"}:
             assert "Δ" in fig.axes[0].get_ylabel()
             line = next(l for l in fig.axes[0].lines if l.get_label().startswith(("Recording", "Group mean")))
             np.testing.assert_allclose(line.get_ydata()[bins["start_s"] >= 10], 4., atol=1e-10)
@@ -136,9 +136,11 @@ def test_settings_separate_recordings_revisions_and_migrate_v2(tmp_path):
     old = dict(parameters=asdict(GroupParameters(interval_s=7.5)), display_settings=dict(heatmaps={
         "vm":asdict(HeatmapDisplay(auto_color=False, color_min=.1, color_max=4)),
         "lfp":asdict(HeatmapDisplay(auto_color=False, color_min=-3, color_max=3, frequency_bin_hz=2))}))
+    old["parameters"].pop("moving_window_s")
+    old["parameters"].pop("moving_step_s")
     store.setValue("setup_v2", json.dumps(old))
     params, display = settings.load()
-    assert params["interval_s"] == 7.5
+    assert params["moving_window_s"] == 7.5
     assert display["heatmaps"]["vm"] == old["display_settings"]["heatmaps"]["vm"]
     assert display["heatmaps"]["lfp"]["auto_color"] and display["heatmaps"]["lfp"]["frequency_bin_hz"] == 2
 
@@ -152,7 +154,8 @@ def test_gui_ap_review_before_analysis_and_per_recording_state(app, saved_datase
     try:
         rows = read_catalog([path])
         window.catalog_ready(rows)
-        assert list(window.pages)[:4] == ["datasets", "ap_traces", "vm", "power"]
+        assert list(window.pages)[:2] == ["datasets", "ap_traces"]
+        assert list(window.pages)[8:12] == ["intrinsic", "optopatch", "ramp", "traces"]
         assert window.result is None and window.selectors["ap_traces"].count() == 1
         window.ap_spins["post_buffer_ms"].setValue(4)
         window.apply_ap_preview()
