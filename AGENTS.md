@@ -210,6 +210,14 @@ reader-specific fix.
   overrides use a separate hashed source-revision identity in ap_recordings_v1.
   Group tab order: Datasets, AP removal, Movement detection QC, Individual movement QC,
   Movement groups, Moving summaries / compare, Power, SD, Intrinsic properties, Optopatch, Ramps, Traces.
+  Keep Datasets focused on file/recording selection and the analyze/reset actions.
+  Step 6 owns moving timing, moving power band and the shared minimum coverage;
+  step 7 owns Hann timing, LFP filter/cutoffs, spectral ranges, comparison power
+  band and heatmap display. Both steps 6 and 7 expose synchronized PRE/POST
+  period controls: first-onset PRE and final-offset POST use one shared value per
+  field in GroupParameters. Step 8 owns independent SD periods; step 11 owns the
+  strict three-accepted-ramp-sweeps option. Changing any analysis control
+  invalidates stale results; Apply recalculates and returns to its step.
   Intrinsic/Optopatch tabs are read-only saved-cell browsers available before
   group analysis, independent of signal inclusion and group settings. Select a
   dataset revision, raw cell, recording and sweep; deduplicate repeated sessions

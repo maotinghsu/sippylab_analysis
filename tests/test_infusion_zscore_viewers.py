@@ -148,17 +148,24 @@ def test_settings_roundtrip_and_invalid_fallback(tmp_path):
 
 def test_gui_restores_applied_parameters_and_display(app, tmp_path):
     store = QSettings(str(tmp_path/"restart.ini"), QSettings.IniFormat)
-    params = asdict(GroupParameters(moving_window_s=7.5, vm_frequency_high_hz=20, comparison_power_high_hz=6))
+    params = asdict(GroupParameters(moving_window_s=7.5, vm_frequency_high_hz=20,
+                                    comparison_power_high_hz=6, pre_start_s=-45, post_end_s=80))
     display = dict(heatmaps={s: asdict(HeatmapDisplay(frequency_bin_hz=2, auto_color=False, color_min=0, color_max=7)) for s in ("vm","lfp")})
     GroupSettings(store).save(params, display)
     window = InfusionGroupWindow(store)
     try:
         assert asdict(window.parameters()) == params
         assert window.display_settings == display
+        for tab in ("vm", "power"):
+            assert window.period_spins[tab]["pre_start_s"].value() == -45
+            assert window.period_spins[tab]["post_end_s"].value() == 80
         window.spins["moving_window_s"].setValue(3)  # unapplied draft is not persisted
         assert GroupSettings(store).load()[0]["moving_window_s"] == 7.5
         window.reset_defaults()
         assert asdict(window.parameters()) == asdict(GroupParameters())
+        for tab in ("vm", "power"):
+            assert window.period_spins[tab]["pre_start_s"].value() == -60
+            assert window.period_spins[tab]["post_end_s"].value() == 60
     finally:
         window.close()
         window.deleteLater()

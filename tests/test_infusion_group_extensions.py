@@ -226,17 +226,16 @@ def test_ramp_version_conflicts_remain_explicit(saved_dataset, tmp_path):
         validate_selection(rows)
 
 
-def test_group_shading_uses_selected_hop_not_one_second():
+def test_group_heatmap_retains_infusion_data_without_overlay():
     p = GroupParameters(spectral_step_s=.5)
     record = analyze_recording(numerical_session(), metadata(), p)
     result = dict(parameters=asdict(p), records=[record], groups=build_groups([record]))
     choice = next(c for c in figure_choices(result) if c["kind"] == "heatmap")
     fig = make_figure(result, choice)
     try:
-        patches = fig.axes[0].patches
-        assert len(patches) == 20
-        for patch in patches:
-            assert patch.get_width() == pytest.approx(.5)
+        assert not fig.axes[0].patches
+        assert fig.axes[0].get_legend() is None
+        assert np.nanmax(result["groups"][choice["index"]]["infusion_fraction"]) > 0
     finally:
         fig.clear()
 

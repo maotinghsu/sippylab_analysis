@@ -228,7 +228,7 @@ def test_gui_bin_band_controls_and_all_metric_choices(app):
                    for i in range(window.individual_selectors["vm"].count())) == 1
         window.spins["bin_power_high_hz"].setValue(30)
         assert window.result is None and window.parameters().bin_power_high_hz == 30
-        assert "1–30 Hz" in window.method_label.text()
+        assert "1–30 Hz" in window.moving_method_label.text()
     finally:
         window.close()
         window.deleteLater()

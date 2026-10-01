@@ -385,6 +385,14 @@ time-course previews keep their existing infusion markers.
 
 The group tabs are now Datasets, AP removal, Movement detection QC, Individual movement QC,
 Movement groups, Moving summaries / compare, Power, SD, Intrinsic properties, Optopatch, Ramps, Traces.
+Updated 2026-10-01: group-analysis numerical controls moved out of Datasets.
+Step 6 owns moving timing/band and shared minimum coverage; step 7 owns Hann
+timing, LFP filtering/cutoffs, spectrum ranges and comparison band. PRE/POST
+periods are editable from both steps 6 and 7 through synchronized widgets over
+the same GroupParameters fields (PRE from first onset, POST from final end).
+Step 8 retains independent SD periods; step 11 owns the strict ramp acceptance
+toggle. Changing any analysis control invalidates results, and each Apply action
+reanalyzes and returns to its tab. Saved settings and result schemas are unchanged.
 Updated 2026-09-28: the two saved-test tabs immediately precede Ramps. They work
 before group analysis and independently of signal inclusion, with separate
 dataset-revision, raw-cell, recording and sweep selectors. Repeated sessions

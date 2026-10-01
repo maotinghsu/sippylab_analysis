@@ -65,19 +65,21 @@ Restart the GUI and choose **Infusion group analysis — saved intermediates**
 1. **Datasets:** add multiple saved `<MouseID>_infusion.h5` files or discover a
    folder. Review the independent Vm/LFP/Ramp checkboxes. Duplicate saved revisions
    start unchecked: choose one version of each recording.
-2. Set PRE offsets from the **first infusion onset** and POST offsets from the
-   **final infusion end**. Defaults are 60 seconds before and 60 seconds after,
-   with 80% valid coverage. LFP filtering defaults to **1–50 Hz**. Spectra default
-   to **2-second Hann windows / 0.5-second steps (75% overlap)**; both are editable.
-   Click **Analyze selected recordings**.
-3. **Pre/post Vm:** inspect paired cell means, POST−PRE changes and paired
-   Wilcoxon results. Vm uses the existing AP removal; exclusions remain excluded.
-4. **Power / heatmaps:** choose individual/group Vm or LFP results. Heatmaps show
+2. Review AP removal and movement detection in their tabs, then click
+   **Analyze selected recordings**. Dataset selection has no numerical controls.
+3. **Moving summaries / compare (tab 6):** adjust moving window, step, power band
+   and shared minimum valid coverage (default 80%). PRE/POST periods are editable
+   here and in tab 7; the two copies stay synchronized. PRE is relative to the
+   **first infusion onset** and POST to the **final infusion end** (defaults
+   −60..0 and 0..60 seconds). Preview group/individual curves or overlay two.
+4. **Power / heatmaps (tab 7):** adjust Hann timing (default 2 s / 0.5 s), LFP
+   filtering (default 1–50 Hz), frequency ranges, shared PRE/POST periods and
+   comparison power band. Choose individual/group Vm or LFP results. Heatmaps show
    absolute 1–10 Hz PSD with no infusion overlay; valid-unit counts remain in exports.
    Vm groups use cells; LFP groups use mice. Treatments/doses/regions stay separate.
-5. **Pre/post SD** compares spike-removed Vm and filtered LFP variability.
-   **Ramp rheobase** compares saved reviewed means and shows sweep counts; enable
-   the optional three-accepted-sweeps-per-side requirement for stricter inclusion.
+5. **Pre/post SD (tab 8)** has independent period controls for spike-removed Vm
+   and filtered LFP variability. **Ramp rheobase (tab 11)** has the optional
+   three-accepted-sweeps-per-side requirement.
 6. **LFP filter traces:** choose a recording and **Load / refresh traces** for
    synchronized before/after panels. Infusion, QC gaps and filter-edge guards have
    separate legends; a shorter display range can be loaded without changing metrics.

@@ -250,7 +250,7 @@ def test_gui_controls_invalidation_and_display_only_redraw(app):
         assert window.spins["post_end_s"].value() == 60
         window.analysis_ready(synthetic_result())
         window.spins["moving_window_s"].setValue(2.5)
-        assert window.result is None and "2.5-second" in window.method_label.text()
+        assert window.result is None and "2.5-second" in window.moving_method_label.text()
     finally:
         window.close()
         window.deleteLater()
@@ -280,6 +280,16 @@ def test_gui_apply_recalculates_and_returns_to_the_requested_tab(app, saved_data
         assert window.result["parameters"]["pre_start_s"] == -10
         assert window.result["parameters"]["sd_pre_start_s"] == -5
         np.testing.assert_equal(before, window.result["records"][0]["signals"]["vm"]["moving"]["mean_delta"])
+        window.period_spins["power"]["pre_end_s"].setValue(-2)
+        window.period_spins["power"]["post_end_s"].setValue(12)
+        assert window.result is None
+        assert window.period_spins["vm"]["pre_end_s"].value() == -2
+        assert window.period_spins["vm"]["post_end_s"].value() == 12
+        window.recalculate("power")
+        wait_until(app, lambda: window.worker is None)
+        assert not errors and window.tabs.currentIndex() == list(window.pages).index("power")
+        assert window.result["parameters"]["pre_end_s"] == -2
+        assert window.result["parameters"]["post_end_s"] == 12
     finally:
         window.close()
         window.deleteLater()

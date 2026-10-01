@@ -5,6 +5,7 @@ from dataclasses import asdict
 import numpy as np
 import pytest
 from PyQt5.QtCore import QSettings
+from PyQt5.QtWidgets import QDoubleSpinBox
 
 from sippylab_analysis.infusion_group import GroupParameters, moving_windows, spectral_series
 from sippylab_analysis.infusion_group_plots import figure_choices, make_figure
@@ -69,6 +70,39 @@ def test_gui_comparison_filters_second_curve(app):
         assert "vm_compare" in window.figures
         window.spins["moving_step_s"].setValue(.5)
         assert window.result is None and window.moving_compare_first.count() == 0
+    finally:
+        window.close()
+        window.deleteLater()
+
+
+def test_step_controls_and_shared_periods_are_synchronized(app):
+    window = InfusionGroupWindow()
+    try:
+        pages = {key: layout.parentWidget() for key, layout in window.pages.items()}
+        assert not pages["datasets"].findChildren(QDoubleSpinBox)
+        for key in ("moving_window_s", "moving_step_s", "min_coverage",
+                    "bin_power_low_hz", "bin_power_high_hz"):
+            assert pages["vm"].isAncestorOf(window.spins[key])
+        for key in ("spectral_window_s", "spectral_step_s", "lfp_low_hz", "lfp_high_hz",
+                    "vm_frequency_low_hz", "lfp_frequency_high_hz",
+                    "comparison_power_low_hz"):
+            assert pages["power"].isAncestorOf(window.spins[key])
+        assert pages["power"].isAncestorOf(window.filter_enabled)
+        assert pages["ramp"].isAncestorOf(window.ramp_require_three)
+        for key in ("pre_start_s", "pre_end_s", "post_start_s", "post_end_s"):
+            assert pages["vm"].isAncestorOf(window.period_spins["vm"][key])
+            assert pages["power"].isAncestorOf(window.period_spins["power"][key])
+            assert window.period_spins["vm"][key] is window.spins[key]
+        window.analysis_ready(synthetic_result())
+        for tab, key, value in (("power", "pre_start_s", -45),
+                                ("vm", "pre_end_s", -5),
+                                ("power", "post_start_s", 5),
+                                ("vm", "post_end_s", 80)):
+            window.period_spins[tab][key].setValue(value)
+            assert window.period_spins["vm"][key].value() == value
+            assert window.period_spins["power"][key].value() == value
+            assert getattr(window.parameters(), key) == value
+        assert window.result is None
     finally:
         window.close()
         window.deleteLater()

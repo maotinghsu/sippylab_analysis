@@ -174,11 +174,11 @@ intermediates, not videos, raw acquisitions, characterization files or DLC.
    Vm, LFP, Ramp and Movement checkboxes; LFP-only rows cannot select Vm or ramps. Overlapping saved
    revisions start unchecked. Select ONE revision for each acquisition; choosing
    two blocks analysis instead of silently counting the recording twice.
-   Set PRE start/end in seconds relative to the FIRST measured WS infusion ON,
-   and POST start/end relative to the FINAL measured WS infusion OFF. Defaults
-   are PRE=-60..0, POST=0..60, minimum coverage=0.80. Set the editable Hann window
-   and step (defaults **2 s / 0.5 s = 75% overlap**) and LFP filter cutoffs
-   (default **1–50 Hz**, enabled). The label reports overlap and frequency spacing.
+   Analysis controls are in their corresponding tabs, not Datasets. PRE start/end
+   are relative to the FIRST measured WS infusion ON and POST start/end to the
+   FINAL measured WS infusion OFF; edit the synchronized controls in tabs 6 or 7.
+   Defaults are PRE=-60..0 and POST=0..60. Minimum coverage is in tab 6;
+   Hann timing and LFP filtering are in tab 7.
    Review AP removal and selected movement events next, then click **Analyze selected recordings**.
    Calculations run in a worker; Stop cancels cooperatively without changing sources.
 2. **AP removal:** available immediately after selecting Vm recordings, before analysis.
@@ -222,18 +222,20 @@ intermediates, not videos, raw acquisitions, characterization files or DLC.
    summaries. Mice counts are reported alongside cell N.
    The **Moving summaries / compare** tab offers recording and group time
    courses for mean Vm, mean filtered LFP, Vm/LFP band power and Vm firing rate.
+   Edit shared PRE/POST periods here or in tab 7; both copies stay synchronized.
    Set **Moving window (s)** and **Step (s)** in the tab, then apply/recalculate.
    Defaults are 10 and 1 seconds. Window centers align to first infusion onset;
    only full windows inside the recording are shown. Mean Vm and its power use AP-removed Vm. Firing rate
    counts unique AP peaks on recorded Vm using the applied per-recording AP
    detector and divides by valid recorded seconds; silent valid windows are zero.
+   **Minimum valid coverage** defaults to 0.80 and is shared with other metrics.
    **Moving power band low/high** controls default to 1-10 Hz and affect only
    these summaries. Average complete Hann windows within each moving window, then integrate
    PSD over that band (mV² or µV²). Existing minimum coverage applies to full
    selected-duration windows; windows crossing QC exclusions remain unavailable.
    Voltage, firing-rate and power curves show **moving value minus that recording's PRE baseline**.
    Power differences use **mV² for Vm** and **µV² for LFP**, without division by SD.
-   PRE is the window selected in step 1. Baselines use native
+   PRE is the shared period editable in tabs 6 and 7. Baselines use native
    processed-sample means, mean PSD integrated over the same selected band, or
    AP count / valid seconds. They are calculated directly from PRE, independently
    of moving boundaries. Missing baseline coverage makes differences unavailable;
@@ -248,6 +250,10 @@ intermediates, not videos, raw acquisitions, characterization files or DLC.
 4. **Power / heatmaps:** choose individual or group heatmaps, pre/post PSD curves
    or shared editable-band power comparisons (default **1–4 Hz**): absolute mV²
    for Vm and absolute µV² for LFP. Spectra/heatmaps use mV²/Hz and µV²/Hz, respectively.
+   Edit shared PRE/POST periods here or in tab 6; PRE uses the first measured
+   infusion onset and POST uses the final infusion end. Hann window/step default
+   to **2 s / 0.5 s** (75% overlap); the LFP band-pass is enabled by default with
+   **1–50 Hz** cutoffs. These processing settings also affect moving and SD metrics.
    Vm/LFP frequency ranges are independent, initially **1–10 Hz**. Apply/recalculate
    changes these analysis ranges or the comparison band. Vm uses cells; LFP uses mice, with repeated
    recordings averaged within mice first. LFP groups never filter by cell type.
@@ -269,8 +275,8 @@ intermediates, not videos, raw acquisitions, characterization files or DLC.
    across cells/mice. Average complete recording-level SD pairs within units;
    never pool samples or pair a PRE-only recording with another's POST-only data.
    Edit PRE/POST start/end directly in this tab, then **Apply / recalculate SD**.
-   These windows affect SD only; other comparisons and interval baselines retain
-   step 1's windows. Defaults are PRE=-60..0 from first infusion onset and
+   These windows affect SD only; other comparisons and moving baselines retain
+   the shared periods from tabs 6/7. Defaults are PRE=-60..0 from first infusion onset and
    POST=0..60 from final infusion offset. SD-specific bounds and coverage are exported.
 6. **Intrinsic properties and Optopatch previews (tabs 9 and 10):** after loading
    intermediates, select a **Dataset / revision**, **Raw cell**, and **Load saved tests**.

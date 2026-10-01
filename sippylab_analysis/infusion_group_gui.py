@@ -4,7 +4,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg, NavigationToolbar2QT
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, QSignalBlocker
 from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QTabWidget,
     QLabel, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QFileDialog,
     QMessageBox, QDoubleSpinBox, QComboBox, QPlainTextEdit, QCheckBox, QGroupBox, QSpinBox)
@@ -72,47 +72,9 @@ class InfusionGroupWindow(QWidget):
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.itemChanged.connect(self.invalidate)
         datasets.addWidget(self.table, 1)
-        parameter_columns = QHBoxLayout()
-        datasets.addLayout(parameter_columns)
-        parameters, processing = QFormLayout(), QFormLayout()
-        parameter_columns.addLayout(parameters)
-        parameter_columns.addLayout(processing)
-        defaults = GroupParameters()
         self.spins = {}
-        for key, label, limits in (
-                ("pre_start_s", "PRE start (seconds from FIRST infusion onset)", (-86400, 0)),
-                ("pre_end_s", "PRE end (seconds from FIRST infusion onset)", (-86400, 0)),
-                ("post_start_s", "POST start (seconds from FINAL infusion end)", (0, 86400)),
-                ("post_end_s", "POST end (seconds from FINAL infusion end)", (0, 86400)),
-                ("min_coverage", "Minimum valid coverage (fraction 0–1)", (.01, 1)),
-                ("spectral_window_s", "Hann window (s)", (.1, 600)),
-                ("spectral_step_s", "Spectral step (s)", (.01, 600)),
-                ("lfp_low_hz", "LFP low cutoff (Hz)", (.01, 10000)),
-                ("lfp_high_hz", "LFP high cutoff (Hz)", (.02, 10000)),
-                ("bin_power_low_hz", "Moving power band low (Hz)", (.01, 10000)),
-                ("bin_power_high_hz", "Moving power band high (Hz)", (.02, 10000))):
-            spin = QDoubleSpinBox()
-            spin.setRange(*limits)
-            spin.setDecimals(2)
-            spin.setValue(getattr(defaults, key))
-            spin.valueChanged.connect(self.invalidate)
-            (parameters if key in {"pre_start_s", "pre_end_s", "post_start_s", "post_end_s", "min_coverage"} else processing).addRow(label, spin)
-            self.spins[key] = spin
-            self.edit_controls.append(spin)
-        self.filter_enabled = QCheckBox("Enable LFP band-pass (zero phase)")
-        self.filter_enabled.setChecked(True)
-        self.ramp_require_three = QCheckBox("Require all three accepted ramp sweeps per side")
-        for control in (self.filter_enabled, self.ramp_require_three):
-            control.toggled.connect(self.invalidate)
-            datasets.addWidget(control)
-            self.edit_controls.append(control)
-        self.method_label = QLabel()
-        self.method_label.setWordWrap(True)
-        datasets.addWidget(self.method_label)
-        for key in ("spectral_window_s", "spectral_step_s", "lfp_low_hz", "lfp_high_hz", "bin_power_low_hz", "bin_power_high_hz"):
-            self.spins[key].valueChanged.connect(self.update_method_label)
-        self.filter_enabled.toggled.connect(self.update_method_label)
-        self.update_method_label()
+        self.shared_spins = {}
+        self.period_spins = {}
         review = QPushButton("Review AP removal before analysis")
         review.clicked.connect(lambda: self.tabs.setCurrentIndex(list(self.pages).index("ap_traces")))
         datasets.addWidget(review)
@@ -154,18 +116,32 @@ class InfusionGroupWindow(QWidget):
                 controls.addWidget(apply)
                 self.edit_controls.extend([self.movement_min_events, apply])
             if key == "vm":
+                self.add_period_controls(layout, key)
                 controls = QHBoxLayout()
                 layout.addLayout(controls)
                 controls.addWidget(QLabel("Moving window (s)"))
                 self.add_analysis_spin(controls, "moving_window_s", .1, 86400)
                 controls.addWidget(QLabel("Step (s)"))
                 self.add_analysis_spin(controls, "moving_step_s", .01, 86400)
+                controls.addWidget(QLabel("Minimum valid coverage"))
+                self.add_analysis_spin(controls, "min_coverage", .01, 1)
+                band = QHBoxLayout()
+                layout.addLayout(band)
+                band.addWidget(QLabel("Moving power band (Hz)"))
+                self.add_analysis_spin(band, "bin_power_low_hz", .01, 10000)
+                band.addWidget(QLabel("to"))
+                self.add_analysis_spin(band, "bin_power_high_hz", .02, 10000)
+                band.addStretch(1)
                 button = QPushButton("Apply / recalculate moving summaries")
                 button.clicked.connect(lambda: self.recalculate("vm"))
                 controls.addWidget(button)
                 self.edit_controls.append(button)
-                note = QLabel("Power changes use mV² for Vm and µV² for LFP. Power, mean voltage and firing rate subtract the recording PRE baseline (step 1). "
-                              "Absolute values and baselines are exported. Centered moving windows align to first infusion onset and do not cross QC exclusions.")
+                self.moving_method_label = QLabel()
+                self.moving_method_label.setWordWrap(True)
+                layout.addWidget(self.moving_method_label)
+                note = QLabel("The shared PRE period supplies the baseline for moving mean, power and firing rate; "
+                              "POST does not change these moving curves. Hann timing and LFP preprocessing are set in step 7. "
+                              "Centered windows do not cross QC exclusions.")
                 note.setWordWrap(True)
                 layout.addWidget(note)
             if key == "variability":
@@ -181,9 +157,29 @@ class InfusionGroupWindow(QWidget):
                 button.clicked.connect(lambda: self.recalculate("variability"))
                 controls.addWidget(button)
                 self.edit_controls.append(button)
-                layout.addWidget(QLabel("SD only: PRE is relative to FIRST infusion onset; POST is relative to FINAL infusion end. "
-                                       "Other comparisons keep step 1's windows."))
+                layout.addWidget(QLabel("SD-only periods: PRE is relative to FIRST infusion onset; POST is relative to FINAL infusion end. "
+                                       "Other comparisons use the shared periods in steps 6/7 and minimum coverage set in step 6."))
             if key == "power":
+                self.add_period_controls(layout, key)
+                spectral = QHBoxLayout()
+                layout.addLayout(spectral)
+                spectral.addWidget(QLabel("Hann window (s)"))
+                self.add_analysis_spin(spectral, "spectral_window_s", .1, 600)
+                spectral.addWidget(QLabel("Spectral step (s)"))
+                self.add_analysis_spin(spectral, "spectral_step_s", .01, 600)
+                spectral.addStretch(1)
+                self.filter_enabled = QCheckBox("Enable LFP band-pass (zero phase)")
+                self.filter_enabled.setChecked(GroupParameters().lfp_filter_enabled)
+                self.filter_enabled.toggled.connect(self.invalidate)
+                self.filter_enabled.toggled.connect(self.update_method_label)
+                filter_controls = QHBoxLayout()
+                layout.addLayout(filter_controls)
+                filter_controls.addWidget(self.filter_enabled)
+                filter_controls.addWidget(QLabel("LFP low cutoff (Hz)"))
+                self.add_analysis_spin(filter_controls, "lfp_low_hz", .01, 10000)
+                filter_controls.addWidget(QLabel("High cutoff (Hz)"))
+                self.add_analysis_spin(filter_controls, "lfp_high_hz", .02, 10000)
+                self.edit_controls.append(self.filter_enabled)
                 for prefix, label in (("vm_frequency", "Vm frequency range"), ("lfp_frequency", "LFP frequency range"),
                                       ("comparison_power", "Shared PRE / POST power band")):
                     controls = QHBoxLayout()
@@ -195,8 +191,16 @@ class InfusionGroupWindow(QWidget):
                 button.clicked.connect(lambda: self.recalculate("power"))
                 layout.addWidget(button)
                 self.edit_controls.append(button)
+                self.method_label = QLabel()
+                self.method_label.setWordWrap(True)
+                layout.addWidget(self.method_label)
                 self.add_heatmap_controls(layout)
             if key == "ramp":
+                self.ramp_require_three = QCheckBox("Require all three accepted ramp sweeps per side")
+                self.ramp_require_three.setChecked(GroupParameters().ramp_require_three)
+                self.ramp_require_three.toggled.connect(self.invalidate)
+                layout.addWidget(self.ramp_require_three)
+                self.edit_controls.append(self.ramp_require_three)
                 self.ramp_table = QTableWidget(0, 8)
                 self.ramp_table.setHorizontalHeaderLabels(["Mouse / cell", "Session", "PRE (pA)", "PRE accepted", "POST (pA)", "POST accepted", "Paired eligible", "Reason"])
                 self.ramp_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
@@ -696,6 +700,9 @@ class InfusionGroupWindow(QWidget):
         try:
             for key, spin in self.spins.items():
                 spin.setValue(parameters[key])
+            for key, peers in self.shared_spins.items():
+                for peer in peers:
+                    peer.setValue(parameters[key])
             self.filter_enabled.setChecked(parameters["lfp_filter_enabled"])
             self.ramp_require_three.setChecked(parameters["ramp_require_three"])
             common = display["heatmaps"]["vm"]
@@ -858,17 +865,51 @@ class InfusionGroupWindow(QWidget):
         if not self._restoring and self._display_valid:
             self.settings.save(self._applied_parameters, self.display_settings)
 
-    def add_analysis_spin(self, layout, key, low, high):
+    def add_period_controls(self, layout, tab):
+        group = QGroupBox("Shared PRE / POST comparison periods")
+        layout.addWidget(group)
+        rows = QVBoxLayout(group)
+        self.period_spins[tab] = {}
+        for period, reference, start_key, end_key, limits in (
+                ("PRE", "from first infusion onset", "pre_start_s", "pre_end_s", (-86400, 0)),
+                ("POST", "from final infusion end", "post_start_s", "post_end_s", (0, 86400))):
+            row = QHBoxLayout()
+            rows.addLayout(row)
+            row.addWidget(QLabel(f"{period} ({reference})"))
+            for label, name in (("Start (s)", start_key), ("End (s)", end_key)):
+                row.addWidget(QLabel(label))
+                self.period_spins[tab][name] = self.add_analysis_spin(row, name, *limits, shared=True)
+            row.addStretch(1)
+
+    def add_analysis_spin(self, layout, key, low, high, shared=False):
         spin = QDoubleSpinBox()
         spin.setRange(low, high)
         spin.setDecimals(2)
         spin.setValue(getattr(GroupParameters(), key))
-        spin.valueChanged.connect(self.invalidate)
-        if key in {"moving_window_s", "moving_step_s"}:
+        if shared:
+            self.shared_spins.setdefault(key, []).append(spin)
+            spin.valueChanged.connect(lambda value, name=key, source=spin:
+                                      self.shared_spin_changed(name, source, value))
+            self.spins.setdefault(key, spin)
+        else:
+            if key in self.spins:
+                raise ValueError(f"Duplicate analysis control: {key}")
+            spin.valueChanged.connect(self.invalidate)
+            self.spins[key] = spin
+        if key in {"moving_window_s", "moving_step_s", "min_coverage", "bin_power_low_hz",
+                   "bin_power_high_hz", "spectral_window_s", "spectral_step_s", "lfp_low_hz", "lfp_high_hz"}:
             spin.valueChanged.connect(self.update_method_label)
         layout.addWidget(spin)
-        self.spins[key] = spin
         self.edit_controls.append(spin)
+        return spin
+
+    def shared_spin_changed(self, key, source, value):
+        for peer in self.shared_spins[key]:
+            if peer is not source:
+                blocker = QSignalBlocker(peer)
+                peer.setValue(value)
+                del blocker
+        self.invalidate()
 
     def recalculate(self, tab):
         self._return_tab = tab
@@ -971,11 +1012,19 @@ class InfusionGroupWindow(QWidget):
         overlap = f"{100*(1-step/window):g}% overlap" if step <= window else "INVALID: step exceeds window"
         filtering = (f"LFP edge guard: {3/self.spins['lfp_low_hz'].value():g} s per segment end; power near cutoffs is attenuated."
                      if self.filter_enabled.isChecked() else "LFP filter disabled: SD/power use unfiltered LFP.")
-        self.method_label.setText(f"Power: Hann {window:g} s / step {step:g} s; {overlap}; nominal native frequency spacing: {1/window:g} Hz.\n"
+        self.moving_method_label.setText(
+            f"Centered {self.spins['moving_window_s'].value():g}-second moving window / "
+            f"{self.spins['moving_step_s'].value():g}-second step; "
+            f"minimum valid coverage {self.spins['min_coverage'].value():.0%}. "
+            "Mean voltage, Vm firing rate (AP count / valid seconds) and "
+            f"{self.spins['bin_power_low_hz'].value():g}–{self.spins['bin_power_high_hz'].value():g} Hz power "
+            "subtract each recording's shared PRE baseline. Absolute values and baselines are exported.")
+        self.method_label.setText(
+            f"Power: Hann {window:g} s / step {step:g} s; {overlap}; "
+            f"nominal native frequency spacing: {1/window:g} Hz. "
             "PRE/POST power: Vm in mV²; LFP in µV². Vm uses applied per-recording AP settings.\n"
-            f"Centered {self.spins['moving_window_s'].value() if 'moving_window_s' in self.spins else 10:g}-second moving window / {self.spins['moving_step_s'].value() if 'moving_step_s' in self.spins else 1:g}-second step: means, Vm firing rate (AP count / valid seconds), and "
-            f"{self.spins['bin_power_low_hz'].value():g}–{self.spins['bin_power_high_hz'].value():g} Hz power. "
-            "Moving power, voltage and rate subtract each recording's PRE mean.\n" + filtering)
+            "These periods and processing settings also affect other analysis steps; "
+            "the shared minimum valid coverage is set in step 6. " + filtering)
 
     def parameters(self):
         return GroupParameters(**{key: spin.value() for key, spin in self.spins.items()},
