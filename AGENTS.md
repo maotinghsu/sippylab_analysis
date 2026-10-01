@@ -157,8 +157,9 @@ reader-specific fix.
   are independently editable (default 1–10 Hz). Both signals retain absolute PSD
   (Vm mV²/Hz, LFP µV²/Hz) and PRE/POST band power (mV²/µV²). Interval power
   subtracts the recording PRE mean before unit averaging. No group z-scores.
-  Missing baselines prevent deltas; constant valid baselines remain usable. Shading
-  retains infusion data; coverage/counts are exported without fraction/N panels. Preview all figures,
+  Missing baselines prevent deltas; constant valid baselines remain usable. Heatmaps
+  show PSD without infusion TTL overlays or legends; infusion-period data remain
+  in the PSD, and coverage/counts are exported without fraction/N panels. Preview all figures,
   honor save controls, and publish new versioned results with completion last.
   Use a common 1/window_s frequency grid (default 0.5 Hz; only band endpoints and
   native rounding interpolated), not fake 0.1 Hz resolution. PRE/POST averaging is

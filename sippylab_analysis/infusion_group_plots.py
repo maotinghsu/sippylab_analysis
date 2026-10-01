@@ -353,16 +353,6 @@ def _heatmap(data, title, signal, intervals=None, display=None):
         fig.colorbar(mesh, ax=ax, label=f"PSD ({units})")
     else:
         ax.text(.5, .5, "No valid PSD in the displayed time range", ha="center", transform=ax.transAxes)
-    if intervals is not None:
-        for start, stop in intervals:
-            ax.axvspan(start, stop, color="grey", alpha=.3)
-        ax.legend(handles=[Patch(color="grey", alpha=.3, label="Measured infusion TTL ON (data retained)")], loc="upper right")
-    else:
-        # Each hop reflects equal-weight units, not pooled recordings.
-        for time, fraction in zip(times, data["infusion_fraction"]):
-            if np.isfinite(fraction) and fraction > 0:
-                ax.axvspan(time, time+data["step_s"], color="grey", alpha=.35*fraction, linewidth=0)
-        ax.legend(handles=[Patch(color="grey", alpha=.35, label="Infusion shading ∝ fraction of contributing units")], loc="upper right")
     ax.axvline(0, color="white", linestyle="--", linewidth=.7)
     edges = data.get("frequency_edges_hz", frequency)
     ax.set(ylabel="Frequency (Hz)", ylim=(edges[0], edges[-1]), title=title,

@@ -361,10 +361,9 @@ before averaging repeats and biological units. Missing baseline coverage prevent
 moving differences but does not suppress otherwise valid absolute POST spectra.
 Constant valid PRE power is a usable baseline.
 
-Individual grey shading marks actual measured infusion ON intervals, retaining
-their power values. Group shading represents the fraction of contributing units
-infusing, sampled at the selected hop (0.5 s by default); counts/fractions remain
-in numerical exports without auxiliary panels. Time zero is first measured onset. Variable durations and QC gaps are not
+Heatmaps show the PSD without infusion TTL shading or a TTL legend. Infusion-period
+power values remain in the data; measured intervals and group infusion fractions
+remain in numerical exports. Time zero is first measured onset. Variable durations and QC gaps are not
 silently aligned to a made-up common infusion end.
 
 Paired two-sided Wilcoxon is reported for Vm means, both signals' SD/band power, and ramp rheobase,

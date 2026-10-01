@@ -73,7 +73,7 @@ Restart the GUI and choose **Infusion group analysis — saved intermediates**
 3. **Pre/post Vm:** inspect paired cell means, POST−PRE changes and paired
    Wilcoxon results. Vm uses the existing AP removal; exclusions remain excluded.
 4. **Power / heatmaps:** choose individual/group Vm or LFP results. Heatmaps show
-   absolute 1–10 Hz PSD on log colors with infusion shading and valid-unit counts.
+   absolute 1–10 Hz PSD with no infusion overlay; valid-unit counts remain in exports.
    Vm groups use cells; LFP groups use mice. Treatments/doses/regions stay separate.
 5. **Pre/post SD** compares spike-removed Vm and filtered LFP variability.
    **Ramp rheobase** compares saved reviewed means and shows sweep counts; enable

@@ -378,6 +378,11 @@ Whole_cell/<region> or LFP/<region>. Completion is published last; cancellations
 leave incomplete runs rather than overwriting old ones. Parameter/selection edits
 invalidate displayed results, preventing stale exports.
 
+Updated 2026-10-01: infusion group heatmaps omit both individual TTL shading and
+group infusion-fraction shading/legends. PSD during infusion remains plotted;
+measured intervals and group fractions remain in numerical results. Other
+time-course previews keep their existing infusion markers.
+
 The group tabs are now Datasets, AP removal, Movement detection QC, Individual movement QC,
 Movement groups, Moving summaries / compare, Power, SD, Intrinsic properties, Optopatch, Ramps, Traces.
 Updated 2026-09-28: the two saved-test tabs immediately precede Ramps. They work
