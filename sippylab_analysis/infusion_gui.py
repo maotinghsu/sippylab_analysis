@@ -1,8 +1,7 @@
 """Seven-stage GUI for the independent infusion intermediate dataset.
 
-The existing video worker supplies verified local copies and DLC inference in
-DEEPLABCUT. This window owns WaveSurfer alignment and never invokes either old
-runner. Pairings are explicit and reviewed individually, never positional zip.
+The video worker supplies DLC inference. Normal tracking and QC read the
+original video; pairings are reviewed individually, never positional zip.
 """
 from dataclasses import asdict
 from copy import deepcopy
@@ -35,6 +34,8 @@ from .infusion_dataset import (new_dataset, prepare_ramps, flatten_sweeps,
                                add_session, save_dataset, load_dataset,
                                prepare_characterization, cell_from_characterization, read_cell_recordings,
                                add_lfp_session, iter_sessions, missing_ramp)
+from .infusion_linked import link_followup, import_followup
+from .infusion_cache import cleanup_verified_infusion_caches
 from .infusion_signals import ephys_fields, available_signals, RECORDING_MODES
 from .infusion_trimming import (analysis_view, SCOPE_SIGNALS, SCOPE_LABELS,
                                 remember_exclusions, restore_exclusions, recording_duration,
@@ -232,9 +233,12 @@ class IntrinsicQC(QDialog):
 
 
 class PairingDialog(QDialog):
-    def __init__(self, cells, mouse_id, parent=None, pair=None, ramp_pool=None):
+    def __init__(self, cells, mouse_id, parent=None, pair=None, ramp_pool=None, planned_pairs=None):
         super().__init__(parent)
         self.mouse_id = mouse_id
+        self.cells = cells if isinstance(cells, dict) else {str(raw): {} for raw in cells}
+        self.planned_pairs = planned_pairs or []
+        self.current_pair_id = (pair or {}).get("session_id")
         self.recording_mode = (pair or {}).get("recording_mode", "vm_lfp")
         self.is_lfp_only = self.recording_mode == "lfp_only"
         self.setWindowTitle("Explicit infusion pairing — " + RECORDING_MODES[self.recording_mode])
@@ -247,6 +251,15 @@ class PairingDialog(QDialog):
         self.cell.addItems(["Not applicable — no patched cell"] if self.is_lfp_only else sorted(cells, key=int))
         self.cell.setEnabled(not self.is_lfp_only)
         form.addRow("Raw cell ID", self.cell)
+        self.reference_session = QComboBox()
+        self.reference_session.addItem("Independent recording", "")
+        self.reference_offset = QLineEdit()
+        self.reference_offset.setPlaceholderText("Optional seconds from reference infusion to this sweep start; blank uses WaveSurfer clocks")
+        if not self.is_lfp_only:
+            form.addRow("Baseline reference (same cell)", self.reference_session)
+            form.addRow("Manual follow-up offset (s)", self.reference_offset)
+            self.cell.currentTextChanged.connect(self.populate_reference_sessions)
+            self.populate_reference_sessions()
         self.lfp = QLineEdit()
         form.addRow("LFP region (required for this session)" if self.is_lfp_only else "LFP region (required here, one region per raw cell)", self.lfp)
         self.video = self.path_field(form, "Video recording folder", True)
@@ -297,6 +310,9 @@ class PairingDialog(QDialog):
         if pair:
             if not self.is_lfp_only:
                 self.cell.setCurrentText(pair["raw_cell_id"])
+                self.reference_session.setCurrentIndex(max(0, self.reference_session.findData(pair.get("baseline_reference_session_id", ""))))
+                if pair.get("baseline_offset_s") is not None:
+                    self.reference_offset.setText(str(pair["baseline_offset_s"]))
             self.cell.setEnabled(False)
             self.ws.setText(pair["wavesurfer"])
             self.ws.setReadOnly(True)
@@ -335,6 +351,24 @@ class PairingDialog(QDialog):
         layout.addWidget(buttons)
         if dialog.exec_() == QDialog.Accepted:
             edit.setPlainText("\n".join(check.text() for check in checks if check.isChecked()))
+
+    def populate_reference_sessions(self, *_):
+        selected = self.reference_session.currentData()
+        self.reference_session.clear()
+        self.reference_session.addItem("Independent recording", "")
+        cell = self.cells.get(self.cell.currentText(), {})
+        for session_id, session in cell.get("sessions", {}).items():
+            if len(session["infusions"]["measured_WS"]["onset_s"]):
+                self.reference_session.addItem(session_id + " (measured infusion)", session_id)
+        existing = {self.reference_session.itemData(i) for i in range(self.reference_session.count())}
+        for pair in self.planned_pairs:
+            session_id = pair.get("session_id")
+            if (pair.get("raw_cell_id") == self.cell.currentText() and session_id
+                    and session_id != self.current_pair_id and pair.get("explicitly_confirmed")
+                    and session_id not in existing):
+                self.reference_session.addItem(session_id + " (planned; DO2 checked at QC)", session_id)
+                existing.add(session_id)
+        self.reference_session.setCurrentIndex(max(0, self.reference_session.findData(selected)))
 
     def path_field(self, form, title, directory):
         box = QWidget()
@@ -413,6 +447,10 @@ class PairingDialog(QDialog):
                              ramp_window_s=None if self.is_lfp_only or all(
                                  choice.currentIndex() == 1 for choice in self.ramp_choices.values()) else interval_value(self.window),
                              recording_info=asdict(info), explicitly_confirmed=True)
+            if not self.is_lfp_only and self.reference_session.currentData():
+                self.pair["baseline_reference_session_id"] = self.reference_session.currentData()
+                if self.reference_offset.text().strip():
+                    self.pair["baseline_offset_s"] = float(self.reference_offset.text())
             if self.is_lfp_only:
                 self.pair["ramp_status"] = dict(pre="not_applicable", post="not_applicable")
             else:
@@ -444,14 +482,15 @@ class InfusionQC(VideoQC):
         if event.isAccepted():
             self.review_closed.emit()
 
-    def __init__(self, session, parent=None, video_path=None, allow_accept=False):
+    def __init__(self, session, parent=None, video_path=None, allow_accept=False,
+                 embedded=False, read_only=False):
         self.aligned_session = session
         self.ephys_fields = ephys_fields(session)
         self.selection_signal = "vm" if "vm" in self.ephys_fields else "lfp"
         self.playback_path = video_path
-        self.saved_file_review = not allow_accept
+        self.saved_file_review = not allow_accept and not read_only
         self.saving_revision = False
-        super().__init__(qc_video_result(session, video_path), parent)
+        super().__init__(qc_video_result(session, video_path), parent, embedded=embedded)
         self.setWindowTitle("Infusion QC — " + ("LFP only, no patch — " if "vm" not in self.ephys_fields else "") + "all panels on WaveSurfer time (s)")
         self.ephys_row = QSplitter(Qt.Horizontal)
         self.rows.insertWidget(0, self.ephys_row)
@@ -478,6 +517,10 @@ class InfusionQC(VideoQC):
             plot.setLabel("bottom", "WaveSurfer time", units="s")
         self.overlay_legend.setToolTip("Camera hardware gaps retain their duration on the fitted WS clock. Red shading is measured WS channel 4 infusion TTL.")
         self.overlay_legend.setText(self.overlay_legend.text() + "<br>Behavior / piezo z = (value − pre-infusion mean) / pre-infusion SD; Vm/LFP always use physical units.")
+        link = session["metadata"].get("baseline_reference", {})
+        if link.get("role") == "followup":
+            self.overlay_legend.setText(self.overlay_legend.text() +
+                f"<br>Linked baseline: {link['session_id']}, -60 to 0 s before its first measured DO2.")
         for plot in (self.plots[n] for n in ("pupil", "whisker", "face")):
             for item in plot.items():
                 if isinstance(item, pg.LinearRegionItem) and "host_elapsed_s" in item.toolTip():
@@ -528,6 +571,11 @@ class InfusionQC(VideoQC):
             'gaps are not analyzed. Cyan band: selection only. Grey line (optional): excluded raw data.')
         if not allow_accept:
             self.refine_button.setEnabled(False)
+        if read_only:
+            self.refine_button.hide()
+            self.edit_exclusions_button.hide()
+            self.trim_editor.hide()
+            image_button.hide()
         if allow_accept:
             self.accept_button = QPushButton("Accept combined QC and add this session to the intermediate dataset")
             self.accept_button.clicked.connect(self.accept_qc)
@@ -748,7 +796,7 @@ class TrackingBridge(VideoWindow):
         super().__init__()
         self.pair = None
         self.aligned_session = None
-        self.start_button.setText("Copy/reuse local video and track the selected pairing")
+        self.start_button.setText("Use original video and track the selected pairing")
         self.cleanup_button.hide()  # New HDF5 requires its own cleanup durability contract.
         self.preview.hide()
         self.refinement_transition = False
@@ -760,6 +808,37 @@ class TrackingBridge(VideoWindow):
             super().refine_tracking()
         finally:
             self.refinement_transition = False
+
+    def refine_tracking_ready(self):
+        """Stage a local video only when the user starts DLC refinement."""
+        if self.session.cache_dir and Path(self.active_cache_root or "") in Path(self.session.cache_dir).parents:
+            super().refine_tracking_ready()
+            return
+        if self.pair is None:
+            raise ValueError("A confirmed pairing is required for refinement")
+        original = Path(self.pair["video"])
+        cache_root = Path(self.cache_root.text()).resolve()
+        output = Path(self.output_dir).resolve()
+        if cache_root == output or cache_root in output.parents:
+            raise ValueError("Durable output must be outside the video refinement cache")
+        info = RecordingInfo(**self.pair["recording_info"])
+        self.refinement_transition = True
+        self.set_busy(True)
+        def stage(log, cancel):
+            return stage_recording(original, cache_root, info, log, cancel)
+        def ready(prepared):
+            local, cache, identity = prepared
+            self.session.video = local
+            self.session.cache_dir = cache
+            self.session.local_identity = video_identity(local)
+            self.session.source_video = original
+            self.active_cache_root = cache_root
+            self.set_busy(False)
+            try:
+                super(TrackingBridge, self).refine_tracking_ready()
+            finally:
+                self.refinement_transition = False
+        self.task(stage, ready)
 
     def offer_retraining(self):
         super().offer_retraining()
@@ -793,6 +872,7 @@ class TrackingBridge(VideoWindow):
         self.operation_cancelled.emit()
 
     def failed(self, error):
+        self.refinement_transition = False
         self._operation_outcome += 1
         self.restore_analysis_context()
         self.log(error)
@@ -826,22 +906,21 @@ class TrackingBridge(VideoWindow):
         pair = self.pair
         info = RecordingInfo(**pair["recording_info"])
         video = Path(pair["video"])
-        output_root, cache_root = Path(self.output.text()).resolve(), Path(self.cache_root.text()).resolve()
-        if output_root == cache_root or cache_root in output_root.parents:
-            self.operation_failed.emit("Choose durable output outside the local video cache")
-            return
+        output_root = Path(self.output.text()).resolve()
         self.remember_analysis_context()
         self.close_qc_windows()
-        self.active_cache_root = cache_root
+        self.active_cache_root = None
         self.aligned_session = None
         self.legacy_output = output_root / video.parent.name
         self.cancelled = False
         self.set_busy(True)
         def work(log, cancel):
-            local, cache, identity = stage_recording(video, cache_root, info, log, cancel)
+            identity = video_identity(video)
             output = reserve_session_folder(output_root, info, identity)
-            with cache_lock(cache):
-                session = load_session(local, log, cancel, identity, cache, asdict(info))
+            # The work directory holds DLC requests/outputs, never a copied video.
+            work_dir = output / "tracking_work"
+            work_dir.mkdir(parents=True, exist_ok=True)
+            session = load_session(video, log, cancel, identity, work_dir, asdict(info))
             return session, output
         self.task(work, self.prepared_session_ready)
 
@@ -1017,6 +1096,7 @@ class InfusionWindow(QWidget):
         self.button(layouts[6], "Choose output folder...", self.choose_output)
         self.button(layouts[6], "Save accepted cells and sessions as a new HDF5 version", self.save)
         self.button(layouts[6], "Reopen saved infusion HDF5 for inspection (no retracking)", self.reopen)
+        self.button(layouts[6], "Link accepted follow-up in saved HDF5(s) and save a new revision", self.link_saved_followup)
         self.save_status = QLabel("Not saved")
         self.save_status.setWordWrap(True)
         layouts[6].addWidget(self.save_status)
@@ -1562,7 +1642,8 @@ class InfusionWindow(QWidget):
             raw = pair["raw_cell_id"]
             if pair.get("recording_mode", "vm_lfp") == "vm_lfp":
                 pair["lfp_region"] = self.dataset["cells"][raw]["metadata"]["brain_regions"].get("lfp") or pair.get("lfp_region", "")
-            dialog = PairingDialog(self.dataset["cells"], self.mouse.text(), self, pair, self.ramp_pool)
+            dialog = PairingDialog(self.dataset["cells"], self.mouse.text(), self, pair, self.ramp_pool,
+                                   self.pairs[:row])
             if dialog.exec_() == QDialog.Accepted:
                 self.confirm_pair(row, dialog.pair)
         except Exception:
@@ -1797,6 +1878,14 @@ class InfusionWindow(QWidget):
             self.error(traceback.format_exc())
 
     def review_alignment(self, session):
+        pair = self.pending["pair"]
+        reference_id = pair.get("baseline_reference_session_id")
+        if reference_id:
+            cell_id = pair["raw_cell_id"]
+            cell = self.dataset["cells"][cell_id]
+            provisional = dict(metadata=dict(self.dataset["metadata"]),
+                cells={cell_id: dict(cell, sessions=dict(cell["sessions"], **{pair["session_id"]: session}))})
+            link_followup(provisional, cell_id, reference_id, pair["session_id"], pair.get("baseline_offset_s"))
         self.pending["aligned_session"] = session
         for name, value in self.pending.get("tracking_context", {}).items():
             setattr(self.bridge, name, value)
@@ -1830,6 +1919,8 @@ class InfusionWindow(QWidget):
             else:
                 add_session(self.dataset, pair["raw_cell_id"], pair["session_id"], session,
                             pending["ramps"]["pre"], pending["ramps"]["post"])
+                if pair.get("baseline_reference_session_id"):
+                    self.dataset["metadata"]["schema_version"] = "infusion_intermediate_v4"
             self.unsaved_changes = True
             self.bridge.close_qc_windows()
             self.bridge.can_refine = False
@@ -1864,6 +1955,13 @@ class InfusionWindow(QWidget):
                                 + f"\nAll sessions: {path.parent / 'session_summary.csv'}"
                                 + ("\nUnfinished numerical drafts remain in memory only; they cannot be resumed from this HDF5." if self.unsaved_changes else ""))
         self.log_view.appendPlainText(f"Saved {path}")
+        cache_root = Path(self.bridge.cache_root.text()).resolve()
+        if any((session["video"]["cam0"]["source_paths"].get("cache_dir") or "").lower().startswith(str(cache_root).lower())
+               for _, _, session in iter_sessions(self.dataset)):
+            self.work(lambda log, cancel: cleanup_verified_infusion_caches(path, cache_root, log),
+                      lambda results: self.log_view.appendPlainText(
+                          f"Infusion cache cleanup: {sum(r['status'] == 'cleaned' for r in results)} cleaned, "
+                          f"{sum(r['status'] == 'retained' for r in results)} retained"))
 
     def reopen(self):
         if not self.idle_for_edit():
@@ -1873,6 +1971,58 @@ class InfusionWindow(QWidget):
             # Reopening for inspection does not overwrite the in-progress dataset.
             self.work(lambda log, cancel: load_dataset(path), lambda dataset: self.inspect_saved(dataset, path))
 
+    def link_saved_followup(self):
+        if not self.idle_for_edit():
+            return
+        reference_path, _ = QFileDialog.getOpenFileName(
+            self, "Select saved intermediate containing the measured infusion", "", "Infusion HDF5 (*.h5)")
+        if not reference_path:
+            return
+        followup_path, _ = QFileDialog.getOpenFileName(
+            self, "Select saved no-pulse follow-up HDF5; Cancel if in the same file", "", "Infusion HDF5 (*.h5)")
+        def load(log, cancel):
+            reference = load_dataset(reference_path)
+            later = load_dataset(followup_path) if followup_path else reference
+            return reference, later
+        def choose(loaded):
+            dataset, later_dataset = loaded
+            options = {}
+            for cell_id, cell in dataset["cells"].items():
+                for session_id, session in cell["sessions"].items():
+                    if len(session["infusions"]["measured_WS"]["onset_s"]):
+                        options[f"Cell {cell_id} / {session_id}"] = cell_id, session_id
+            if not options:
+                raise ValueError("The selected reference HDF5 has no accepted measured infusion")
+            label, ok = QInputDialog.getItem(self, "Reference infusion", "Choose cell and infusion sweep", list(options), 0, False)
+            if not ok:
+                return
+            cell_id, reference_id = options[label]
+            candidates = {session_id: session for session_id, session in later_dataset["cells"][cell_id]["sessions"].items()
+                          if not len(session["infusions"]["measured_WS"]["onset_s"])}
+            if not candidates:
+                raise ValueError(f"No accepted no-pulse follow-up under raw cell {cell_id}")
+            followup_id, ok = QInputDialog.getItem(self, "Follow-up sweep", "Choose no-pulse sweep", list(candidates), 0, False)
+            if not ok:
+                return
+            entered, ok = QInputDialog.getText(self, "Follow-up timing",
+                "Seconds from the reference infusion to follow-up sweep start. Leave blank to use WaveSurfer clocks:")
+            if not ok:
+                return
+            offset = float(entered) if entered.strip() else None
+            if later_dataset is not dataset:
+                import_followup(dataset, later_dataset, cell_id, followup_id)
+            link_followup(dataset, cell_id, reference_id, followup_id, offset)
+            output_root = (Path(self.output.text()).resolve() if self.output.text().strip()
+                           else Path(reference_path).resolve().parents[3])
+            def saved_revision(path):
+                self.save_status.setText(f"Linked cell {cell_id}: {reference_id} / {followup_id}\nSaved new revision: {path}")
+                self.work(lambda log, cancel: cleanup_verified_infusion_caches(path, self.bridge.cache_root.text(), log),
+                          lambda results: self.log_view.appendPlainText(
+                              f"Infusion cache cleanup: {sum(r['status'] == 'cleaned' for r in results)} cleaned, "
+                              f"{sum(r['status'] == 'retained' for r in results)} retained"))
+            self.work(lambda log, cancel: save_dataset(dataset, output_root, cancel), saved_revision)
+        self.work(load, choose)
+
     def inspect_saved(self, dataset, source_path=None):
         sessions = {(f"Cell {cell_id}" if cell_id is not None else "LFP only — no patch") + f" / {session_id}":
                     (cell_id, session_id, session) for cell_id, session_id, session in iter_sessions(dataset)}
@@ -1881,7 +2031,7 @@ class InfusionWindow(QWidget):
             return
         cell_id, session_id, session = sessions[label]
         paths = session["video"]["cam0"]["source_paths"]
-        video = paths["local_video"]
+        video = paths.get("source_video") or paths.get("local_video")
         if not Path(video).is_file():
             video, _ = QFileDialog.getOpenFileName(self, "Locate the same cam0 video for playback (no retracking)", "", "Video (*.avi)")
             if not video:

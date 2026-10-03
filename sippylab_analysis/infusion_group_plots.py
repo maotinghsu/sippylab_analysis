@@ -72,6 +72,10 @@ def figure_choices(result):
             continue
         if group["signal"] == "vm":
             choices.append(dict(tab="vm", kind="mean", index=index, title=title + " | Pre/post Vm"))
+        if group.get("linked_timepoints"):
+            for metric, tab in (("mean", "vm"), ("sd", "variability"), ("comparison_power", "power")):
+                choices.append(dict(tab=tab, kind="linked_timepoints", metric=metric, index=index,
+                    title=title + " | PRE / immediate POST / later follow-up"))
         if group.get("moving"):
             for metric in ("mean", "power", "firing_rate") if group["signal"] == "vm" else ("mean", "power"):
                 choices.append(dict(tab="vm", kind="moving", metric=metric, index=index, signal=group["signal"],
@@ -205,25 +209,38 @@ def movement_detail_figure(data, title):
 def movement_group_figure(group, kind, title):
     fig = Figure(figsize=(10, 6), constrained_layout=True)
     pre_events, post_events = group.get("included_event_counts", (0, 0))
+    followup = group.get("followup")
     count_title = f"{title} | included events PRE={pre_events}, POST={post_events}"
+    if followup:
+        count_title += f", follow-up={followup['included_events']}"
     if kind == "movement_rate":
         ax = fig.subplots()
+        periods = ("pre", "post", "followup") if followup else ("pre", "post")
         for unit in group["units"]:
-            if np.isfinite([unit["pre"], unit["post"]]).all():
-                ax.plot([0, 1], [unit["pre"], unit["post"]], color=".75", marker="o", linewidth=.7)
+            values = [unit[p] for p in periods]
+            if np.isfinite(values).all():
+                ax.plot(range(len(periods)), values, color=".75", marker="o", linewidth=.7)
         stats = group["statistics"]
-        if stats["n"]:
-            ax.errorbar([0, 1], stats["mean"], yerr=stats["sem"], color="black", marker="o", linewidth=2)
+        if stats["n"] or followup:
+            means = list(stats["mean"])
+            sems = list(stats["sem"])
+            if followup:
+                means.append(followup["mean"])
+                sems.append(0.)
+            ax.errorbar(range(len(periods)), means, yerr=np.nan_to_num(sems), color="black", marker="o", linewidth=2)
         else:
             ax.text(.5, .5, f"No paired mice meet the {group['min_events_per_unit_period']}-event minimum",
                     ha="center", va="center", transform=ax.transAxes)
-        ax.set(xticks=[0, 1], xticklabels=["PRE", "POST"], ylabel="Events / valid camera second",
+        ax.set(xticks=range(len(periods)), xticklabels=["PRE", "Immediate POST", "Later follow-up"] if followup else ["PRE", "POST"], ylabel="Events / valid camera second",
                title=f"{count_title} | paired mice n={stats['n']}, p={stats['p_value']:.3g}")
     elif kind == "movement_trace":
         ax = fig.subplots()
-        for period, color in (("pre", "black"), ("post", "red")):
-            mean, sem = group[period+"_mean"], group[period+"_sem"]
-            ax.plot(group["time_s"], mean, color=color, label=f"{period.upper()} (max n={np.max(group[period+'_n'])})")
+        periods = [("pre", "black"), ("post", "red")] + ([("followup", "blue")] if followup else [])
+        for period, color in periods:
+            mean = followup["mean"] if period == "followup" else group[period+"_mean"]
+            sem = followup["sem"] if period == "followup" else group[period+"_sem"]
+            n = followup["n"] if period == "followup" else group[period+"_n"]
+            ax.plot(group["time_s"], mean, color=color, label=f"{period.upper()} (max n={np.max(n)})")
             ax.fill_between(group["time_s"], mean-sem, mean+sem, color=color, alpha=.2)
         ax.axvline(0, color="orange", linestyle="--")
         if not pre_events and not post_events:
@@ -232,8 +249,9 @@ def movement_group_figure(group, kind, title):
         ax.set(xlabel="Seconds from movement onset", ylabel="ΔVm (mV)" if group["signal"] == "vm" else "ΔLFP (µV)", title=count_title)
         ax.legend()
     else:
-        axes = fig.subplots(2, 1, sharex=True)
-        for ax, period in zip(axes, ("pre", "post")):
+        periods = ("pre", "post", "followup") if followup else ("pre", "post")
+        axes = fig.subplots(len(periods), 1, sharex=True)
+        for ax, period in zip(axes, periods):
             matrix = np.asarray([unit[period] for unit in group["units"]], float)
             if np.isfinite(matrix).any():
                 ax.imshow(matrix, aspect="auto", interpolation="none", origin="lower",
@@ -252,8 +270,9 @@ def movement_individual_figure(result, choice):
     record = result["records"][choice["index"]]
     name, signal = choice["movement_type"], choice["signal"]
     periods = record["movement"]["types"][name]["periods"]
+    shown_periods = ("followup",) if record.get("linked_followup") else ("pre", "post")
     counts = [periods[p]["count"] if signal == "rate" else
-              periods[p]["traces"].get(signal, {}).get("count", 0) for p in ("pre", "post")]
+              periods[p]["traces"].get(signal, {}).get("count", 0) for p in shown_periods]
     minimum = result.get("movement_group_parameters", {}).get("min_events_per_unit_period", 5)
     group = next((g for g in result.get("movement_groups", []) if g["signal"] == signal
                   and g["movement_type"] == name
@@ -267,21 +286,23 @@ def movement_individual_figure(result, choice):
         key = ([meta["mouse_id"], meta["recording_date"], meta["raw_cell_id"]]
                if signal == "vm" else [meta["mouse_id"]])
         unit = next((u for u in group["units"] if u["unit"] == key), None)
-    status = (f"unit eligible PRE={'yes' if unit and unit['eligible'][0] else 'no'}, "
+    status = (f"minimum {minimum}" if record.get("linked_followup") else
+              f"unit eligible PRE={'yes' if unit and unit['eligible'][0] else 'no'}, "
               f"POST={'yes' if unit and unit['eligible'][1] else 'no'}; minimum {minimum}")
-    if signal == "rate":
+    if signal == "rate" and not record.get("linked_followup"):
         status += f"; paired={'yes' if unit and unit.get('paired_eligible') else 'no'}"
-    title = f"{choice['title']} | recording events PRE={counts[0]}, POST={counts[1]} | {status}"
+    count_text = ", ".join(f"{p.upper()}={n}" for p, n in zip(shown_periods, counts))
+    title = f"{choice['title']} | recording events {count_text} | {status}"
     fig = Figure(figsize=(10, 6), constrained_layout=True)
     ax = fig.subplots()
     if signal == "rate":
-        values = [periods[p]["rate_hz"] for p in ("pre", "post")]
-        ax.plot([0, 1], values, "o-", color="black")
-        ax.set(xticks=[0, 1], xticklabels=["PRE", "POST"], ylabel="Events / valid camera second")
+        values = [periods[p]["rate_hz"] for p in shown_periods]
+        ax.plot(range(len(values)), values, "o-", color="black")
+        ax.set(xticks=range(len(values)), xticklabels=[p.upper() for p in shown_periods], ylabel="Events / valid camera second")
     else:
         time = record["movement"]["trace_time_s"]
         shown = 0
-        for period, color in (("pre", "black"), ("post", "red")):
+        for period, color in (("followup", "blue"),) if record.get("linked_followup") else (("pre", "black"), ("post", "red")):
             trace = periods[period]["traces"].get(signal)
             if trace:
                 ax.plot(time, trace["mean"], color=color, label=f"{period.upper()} ({trace['count']} events)")
@@ -631,6 +652,22 @@ def make_figure(result, choice, trace_data=None):
 
 
 def _make_figure(result, choice, trace_data=None):
+    if choice["kind"] == "linked_timepoints":
+        group = result["groups"][choice["index"]]
+        info = group["linked_timepoints"][choice["metric"]]
+        fig = Figure(figsize=(8, 5), constrained_layout=True)
+        ax = fig.subplots()
+        for row in info["values"]:
+            ax.plot(range(3), row, "o-", color=".7", linewidth=.8)
+        ax.errorbar(range(3), info["mean"], yerr=np.where(np.isfinite(info["sem"]), info["sem"], 0),
+                    fmt="ko-", capsize=4)
+        units = ("mV" if group["signal"] == "vm" else "µV")
+        if choice["metric"] == "comparison_power":
+            units += "²"
+        ax.set(xticks=range(3), xticklabels=["PRE", "Immediate POST", "Later follow-up"],
+               ylabel=f"{choice['metric'].replace('_', ' ').title()} ({units})", title=choice["title"])
+        fig.suptitle(f"{choice['title']}\nPaired N={info['pre_followup']['n']} {group['unit_type']}s for PRE vs follow-up")
+        return fig
     if choice["kind"] == "moving_compare":
         return moving_compare_figure(result, choice["first"], choice["second"])
     if choice["kind"] in {"moving", "individual_moving"}:
@@ -676,6 +713,8 @@ def group_heatmap(result, group, display):
     signal, times = group["signal"], group["time_s"]
     last = None
     for record in result["records"]:
+        if record.get("linked_followup"):
+            continue
         meta = record["metadata"]
         if signal not in record["signals"] or any(meta[k] != group[k] for k in ("treatment", "dose_mg_kg")):
             continue
@@ -739,6 +778,18 @@ def export_tables(result):
                 row["ap_flagged_spikes"] = data["ap_removal"]["flagged_spikes"]
             row.update({k: data["spectrum"][k] for k in ("window_s", "effective_window_s", "step_s", "overlap_fraction", "native_frequency_spacing_hz", "method")})
             row.update({"filter_"+k: v for k, v in data["filter"].items() if not isinstance(v, list)})
+            if record.get("linked_followup"):
+                row["period"] = "later_followup"
+                row["baseline_reference_session_id"] = meta["baseline_reference"]["session_id"]
+                row["elapsed_from_infusion_s"] = meta["baseline_reference"]["elapsed_from_infusion_s"]
+                row["followup_start_s"] = data["followup"]["start_s"]
+                row["followup_end_s"] = data["followup"]["end_s"]
+                row["followup_mean"] = data["followup"]["mean"]
+                row["followup_sd"] = data["followup"]["sd"]
+                row["followup_comparison_power"] = spec["followup_comparison_power"]
+                row["followup_reason"] = data["followup"]["reason"]
+                recordings.append(row)
+                continue
             for period in ("pre", "post"):
                 row.update({period+"_"+k: v for k, v in data["windows"][period].items()})
                 sd = data.get("sd_windows", data["windows"])[period]
@@ -779,6 +830,16 @@ def export_tables(result):
             statistics.append(dict(identity, metric=metric, n=stats["n"], mouse_count=len(mice), pre_mean=stats["mean"][0],
                 post_mean=stats["mean"][1], pre_sem=stats["sem"][0], post_sem=stats["sem"][1],
                 **{k: stats[k] for k in ("delta_mean", "delta_sem", "p_value", "test", "test_status")}))
+        for metric, linked in group.get("linked_timepoints", {}).items():
+            for unit, values in zip(linked["units"], linked["values"]):
+                units.append(dict(identity, unit=json.dumps(unit), metric=metric,
+                                  period="three_timepoints", pre=values[0],
+                                  immediate_post=values[1], later_followup=values[2]))
+            statistics.append(dict(identity, metric=metric, period="three_timepoints",
+                pre_mean=linked["mean"][0], immediate_post_mean=linked["mean"][1],
+                later_followup_mean=linked["mean"][2], pre_n=linked["n"][0],
+                immediate_post_n=linked["n"][1], later_followup_n=linked["n"][2],
+                pre_followup_p_value=linked["pre_followup"]["p_value"]))
     skipped = [dict(path=r["metadata"]["path"], session_id=r["metadata"]["session_id"], signal=r.get("signal", ""), reason=r["reason"]) for r in result["skipped"]]
     return dict(recordings=recordings, ramps=ramps, units=units, statistics=statistics, skipped=skipped,
                 **export_moving_tables(result), **export_movement_tables(result))
@@ -811,20 +872,21 @@ def export_movement_tables(result):
         identity = {key: group[key] for key in ("signal", "movement_type", "treatment", "dose_mg_kg",
                                                   "region", "cell_type", "unit_type")}
         for unit in group["units"]:
-            for period in ("pre", "post"):
+            for period in ("pre", "post") + (("followup",) if "followup" in unit else ()):
                 if group["signal"] == "rate":
+                    index = {"pre": 0, "post": 1}.get(period)
                     units.append(dict(identity, unit=json.dumps(unit["unit"]), mouse_id=unit["mouse_id"],
-                                      period=period, event_count=unit["event_counts"][0 if period == "pre" else 1],
-                                      eligible=unit["eligible"][0 if period == "pre" else 1],
+                                      period=period, event_count=unit["event_counts"][index] if index is not None else unit["followup_event_count"],
+                                      eligible=unit["eligible"][index] if index is not None else np.isfinite(unit["followup"]),
                                       paired_eligible=unit["paired_eligible"],
-                                      valid_duration_s=unit["valid_durations_s"][0 if period == "pre" else 1],
+                                      valid_duration_s=unit["valid_durations_s"][index] if index is not None else np.nan,
                                       min_events_per_unit_period=group["min_events_per_unit_period"], rate_hz=unit[period]))
                 else:
                     for time, value in zip(group["time_s"], unit[period]):
                         units.append(dict(identity, unit=json.dumps(unit["unit"]), mouse_id=unit["mouse_id"],
                                           period=period, time_s=time, mean=value,
-                                          event_count=unit["event_counts"][0 if period == "pre" else 1],
-                                          eligible=unit["eligible"][0 if period == "pre" else 1],
+                                          event_count=unit["event_counts"][0 if period == "pre" else 1] if period != "followup" else unit["followup_event_count"],
+                                          eligible=unit["eligible"][0 if period == "pre" else 1] if period != "followup" else np.isfinite(unit["followup"]).any(),
                                           min_events_per_unit_period=group["min_events_per_unit_period"]))
         if group["signal"] == "rate":
             stats = group["statistics"]
@@ -835,12 +897,21 @@ def export_movement_tables(result):
                                min_events_per_unit_period=group["min_events_per_unit_period"],
                                delta_mean=stats["delta_mean"], p_value=stats["p_value"],
                                test=stats["test"], test_status=stats["test_status"]))
+            if group.get("followup"):
+                later = group["followup"]
+                groups.append(dict(identity, period="later_followup", n=later["n"],
+                    mean=later["mean"], included_events=later["included_events"],
+                    min_events_per_unit_period=group["min_events_per_unit_period"],
+                    pre_followup_p_value=later["pre_followup"]["p_value"]))
         else:
-            for period in ("pre", "post"):
+            for period in ("pre", "post") + (("followup",) if group.get("followup") else ()):
                 for i, time in enumerate(group["time_s"]):
-                    groups.append(dict(identity, period=period, time_s=time, mean=group[period+"_mean"][i],
-                                       sem=group[period+"_sem"][i], n=group[period+"_n"][i],
-                                       included_events=group["included_event_counts"][0 if period == "pre" else 1],
+                    summary = group["followup"] if period == "followup" else None
+                    groups.append(dict(identity, period=period, time_s=time,
+                                       mean=summary["mean"][i] if summary else group[period+"_mean"][i],
+                                       sem=summary["sem"][i] if summary else group[period+"_sem"][i],
+                                       n=summary["n"][i] if summary else group[period+"_n"][i],
+                                       included_events=summary["included_events"] if summary else group["included_event_counts"][0 if period == "pre" else 1],
                                        min_events_per_unit_period=group["min_events_per_unit_period"]))
     return dict(movement_events=events, movement_reviews=reviews, movement_recordings=recordings,
                 movement_units=units, movement_groups=groups)

@@ -211,8 +211,8 @@ def infusion_label(seconds, infusions):
 class VideoQC(QWidget):
     refine_requested = pyqtSignal()
 
-    def __init__(self, result, parent=None):
-        super().__init__(parent, Qt.Window)
+    def __init__(self, result, parent=None, embedded=False):
+        super().__init__(parent, Qt.Widget if embedded else Qt.Window)
         self.result = result
         self.times = result.metrics.host_elapsed_s.to_numpy()
         self.frame = -1

@@ -19,6 +19,9 @@ from .infusion_group_intrinsic_gui import SavedCellTestPreview
 from .infusion_group_ap import APRemovalParameters, parameters_for_row, recording_key
 from .infusion_group_movement import (MOVEMENT_TYPES, MovementParameters, load_movement_review,
     MovementGroupParameters, build_movement_groups, load_movement_detail, review_signature)
+from .infusion_dataset import load_dataset, get_session
+from .infusion_gui import InfusionQC
+from .video_storage import video_identity
 
 
 class InfusionGroupWindow(QWidget):
@@ -40,18 +43,20 @@ class InfusionGroupWindow(QWidget):
         self._movement_data = None
         self._movement_group_parameters = self.settings.load_movement_group()
         self._movement_group_dirty = False
+        self.tracking_preview = None
         root = QVBoxLayout(self)
         self.tabs = QTabWidget()
         root.addWidget(self.tabs, 1)
         self.pages = {}
-        for key, title in (("datasets", "1 Datasets"), ("ap_traces", "2 AP removal"),
-                           ("movement_qc", "3 Movement detection QC"),
-                           ("movement_detail", "4 Individual movement QC"),
-                           ("movement_results", "5 Movement groups"),
-                           ("vm", "6 Moving summaries / compare"), ("power", "7 Power / heatmaps"),
-                           ("variability", "8 Pre/post SD"), ("intrinsic", "9 Intrinsic properties"),
-                           ("optopatch", "10 Optopatch"), ("ramp", "11 Ramp rheobase"),
-                           ("traces", "12 Vm / LFP traces")):
+        for key, title in (("datasets", "1 Datasets"), ("tracking", "2 Tracking / video"),
+                           ("ap_traces", "3 AP removal"),
+                           ("movement_qc", "4 Movement detection QC"),
+                           ("movement_detail", "5 Individual movement QC"),
+                           ("movement_results", "6 Movement groups"),
+                           ("vm", "7 Moving summaries / compare"), ("power", "8 Power / heatmaps"),
+                           ("variability", "9 Pre/post SD"), ("intrinsic", "10 Intrinsic properties"),
+                           ("optopatch", "11 Optopatch"), ("ramp", "12 Ramp rheobase"),
+                           ("traces", "13 Vm / LFP traces")):
             widget = QWidget()
             self.tabs.addTab(widget, title)
             self.pages[key] = QVBoxLayout(widget)
@@ -72,6 +77,17 @@ class InfusionGroupWindow(QWidget):
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.itemChanged.connect(self.invalidate)
         datasets.addWidget(self.table, 1)
+        tracking = self.pages["tracking"]
+        tracking.addWidget(QLabel("Read-only synchronized video, saved DLC points, Vm/LFP and movement traces. "
+                                  "The original cam0 video must be available; no tracking runs here."))
+        self.tracking_selector = QComboBox()
+        tracking.addWidget(self.tracking_selector)
+        tracking_button = QPushButton("Load selected saved session")
+        tracking_button.clicked.connect(self.load_tracking_preview)
+        tracking.addWidget(tracking_button)
+        self.tracking_view = QVBoxLayout()
+        tracking.addLayout(self.tracking_view, 1)
+        self.edit_controls.extend([self.tracking_selector, tracking_button])
         self.spins = {}
         self.shared_spins = {}
         self.period_spins = {}
@@ -866,13 +882,14 @@ class InfusionGroupWindow(QWidget):
             self.settings.save(self._applied_parameters, self.display_settings)
 
     def add_period_controls(self, layout, tab):
-        group = QGroupBox("Shared PRE / POST comparison periods")
+        group = QGroupBox("Shared PRE / POST / linked follow-up comparison periods")
         layout.addWidget(group)
         rows = QVBoxLayout(group)
         self.period_spins[tab] = {}
         for period, reference, start_key, end_key, limits in (
                 ("PRE", "from first infusion onset", "pre_start_s", "pre_end_s", (-86400, 0)),
-                ("POST", "from final infusion end", "post_start_s", "post_end_s", (0, 86400))):
+                ("POST", "from final infusion end", "post_start_s", "post_end_s", (0, 86400)),
+                ("FOLLOW-UP", "from later recording start", "followup_start_s", "followup_end_s", (0, 86400))):
             row = QHBoxLayout()
             rows.addLayout(row)
             row.addWidget(QLabel(f"{period} ({reference})"))
@@ -1130,6 +1147,12 @@ class InfusionGroupWindow(QWidget):
             if row["raw_cell_id"] is not None:
                 row["ap_removal"] = deepcopy(prior["ap_removal"]) if prior and "ap_removal" in prior else asdict(self.settings.load_ap(row))
         self.rows = rows
+        self.clear_tracking_preview()
+        self.tracking_selector.clear()
+        for row in rows:
+            self.tracking_selector.addItem(
+                f"{row['mouse_id']} / cell {row['raw_cell_id'] or 'LFP'} / {row['session_id']} / {Path(row['path']).name}",
+                (row["path"], row["raw_cell_id"], row["session_id"]))
         self.paths = list(dict.fromkeys(row["path"] for row in rows))
         self._rendering = True
         self.table.setRowCount(len(rows))
@@ -1156,6 +1179,50 @@ class InfusionGroupWindow(QWidget):
 
     def clear(self):
         self.catalog_ready([])
+
+    def clear_tracking_preview(self):
+        if self.tracking_preview is not None:
+            self.tracking_preview.close()
+            self.tracking_preview.deleteLater()
+            self.tracking_preview = None
+
+    def load_tracking_preview(self):
+        key = self.tracking_selector.currentData()
+        if key is None or self.worker is not None:
+            return
+        row = next(r for r in self.rows if (r["path"], r["raw_cell_id"], r["session_id"]) == key)
+        def load(log, cancel):
+            check_source(row)
+            dataset = load_dataset(row["path"])
+            session = get_session(dataset, row["raw_cell_id"], row["session_id"])
+            camera = session["video"]["cam0"]
+            original = Path(camera["source_paths"].get("source_video") or camera["source_identity"]["path"])
+            if not original.is_file():
+                return session, None
+            identity = video_identity(original)
+            if any(identity[field] != camera["source_identity"][field]
+                   for field in ("size", "edge_sha256")):
+                raise ValueError("Original video no longer matches the saved tracking identity")
+            return session, str(original)
+        def ready(prepared):
+            session, video = prepared
+            if video is None:
+                video, _ = QFileDialog.getOpenFileName(self, "Locate original cam0 video", "", "Video (*.avi)")
+                if not video:
+                    return
+                identity = video_identity(video)
+                expected = session["video"]["cam0"]["source_identity"]
+                if any(identity[field] != expected[field] for field in ("size", "edge_sha256")):
+                    self.show_error("Selected video does not match the saved tracking identity")
+                    return
+            self.clear_tracking_preview()
+            try:
+                self.tracking_preview = InfusionQC(session, self, video, embedded=True, read_only=True)
+                self.tracking_view.addWidget(self.tracking_preview)
+                self.status.setText(f"Saved video/tracking preview: {row['session_id']}")
+            except Exception as error:
+                self.show_error(str(error))
+        self.task(load, ready)
 
     def analyze(self):
         try:
@@ -1385,6 +1452,7 @@ class InfusionGroupWindow(QWidget):
             return
         for key in self.preview_layouts:
             self.clear_preview(key)
+        self.clear_tracking_preview()
         for preview in self.saved_test_previews.values():
             preview.clear_data()
         event.accept()

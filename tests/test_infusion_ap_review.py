@@ -154,8 +154,8 @@ def test_gui_ap_review_before_analysis_and_per_recording_state(app, saved_datase
     try:
         rows = read_catalog([path])
         window.catalog_ready(rows)
-        assert list(window.pages)[:2] == ["datasets", "ap_traces"]
-        assert list(window.pages)[8:12] == ["intrinsic", "optopatch", "ramp", "traces"]
+        assert list(window.pages)[:3] == ["datasets", "tracking", "ap_traces"]
+        assert list(window.pages)[9:13] == ["intrinsic", "optopatch", "ramp", "traces"]
         assert window.result is None and window.selectors["ap_traces"].count() == 1
         window.ap_spins["post_buffer_ms"].setValue(4)
         window.apply_ap_preview()

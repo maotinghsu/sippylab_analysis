@@ -193,7 +193,7 @@ def test_v1_to_v3_roundtrip_keeps_original_other_cells_and_intrinsics(session, t
     np.testing.assert_equal(saved["analysis_data"]["wavesurfer"]["lfp_uV"], edited_session["analysis_data"]["wavesurfer"]["lfp_uV"])
     assert saved["ramps"]["pre"]["mean_pA"] == session["ramps"]["pre"]["mean_pA"]
     with h5py.File(destination) as handle:
-        assert handle.attrs["schema_version"] == "infusion_intermediate_v3"
+        assert handle.attrs["schema_version"] == "infusion_intermediate_v4"
         assert handle[f"cells/4/sessions/{sid}/video/cam0/frames/camera_timestamp_ns"].dtype == np.dtype("int64")
     edited["metadata"]["schema_version"] = "infusion_intermediate_v1"
     with pytest.raises(ValueError, match="v2"):

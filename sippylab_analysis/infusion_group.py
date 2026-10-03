@@ -5,7 +5,7 @@ Only derived summaries/spectra and reviewed event epochs are retained between
 files; raw inputs are read-only.
 """
 from collections import defaultdict
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 import re
 
@@ -22,7 +22,7 @@ from .infusion_trimming import analysis_view, merged_ranges
 from .video_storage import check_cancel
 from .infusion_group_spectral import add_normalization
 from .infusion_group_movement import (MOVEMENT_TYPES, MovementParameters, MovementGroupParameters,
-    analyze_movement, build_movement_groups, review_signature)
+    analyze_movement, build_movement_groups, attach_followup_movement_groups, review_signature)
 
 
 @dataclass(frozen=True)
@@ -31,6 +31,8 @@ class GroupParameters:
     pre_end_s: float = 0.
     post_start_s: float = 0.
     post_end_s: float = 60.
+    followup_start_s: float = 0.
+    followup_end_s: float = 60.
     min_coverage: float = .8
     spectral_window_s: float = 2.
     spectral_step_s: float = .5
@@ -61,6 +63,8 @@ class GroupParameters:
             raise ValueError("PRE offsets must increase and end at/before first infusion onset")
         if not 0 <= self.post_start_s < self.post_end_s:
             raise ValueError("POST offsets must increase and begin at/after final infusion offset")
+        if not 0 <= self.followup_start_s < self.followup_end_s:
+            raise ValueError("Follow-up bounds must increase from the later recording start")
         if not 0 < self.min_coverage <= 1:
             raise ValueError("Minimum coverage must be between 0 and 100%")
         if not 0 < self.spectral_step_s <= self.spectral_window_s:
@@ -605,6 +609,59 @@ def analyze_recording(session, row, parameters, cancel=lambda: False,
     return result
 
 
+def analyze_followup(session, row, parameters, reference, reference_session,
+                     movement_parameters=None, cancel=lambda: False):
+    """Analyze a pulse-free sweep on elapsed time from its linked infusion."""
+    link = session["metadata"]["baseline_reference"]
+    offset = float(link["elapsed_from_infusion_s"])
+    span = (parameters.followup_start_s, parameters.followup_end_s)
+    fs = float(session["wavesurfer"]["sampling_rate_hz"])
+    ws = analysis_view(session)["wavesurfer"]
+    result = dict(metadata=dict(row, baseline_reference=link), infusion_intervals_s=np.empty((0, 2)),
+                  qc_exclusions=session.get("qc_exclusions", {}), signals={}, issues=[],
+                  available_signals=[name for name, field in (("vm", "vm_mV"), ("lfp", "lfp_uV")) if field in ws],
+                  linked_followup=True)
+    processed = {}
+    if row.get("include_ramp") and row["raw_cell_id"] is not None:
+        result["ramp"] = ramp_summary(session, parameters)
+    for signal, field in (("vm", "vm_mV"), ("lfp", "lfp_uV")):
+        if not row.get("include_" + signal):
+            continue
+        if signal not in reference["signals"]:
+            raise ValueError(f"Select {signal.upper()} in the linked infusion reference as well")
+        raw = np.asarray(ws[field], float)
+        if signal == "vm":
+            values, ap = subthreshold_vm(raw, fs, row["cell_type"], cancel,
+                parameters=parameters_for_row(row), return_info=True)
+            peaks, filter_info = ap["peak_indices"], {}
+        else:
+            values, filter_info = filter_lfp(raw, fs, parameters, cancel)
+            peaks, ap = None, {}
+        bounds = {"followup": span}
+        spectrum = spectral_series(values, fs, -offset, [], bounds, parameters, cancel, signal)
+        summary = window_summary(values, fs, span, parameters.min_coverage)
+        moving = moving_windows(values, fs, -offset, [], spectrum, parameters,
+            raw if signal == "vm" else None, peaks,
+            merged_ranges(result["qc_exclusions"].get("intervals", []), signal), cancel)
+        source = reference["signals"][signal]["moving"]
+        for metric in ("mean", "power", "firing_rate") if signal == "vm" else ("mean", "power"):
+            moving["baseline_" + metric] = source["baseline_" + metric]
+            moving["baseline_" + metric + "_reason"] = source["baseline_" + metric + "_reason"]
+            moving[metric + "_delta"] = moving[metric] - source["baseline_" + metric]
+            moving[metric + "_delta_reason"] = [
+                "Baseline: " + moving["baseline_" + metric + "_reason"]
+                if moving["baseline_" + metric + "_reason"] else reason
+                for reason in moving[metric + "_reason"]]
+        spectrum.pop("bin_psd")
+        result["signals"][signal] = dict(windows=bounds, followup=summary, spectrum=spectrum,
+            moving=moving, filter=filter_info, ap_removal=ap)
+        processed[signal] = values
+    if row.get("include_movement"):
+        result["movement"] = analyze_movement(session, row, movement_parameters or MovementParameters(),
+            parameters, processed, row.get("movement_reviews", {}), cancel, reference_session)
+    return result
+
+
 def mean_finite(values, axis=0):
     values = np.asarray(values, float)
     count = np.isfinite(values).sum(axis=axis)
@@ -729,6 +786,8 @@ def build_groups(records):
     """Average repeats within units before giving each cell/mouse equal weight."""
     grouped = defaultdict(list)
     for record in records:
+        if record.get("linked_followup"):
+            continue
         meta = record["metadata"]
         for signal in record["signals"]:
             group_key = (signal, meta["treatment"], meta["dose_mg_kg"], meta[signal+"_region"],
@@ -837,6 +896,63 @@ def build_ramp_groups(records):
     return groups
 
 
+def attach_followup_groups(groups, records):
+    """Add a third observation while retaining one row per biological unit."""
+    sources = {(r["metadata"]["path"], r["metadata"]["raw_cell_id"], r["metadata"]["session_id"]): r
+               for r in records if not r.get("linked_followup")}
+    for group in groups:
+        signal = group["signal"]
+        if signal not in {"vm", "lfp"}:
+            continue
+        grouped = defaultdict(list)
+        for later in records:
+            if not later.get("linked_followup") or signal not in later["signals"]:
+                continue
+            meta = later["metadata"]
+            if (meta["treatment"], meta["dose_mg_kg"], meta[signal+"_region"],
+                    meta["cell_type"] if signal == "vm" else "") != (
+                    group["treatment"], group["dose_mg_kg"], group["region"], group["cell_type"]):
+                continue
+            link = meta["baseline_reference"]
+            source = sources.get((meta["path"], meta["raw_cell_id"], link["session_id"]))
+            if source is None or signal not in source["signals"]:
+                continue
+            unit = (meta["mouse_id"], meta["recording_date"], meta["raw_cell_id"]) if signal == "vm" else (meta["mouse_id"],)
+            grouped[unit].append((source["signals"][signal], later["signals"][signal],
+                                  link["elapsed_from_infusion_s"], meta["session_id"]))
+        if not grouped:
+            continue
+        group["linked_timepoints"] = {}
+        for metric in ("mean", "sd", "comparison_power"):
+            values, units, offsets, sessions = [], [], [], []
+            for unit, pairs in sorted(grouped.items()):
+                rows = []
+                for source, later, elapsed, session_id in pairs:
+                    if metric == "comparison_power":
+                        row = [source["spectrum"][p+"_comparison_power"] for p in ("pre", "post")]
+                        row.append(later["spectrum"]["followup_comparison_power"])
+                    elif metric == "sd":
+                        row = [source["sd_windows"][p]["sd"] for p in ("pre", "post")]
+                        row.append(later["followup"]["sd"])
+                    else:
+                        row = [source["windows"][p]["mean"] for p in ("pre", "post")]
+                        row.append(later["followup"]["mean"])
+                    rows.append(row)
+                    offsets.append(float(elapsed))
+                    sessions.append(session_id)
+                values.append(mean_finite(rows))
+                units.append(list(unit))
+            matrix = np.asarray(values, float)
+            count = np.isfinite(matrix).sum(axis=0)
+            sem = np.asarray([np.std(matrix[np.isfinite(matrix[:, i]), i], ddof=1) / np.sqrt(count[i])
+                              if count[i] > 1 else np.nan for i in range(3)])
+            group["linked_timepoints"][metric] = dict(units=units, values=matrix,
+                mean=mean_finite(matrix), sem=sem, n=count,
+                pre_post=paired_statistics(matrix[:, :2]),
+                pre_followup=paired_statistics(matrix[:, [0, 2]]),
+                elapsed_offsets_s=offsets, followup_sessions=sessions)
+
+
 def analyze_datasets(rows, parameters=None, log=lambda message: None, cancel=lambda: False,
                      movement_parameters=None, movement_group_parameters=None):
     parameters = parameters or GroupParameters()
@@ -864,13 +980,28 @@ def analyze_datasets(rows, parameters=None, log=lambda message: None, cancel=lam
             check_source(row)
         log(f"Loading saved numerical data: {path}")
         dataset = load_dataset(path)
-        for row in file_rows:
+        selected_by_session = {(r["raw_cell_id"], r["session_id"]): r for r in file_rows}
+        ordered_rows = sorted(file_rows, key=lambda r: bool(get_session(dataset, r["raw_cell_id"], r["session_id"])
+            ["metadata"].get("baseline_reference", {}).get("role") == "followup"))
+        reference_records = {}
+        for row in ordered_rows:
             check_cancel(cancel)
             log(f"Analyzing {row['mouse_id']} / {row['session_id']}")
             session = get_session(dataset, row["raw_cell_id"], row["session_id"])
             try:
-                record = analyze_recording(session, row, parameters, cancel,
-                                           movement_parameters=movement_parameters)
+                link = session["metadata"].get("baseline_reference", {})
+                if link.get("role") == "followup":
+                    source_key = (row["raw_cell_id"], link["session_id"])
+                    if source_key not in selected_by_session or source_key not in reference_records:
+                        raise ValueError("Select the linked infusion reference from the same saved dataset")
+                    record = analyze_followup(session, row, parameters, reference_records[source_key],
+                        get_session(dataset, row["raw_cell_id"], link["session_id"]), movement_parameters, cancel)
+                else:
+                    effective = (replace(parameters, pre_start_s=-60., pre_end_s=0.)
+                                 if link.get("role") == "reference" else parameters)
+                    record = analyze_recording(session, row, effective, cancel,
+                                               movement_parameters=movement_parameters)
+                    reference_records[(row["raw_cell_id"], row["session_id"])] = record
                 records.append(record)
                 for issue in record["issues"]:
                     log(f"{issue['signal']} / {row['session_id']}: {issue['reason']}")
@@ -882,7 +1013,7 @@ def analyze_datasets(rows, parameters=None, log=lambda message: None, cancel=lam
                         info = item["filter"]
                         log(f"LFP filter / {row['session_id']}: {info['valid_samples_after']}/{info['valid_samples_before']} "
                             f"finite samples retained; {info['edge_guard_s']:g} s edge guards; {len(info['short_segments'])} short segments")
-                    for period in ("pre", "post"):
+                    for period in (() if record.get("linked_followup") else ("pre", "post")):
                         reason = item["windows"][period]["reason"] or item["spectrum"][period+"_spectral_reason"]
                         if reason:
                             log(f"{signal.upper()} {period.upper()} / {row['session_id']}: {reason} "
@@ -892,11 +1023,15 @@ def analyze_datasets(rows, parameters=None, log=lambda message: None, cancel=lam
                 skipped.append(dict(metadata=dict(row), signal="continuous", reason=str(error)))
         del dataset
     check_cancel(cancel)
+    groups = build_groups(records)+build_ramp_groups(records)
+    attach_followup_groups(groups, records)
+    movement_groups = build_movement_groups([r for r in records if not r.get("linked_followup")], movement_group_parameters)
+    attach_followup_movement_groups(movement_groups, records, movement_group_parameters.min_events_per_unit_period)
     return dict(parameters=asdict(parameters), movement_parameters=asdict(movement_parameters),
                 movement_group_parameters=asdict(movement_group_parameters),
                 selection=rows, records=records, skipped=skipped,
-                groups=build_groups(records)+build_ramp_groups(records),
-                movement_groups=build_movement_groups(records, movement_group_parameters),
+                groups=groups,
+                movement_groups=movement_groups,
                 methods=dict(sd="Within-window population SD, ddof=0; paired repeats averaged within biological units",
                     movement="Reviewed pre-infusion-reference onset z-score; valid-camera-time event rates; complete, baseline-subtracted event-aligned epochs",
                     power_normalization="Absolute PSD and PRE/POST power in mV²/Hz, mV² (Vm) and µV²/Hz, µV² (LFP); moving power subtracts each recording PRE mean before unit averaging.",

@@ -47,7 +47,7 @@ scope (or LFP-only/Vm+LFP/all signals), required reasons, a draggable selection 
 cursor-to-end shortcut. Apply, inspect the masked traces, then accept QC. Raw
 data and time axes are preserved; affected behavior/piezo baselines are recomputed
 from valid pre-first-infusion samples. Reopened HDF5 edits save the whole mouse
-as a new numbered v3 run without retracking or overwriting the original. V1/v2
+as a new numbered v4 run without retracking or overwriting the original. V1/v2/v3
 remain readable. See the
 [compact conversation handoff](CONVERSATION_HANDOFF.md) for project context.
 
@@ -65,20 +65,22 @@ Restart the GUI and choose **Infusion group analysis — saved intermediates**
 1. **Datasets:** add multiple saved `<MouseID>_infusion.h5` files or discover a
    folder. Review the independent Vm/LFP/Ramp checkboxes. Duplicate saved revisions
    start unchecked: choose one version of each recording.
-2. Review AP removal and movement detection in their tabs, then click
+2. **Tracking / video:** choose a saved session to preview original cam0 video,
+   saved DLC points, Vm/LFP and behavior traces together. It is read-only.
+   Review AP removal and movement detection in their tabs, then click
    **Analyze selected recordings**. Dataset selection has no numerical controls.
-3. **Moving summaries / compare (tab 6):** adjust moving window, step, power band
+3. **Moving summaries / compare (tab 7):** adjust moving window, step, power band
    and shared minimum valid coverage (default 80%). PRE/POST periods are editable
-   here and in tab 7; the two copies stay synchronized. PRE is relative to the
+   here and in tab 8; the two copies stay synchronized. PRE is relative to the
    **first infusion onset** and POST to the **final infusion end** (defaults
    −60..0 and 0..60 seconds). Preview group/individual curves or overlay two.
-4. **Power / heatmaps (tab 7):** adjust Hann timing (default 2 s / 0.5 s), LFP
+4. **Power / heatmaps (tab 8):** adjust Hann timing (default 2 s / 0.5 s), LFP
    filtering (default 1–50 Hz), frequency ranges, shared PRE/POST periods and
    comparison power band. Choose individual/group Vm or LFP results. Heatmaps show
    absolute 1–10 Hz PSD with no infusion overlay; valid-unit counts remain in exports.
    Vm groups use cells; LFP groups use mice. Treatments/doses/regions stay separate.
-5. **Pre/post SD (tab 8)** has independent period controls for spike-removed Vm
-   and filtered LFP variability. **Ramp rheobase (tab 11)** has the optional
+5. **Pre/post SD (tab 9)** has independent period controls for spike-removed Vm
+   and filtered LFP variability. **Ramp rheobase (tab 12)** has the optional
    three-accepted-sweeps-per-side requirement.
 6. **LFP filter traces:** choose a recording and **Load / refresh traces** for
    synchronized before/after panels. Infusion, QC gaps and filter-edge guards have
@@ -86,8 +88,13 @@ Restart the GUI and choose **Infusion group analysis — saved intermediates**
 7. **Save new group-analysis run** writes numerical HDF5/CSV, selections and
    parameters under `<output>/Infusion_Group/run_NNN`. PNG/SVG export is optional.
 
-No DLC, source recordings or videos are needed for group analysis. Saved v1/v2/v3
-infusion intermediates are supported; the previous intermediate format is separate.
+Numerical group analysis needs only saved HDF5s; video preview also needs the
+matching original video. Saved v1/v2/v3/v4 infusion intermediates are supported.
+For a no-syringe-pulse sweep from the same patched neuron, select its accepted
+infusion sweep as the baseline reference in pairing, or use **Link accepted
+follow-up** in Save / reopen for existing HDF5s. The group result shows PRE,
+immediate POST and an editable later follow-up period without counting another
+neuron. The previous intermediate format is separate.
 See [detailed group-analysis definitions](INFUSION_WORKFLOW.md#group-analysis-of-saved-intermediates).
 
 ## Videos-only workflow

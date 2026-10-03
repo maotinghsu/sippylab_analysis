@@ -139,7 +139,7 @@ reader-specific fix.
   acceptance, saving, reopening, summaries or group analysis. v3 status additions
   are backward-compatible; older present ramp results are recorded.
 - Infusion group analysis is a separate launcher mode (`--infusion-group`). Load
-  only saved infusion v1/v2/v3 intermediates, resolve duplicate acquisition
+  saved infusion v1/v2/v3/v4 intermediates, resolve duplicate acquisition
   revisions explicitly, and process one dataset at a time. Always consume
   analysis_view; AP-clean Vm within contiguous finite segments using configurable
   infusion_group_ap with per-recording settings. Never AP-clean LFP, bridge QC gaps or compress time.
@@ -173,7 +173,7 @@ reader-specific fix.
   Lazy native previews retain every Vm/LFP sample and gap/edge guard, including
   exports. Never downsample/envelope traces; disable their line-path simplification.
   Changing display range must not change filtering or numerical analysis.
-- Group step 6 uses centered overlapping moving windows, editable width (default 10 s)
+- Group moving-summaries step 7 uses centered overlapping moving windows, editable width (default 10 s)
   and step (default 1 s), aligned to first measured infusion onset. Only complete
   windows within the recording are shown. Means use AP-removed Vm / processed LFP;
   firing rate uses unique detected peaks on original finite Vm runs divided by
@@ -269,12 +269,27 @@ reader-specific fix.
   concatenate retained periods or move the first measured DO2 baseline anchor.
   Only all-signal intervals recompute behavior/piezo pre-infusion mean/SD; mask
   displacements crossing excluded periods even between camera samples. Save
-  reviewed masks/counts/baselines as infusion_intermediate_v3 (v1/v2 readable).
+  reviewed masks/counts/baselines as infusion_intermediate_v4 (v1/v2/v3 readable).
   `session_summary.csv` includes both types; intrinsic CSV only patched sessions
   (headers only if none). Reopened edits save the whole mouse to a NEW run and stay isolated
   from the active queue. Pending drafts survive QC close/refinement in memory.
-- Do not change source-path session matching or merge/delete duplicate cache/
-  output folders: that bug fix is explicitly deferred. New HDF5 reopening uses
+- A patched-cell sweep without measured DO2 may explicitly link to an accepted
+  pulse-bearing sweep under the same mouse/raw cell. Keep both sessions under
+  that cell; derive pupil/whisker/face/piezo z-scores from the source's QC-valid
+  -60..0 s pre-first-DO2 values (population SD). Never fabricate a DO2 onset.
+  WaveSurfer run clocks or an explicitly entered offset place the follow-up on
+  elapsed infusion time. Vm/LFP remain native units; their PRE baseline comes
+  from the source. A linked sweep does not increase cell or mouse N. Save links
+  and complete tracking plus original cam0 path in v4, verify HDF5 readback.
+  Older saved revisions can be linked and saved anew without retracking.
+- Group follow-up windows are editable, default 0..60 s from the follow-up
+  sweep start. PRE, immediate POST, and follow-up previews/exports use one
+  biological unit. The tracking/video tab opens saved tracking read-only and
+  requires a matching original video. Infusion normal tracking and QC read the
+  original video. Stage into VideoCache only for requested refinement; after a
+  successful HDF5 save, clean only caches whose source and published tracking
+  can be verified. Inaccessible or unfinished caches remain untouched.
+- Do not merge/delete duplicate output folders. New HDF5 reopening uses
   stored tracking/metrics and does not rerun DLC.
 
 - Standalone infusion sessions require identical decoded-video, timestamp, and

@@ -113,8 +113,8 @@ Recording type cannot be changed once processing has started.
    Blank injection intervals use unambiguous stimulus metadata; otherwise enter
    explicit `start,end` seconds. Complete all ramp reviews before alignment.
 6. **Alignment / QC:** choose a durable output root in **Save / reopen**, then
-   start the alignment/tracking queue. Each video is copied/verified under
-   `C:\DLC\VideoCache`. Completed
+   start the alignment/tracking queue. Normal tracking reads the original cam0
+   video; `C:\DLC\VideoCache` is staged only for requested refinement. Completed
    matching cleaned tracking is reused; missing tracking uses the existing model,
    ROI selection and cleanup in a separate **DEEPLABCUT** process. The analysis
    GUI itself stays in **ephys_behavior_analysis**. Review each session's combined
@@ -170,7 +170,7 @@ already-running GUI to load the new menu. This mode needs only saved numerical
 intermediates, not videos, raw acquisitions, characterization files or DLC.
 
 1. **Datasets:** select multiple saved infusion HDF5s or discover a folder.
-   Only infusion v1/v2/v3 schemas are supported. Review the table's independent
+   Infusion v1/v2/v3/v4 schemas are supported. Review the table's independent
    Vm, LFP, Ramp and Movement checkboxes; LFP-only rows cannot select Vm or ramps. Overlapping saved
    revisions start unchecked. Select ONE revision for each acquisition; choosing
    two blocks analysis instead of silently counting the recording twice.
@@ -433,6 +433,15 @@ heatmaps/{recordings,groups}/                   # exact exported display grids
 ```
 
 Original intermediate schemas v1/v2/v3 are unchanged and remain readable.
+V4 adds same-cell no-pulse follow-up links, source -60..0 s baseline statistics,
+the original cam0 path, and HDF5 tracking readback verification. Use **Link
+accepted follow-up** under Save / reopen to combine already accepted sessions
+from one or two saved HDF5 revisions into a new numbered revision. The group
+analysis has a read-only tracking/video tab and a later follow-up window
+(default 0..60 s from that sweep's start). Its PRE/immediate POST/follow-up
+plots and exports retain one neuron in N. Cache cleanup after publication
+requires reachable matching original video and durable tracking; otherwise the
+cache remains for later verification.
 
 Neither missing PRE/POST ramps nor absent Vm in LFP-only sessions blocks this
 analysis. Cell metadata/regions must be available for selected signals. The new
@@ -670,7 +679,7 @@ it never overwrites native stored timestamps.
 ## Intermediate HDF5 structure
 
 Output: `<output>/Infusion_Intermediate/MTH146/run_001/MTH146_infusion.h5`.
-New datasets and reopened edits use `infusion_intermediate_v3`. V1 (no user
+New datasets and reopened edits use `infusion_intermediate_v4`. V1 (no user
 exclusions) and v2 (patched sessions with exclusions) remain readable without
 changing their numerical values. A sibling `session_summary.csv` lists **all**
 sessions, recording type, optional raw cell ID, treatment/dose, region and

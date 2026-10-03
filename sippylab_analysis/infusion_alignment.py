@@ -208,6 +208,12 @@ def qc_video_result(session, video_path=None):
     piezo["harp_elapsed_s"] = piezo.ws_time_s
     report = deepcopy(camera["gap_QC"])
     report["warnings"] = list(report.get("warnings", [])) + [session["alignment"]["limitation"]]
+    link = session["metadata"].get("baseline_reference", {})
+    if link.get("role") == "followup":
+        report["warnings"] = [w for w in report["warnings"]
+                              if not w.startswith("No DO2 infusion onset:")]
+        report["warnings"].append(
+            f"No DO2 in this sweep; z-scores use -60 to 0 s before measured DO2 in {link['session_id']}.")
     for gap in report["camera"]["gaps"]:
         index = gap["after_row"]
         gap["host_start_s"] = float(metrics.ws_time_s.iloc[index])
@@ -215,7 +221,8 @@ def qc_video_result(session, video_path=None):
     events = session["infusions"]["measured_WS"]
     infusions = pd.DataFrame({RISE: events["onset_s"], FALL: events["offset_s"]})
     paths = camera["source_paths"]
-    video = VideoSession(Path(video_path or paths["local_video"]), frames, piezo, infusions, report,
+    source = paths.get("source_video") or paths.get("local_video")
+    video = VideoSession(Path(video_path or source), frames, piezo, infusions, report,
                          camera["source_identity"], source_video=Path(paths["source_video"]),
                          cache_dir=Path(paths["cache_dir"]) if paths["cache_dir"] else None)
     baseline = analysis["baseline_statistics"]

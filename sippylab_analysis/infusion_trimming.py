@@ -132,6 +132,7 @@ def calculate_exclusions(session, intervals):
     baselines = deepcopy(dict(camera["baseline_statistics"], piezo=session["piezo"]["baseline_statistics"]))
     measured_onsets = session["infusions"]["measured_WS"]["onset_s"]
     onset = float(measured_onsets[0]) if len(measured_onsets) else None
+    linked = session.get("metadata", {}).get("baseline_reference", {})
     result = dict(wavesurfer={}, video_metrics=metrics, piezo_samples=piezo,
                   baseline_statistics=baselines, included_masks={}, sample_counts={}, warnings=[])
     for signal in available_signals(session):
@@ -161,7 +162,23 @@ def calculate_exclusions(session, intervals):
             data[field] = values
             # Ephys-only changes must leave behavior/piezo normalization unchanged.
             if ranges:
-                data[signal + "_z"], baselines[signal] = baseline_z(values, times, onset)
+                if linked.get("role") == "followup":
+                    stat = baselines[signal]
+                    data[signal + "_z"] = ((values - stat["mean"]) / stat["std"]
+                        if stat["available"] else np.full(len(values), np.nan))
+                elif linked.get("role") == "reference":
+                    start, end = linked["window_s"]
+                    selected = values[(times >= onset + start) & (times < onset + end) & np.isfinite(values)]
+                    mean = float(np.mean(selected)) if len(selected) else None
+                    std = float(np.std(selected, ddof=0)) if len(selected) else None
+                    reason = ("Fewer than two valid reference samples" if len(selected) < 2 else
+                              "Zero reference variability" if std == 0 else None)
+                    baselines[signal] = dict(n=len(selected), mean=mean, std=std, ddof=0,
+                        onset_s=onset, window_s=list(linked["window_s"]), available=reason is None, reason=reason)
+                    data[signal + "_z"] = ((values - mean) / std if reason is None
+                        else np.full(len(values), np.nan))
+                else:
+                    data[signal + "_z"], baselines[signal] = baseline_z(values, times, onset)
             else:
                 data[signal + "_z"] = np.where(included, data[signal + "_z"], np.nan)
             if not baselines[signal]["available"]:

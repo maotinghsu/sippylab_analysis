@@ -182,7 +182,7 @@ def test_gui_native_ramp_and_ap_load(app, saved_dataset, monkeypatch):
         window.catalog_ready(read_catalog([path]))
         window.analyze()
         wait_until(app, lambda: window.worker is None)
-        assert not errors and window.tabs.count() == 12
+        assert not errors and window.tabs.count() == 13
         selector = window.individual_selectors["ramp"]
         selector.setCurrentIndex(next(i for i in range(selector.count()) if selector.itemData(i)["kind"] == "ramp_trace"))
         window.load_ramps()

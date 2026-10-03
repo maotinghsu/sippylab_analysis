@@ -33,8 +33,13 @@ Then `import sippylab_analysis as sla` from anywhere.
 ## Independent infusion + WaveSurfer workflow (2026-09-14)
 
 `infusion_intrinsic.py`, `infusion_alignment.py`, `infusion_dataset.py` and
-`infusion_gui.py` implement a separate infusion HDF5 schema (v3 for new/edited
-results; v1/v2 remain readable, with v1 having no exclusions).
+`infusion_gui.py` implement a separate infusion HDF5 schema (v4 for new/edited
+results; v1/v2/v3 remain readable, with v1 having no exclusions).
+V4 records explicit same-cell no-pulse follow-up links, shared -60..0 s
+reference statistics, full DLC tracking and original cam0 path. Group analysis
+retains one biological unit across PRE, immediate POST and later follow-up.
+Infusion tracking normally reads the original video; local VideoCache staging
+is reserved for refinement and cleanup follows verified HDF5 publication.
 See `INFUSION_WORKFLOW.md` for the full structure, GUI sequence and validation.
 The old runners and `--wavesurfer` route remain unchanged; the new direct flag
 is `--infusion-wavesurfer`. The dataset preserves raw acquisition cell IDs and

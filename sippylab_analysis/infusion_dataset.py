@@ -21,8 +21,8 @@ from .infusion_intrinsic import (read_recording, recording_ids, membrane_resista
 from .infusion_trimming import validate_exclusions
 from .infusion_signals import recording_mode, waveform_sample_count
 
-SCHEMA_VERSION = "infusion_intermediate_v3"
-SUPPORTED_SCHEMAS = {"infusion_intermediate_v1", "infusion_intermediate_v2", SCHEMA_VERSION}
+SCHEMA_VERSION = "infusion_intermediate_v4"
+SUPPORTED_SCHEMAS = {"infusion_intermediate_v1", "infusion_intermediate_v2", "infusion_intermediate_v3", SCHEMA_VERSION}
 INTRINSIC_COLUMNS = ["mouse_id", "raw_cell_id", "cell_type", "session_id", "treatment", "dose_mg_kg",
     "membrane_resistance_MOhm", "resistance_valid_levels", "resistance_expected_levels", "step_Rheobase_pA",
     "ramp_pre_rheobase_pA", "ramp_pre_valid_count", "ramp_pre_expected_count",
@@ -259,13 +259,22 @@ def validate_dataset(dataset):
         if recording_mode(session) != expected_mode:
             raise ValueError("Session recording type disagrees with its cell/LFP storage location")
         validate_session(session, version)
+        link = session["metadata"].get("baseline_reference", {})
+        if link.get("role") == "followup":
+            if cell_id is None or link.get("session_id") not in dataset["cells"][cell_id]["sessions"]:
+                raise ValueError("Linked follow-up must reference another session under the same raw cell")
+            source = dataset["cells"][cell_id]["sessions"][link["session_id"]]
+            if source["metadata"].get("baseline_reference", {}).get("role") != "reference":
+                raise ValueError("Linked follow-up source is not a reviewed reference session")
+            if len(session["infusions"]["measured_WS"]["onset_s"]):
+                raise ValueError("Linked follow-up cannot contain a measured infusion")
 
 
 def validate_session(session, version):
     mode = recording_mode(session)
     waveform_sample_count(session["wavesurfer"], mode)
     if mode == "lfp_only":
-        if version != SCHEMA_VERSION:
+        if version not in {"infusion_intermediate_v3", SCHEMA_VERSION}:
             raise ValueError("LFP-only sessions require infusion_intermediate_v3")
         region = session["metadata"].get("lfp_region")
         if not isinstance(region, str) or not region.strip():
@@ -296,6 +305,14 @@ def validate_session(session, version):
     counts = [len(camera[key]) for key in ("frames", "metrics", "tracking")]
     if len(set(counts)) != 1 or not counts[0]:
         raise ValueError("Frame/timestamp/tracking count mismatch in dataset")
+    paths = camera.get("source_paths", {})
+    if version == SCHEMA_VERSION and not (paths.get("source_video") or camera.get("source_identity", {}).get("path")):
+        raise ValueError("Saved infusion session needs its original cam0 video path")
+    link = session["metadata"].get("baseline_reference", {})
+    if link and version != SCHEMA_VERSION:
+        raise ValueError("Linked baseline sessions require infusion_intermediate_v4")
+    if link and link.get("role") not in {"reference", "followup"}:
+        raise ValueError("Unknown linked baseline role")
 
 
 def summary_rows(dataset):
@@ -352,6 +369,19 @@ def save_dataset(dataset, output_root, cancel=lambda: False):
             _write_node(handle, name, value)
         handle.flush()
     check_cancel(cancel)
+    # Read back the numerical DLC table and original video path before publishing.
+    with h5py.File(temporary, "r") as handle:
+        for cell_id, session_id, session in iter_sessions(dataset):
+            check_cancel(cancel)
+            owner = (handle["lfp_sessions"] if cell_id is None else handle["cells"][cell_id]["sessions"])
+            saved = owner[session_id]["video"]["cam0"]
+            actual = _read_node(saved["tracking"])
+            if not actual.equals(session["video"]["cam0"]["tracking"]):
+                raise ValueError(f"Tracking readback differs for {cell_id or 'LFP'} / {session_id}")
+            stored_path = _read_node(saved["source_paths"]).get("source_video")
+            expected_path = session["video"]["cam0"]["source_paths"].get("source_video")
+            if stored_path != expected_path:
+                raise ValueError(f"Original video path readback differs for {session_id}")
     os.replace(temporary, destination)
     rows = summary_rows(dataset)
     with (folder / "intrinsic_summary.csv").open("x", newline="", encoding="utf-8") as handle:

@@ -75,7 +75,7 @@ def _nominal_step(times):
     return float(np.median(steps)) if len(steps) else np.nan
 
 
-def _pupil_change_z(metrics, times, onset, nominal):
+def _pupil_change_z(metrics, times, onset, nominal, reference_statistics=None):
     px = np.asarray(metrics["pupil_px"], float)
     closed = np.asarray(metrics["eye_closed"], bool)
     gap = np.asarray(metrics["acquisition_gap_before"], bool)
@@ -84,16 +84,19 @@ def _pupil_change_z(metrics, times, onset, nominal):
     adjacent = valid & np.r_[False, valid[:-1]] & ~gap
     adjacent &= np.r_[False, np.diff(times) <= 1.5*nominal]
     change[~adjacent] = np.nan
-    reference = change[(times < onset) & np.isfinite(change)]
+    reference = change[(times >= onset-60.) & (times < onset) & np.isfinite(change)]
     z = np.full(len(times), np.nan)
-    if len(reference) >= 2:
-        sd = float(np.std(reference, ddof=0))
-        if sd > 0 and np.isfinite(sd):
-            z = (change - float(np.mean(reference))) / sd
+    if reference_statistics is not None:
+        mean, sd = reference_statistics
+    else:
+        mean = float(np.mean(reference)) if len(reference) >= 2 else np.nan
+        sd = float(np.std(reference, ddof=0)) if len(reference) >= 2 else np.nan
+    if sd > 0 and np.isfinite(sd):
+        z = (change - mean) / sd
     return z
 
 
-def movement_signals(session):
+def movement_signals(session, reference_session=None):
     """Return masked camera signals; no tracking, alignment, or DLC rerun."""
     metrics = analysis_view(session)["video_metrics"]
     times = np.asarray(metrics["ws_time_s"], float)
@@ -102,10 +105,29 @@ def movement_signals(session):
     nominal = _nominal_step(times)
     if not np.isfinite(nominal) or nominal <= 0:
         raise ValueError("Cannot determine camera frame spacing")
-    onset = float(session["infusions"]["measured_WS"]["onset_s"][0])
+    if reference_session is None:
+        onset = float(session["infusions"]["measured_WS"]["onset_s"][0])
+        pupil_reference = None
+    else:
+        reference_metrics = analysis_view(reference_session)["video_metrics"]
+        reference_times = np.asarray(reference_metrics["ws_time_s"], float)
+        reference_onset = float(reference_session["infusions"]["measured_WS"]["onset_s"][0])
+        reference_nominal = _nominal_step(reference_times)
+        # Reuse the same finite, adjacent-frame change estimator as the source QC.
+        px = np.asarray(reference_metrics["pupil_px"], float)
+        closed = np.asarray(reference_metrics["eye_closed"], bool)
+        gap = np.asarray(reference_metrics["acquisition_gap_before"], bool)
+        valid = np.isfinite(px) & ~closed & np.asarray(reference_metrics["in_ws_coverage"], bool)
+        adjacent_ref = valid & np.r_[False, valid[:-1]] & ~gap
+        adjacent_ref &= np.r_[False, np.diff(reference_times) <= 1.5*reference_nominal]
+        changes = np.r_[np.nan, np.diff(px)]
+        selection = adjacent_ref & (reference_times >= reference_onset-60.) & (reference_times < reference_onset)
+        changes = changes[selection]
+        pupil_reference = (float(np.mean(changes)), float(np.std(changes, ddof=0))) if len(changes) >= 2 else (np.nan, np.nan)
+        onset = -np.inf
     eligible = np.asarray(metrics["in_ws_coverage"], bool)
     adjacent = np.r_[False, np.diff(times) <= 1.5*nominal]
-    signals = {"pupil_dilation": _pupil_change_z(metrics, times, onset, nominal)}
+    signals = {"pupil_dilation": _pupil_change_z(metrics, times, onset, nominal, pupil_reference)}
     signals["pupil_constriction"] = -signals["pupil_dilation"]
     for name in ("whisker", "face"):
         values = np.asarray(metrics[name+"_z"], float).copy()
@@ -138,8 +160,8 @@ def detect_onsets(times, values, nominal, parameters):
     return np.asarray(found, dtype=int)
 
 
-def detect_recording(session, parameters):
-    times, nominal, signals = movement_signals(session)
+def detect_recording(session, parameters, reference_session=None):
+    times, nominal, signals = movement_signals(session, reference_session)
     onsets = {name: detect_onsets(times, values, nominal, parameters) for name, values in signals.items()}
     return dict(time_s=times, nominal_s=nominal, signals=signals, onsets=onsets,
                 criteria=asdict(parameters),
@@ -153,12 +175,17 @@ def load_movement_review(row, parameters, cancel=lambda: False):
     check_source(row)
     dataset = load_dataset(row["path"])
     session = get_session(dataset, row["raw_cell_id"], row["session_id"])
-    result = detect_recording(session, parameters)
+    link = session["metadata"].get("baseline_reference", {})
+    reference = (get_session(dataset, row["raw_cell_id"], link["session_id"])
+                 if link.get("role") == "followup" else None)
+    result = detect_recording(session, parameters, reference)
     check_cancel(cancel)
     return result
 
 
 def event_periods(session, group_parameters):
+    if session.get("metadata", {}).get("baseline_reference", {}).get("role") == "followup":
+        return dict(followup=(group_parameters.followup_start_s, group_parameters.followup_end_s))
     events = session["infusions"]["measured_WS"]
     starts, stops = np.asarray(events["onset_s"], float), np.asarray(events["offset_s"], float)
     return dict(pre=(starts[0]+group_parameters.pre_start_s, starts[0]+group_parameters.pre_end_s),
@@ -195,12 +222,16 @@ def _epoch(values, fs, when, bounds, parameters):
     return np.interp(grid, relative, segment-np.mean(segment[baseline])), ""
 
 
-def analyze_movement(session, row, parameters, group_parameters, processed, approvals, cancel=lambda: False):
+def analyze_movement(session, row, parameters, group_parameters, processed, approvals,
+                     cancel=lambda: False, reference_session=None):
     signature = review_signature(row, parameters)
     for name in MOVEMENT_TYPES:
         if approvals.get(name, {}).get("signature") != signature or approvals[name]["status"] not in {"approved", "rejected"}:
             raise ValueError(f"Movement QC pending for {row['session_id']} / {name}")
-    detection = detect_recording(session, parameters)
+    detection = detect_recording(session, parameters, reference_session)
+    first_infusion = (float(detection["infusion_intervals_s"][0, 0])
+                      if len(detection["infusion_intervals_s"]) else
+                      -float(session["metadata"]["baseline_reference"]["elapsed_from_infusion_s"]))
     times, nominal = detection["time_s"], detection["nominal_s"]
     metrics = analysis_view(session)["video_metrics"]
     frame_ids = np.asarray(metrics["frame_index"]) if "frame_index" in metrics else np.arange(len(times))
@@ -222,7 +253,7 @@ def analyze_movement(session, row, parameters, group_parameters, processed, appr
             when = float(times[index])
             period = next((key for key, span in bounds.items() if span[0] <= when < span[1]), "infusion_or_other")
             event = dict(type=name, frame_index=int(frame_ids[index]), ws_time_s=when,
-                         relative_to_first_infusion_s=when-detection["infusion_intervals_s"][0, 0],
+                         relative_to_first_infusion_s=when-first_infusion,
                          period=period, signal_status={}, epoch_index={})
             if period in bounds:
                 for signal, values in processed.items():
@@ -333,19 +364,80 @@ def build_movement_groups(records, parameters=None):
     return result
 
 
+def attach_followup_movement_groups(groups, records, minimum):
+    """Attach later events to existing biological units without incrementing N."""
+    from .infusion_group import mean_finite, paired_statistics
+    for group in groups:
+        signal, name = group["signal"], group["movement_type"]
+        later_by_unit = defaultdict(list)
+        for record in records:
+            if not record.get("linked_followup") or not record.get("movement"):
+                continue
+            meta = record["metadata"]
+            if (meta["treatment"], meta["dose_mg_kg"]) != (group["treatment"], group["dose_mg_kg"]):
+                continue
+            if signal != "rate" and (meta[signal+"_region"], meta["cell_type"] if signal == "vm" else "") != (group["region"], group["cell_type"]):
+                continue
+            info = record["movement"]["types"][name]
+            if info["review"] != "approved":
+                continue
+            unit = ((meta["mouse_id"], meta["recording_date"], meta["raw_cell_id"])
+                    if signal == "vm" else (meta["mouse_id"],))
+            later_by_unit[unit].append(info["periods"]["followup"])
+        if not later_by_unit:
+            continue
+        later_values, later_counts = [], []
+        for unit in group["units"]:
+            periods = later_by_unit.get(tuple(unit["unit"]), [])
+            if signal == "rate":
+                usable = [p for p in periods if np.isfinite(p["rate_hz"]) and p["valid_duration_s"] > 0]
+                count = sum(p["count"] for p in usable)
+                exposure = sum(p["valid_duration_s"] for p in usable)
+                value = count/exposure if count >= minimum and exposure > 0 else np.nan
+            else:
+                arrays = [np.asarray(p["traces"][signal]["events"], float)
+                          for p in periods if signal in p["traces"]]
+                count = sum(len(a) for a in arrays)
+                value = (np.mean(np.concatenate(arrays), axis=0) if count >= minimum else
+                         np.full_like(group["time_s"], np.nan))
+            unit["followup"] = value
+            unit["followup_event_count"] = count
+            later_values.append(value)
+            later_counts.append(count)
+        if signal == "rate":
+            values = np.asarray(later_values, float)
+            triples = np.asarray([[u["pre"], u["post"], u["followup"]] for u in group["units"]], float)
+            group["followup"] = dict(mean=float(mean_finite(values)), n=int(np.isfinite(values).sum()),
+                included_events=int(sum(c for c, value in zip(later_counts, values) if np.isfinite(value))),
+                pre_followup=paired_statistics(triples[:, [0, 2]]))
+        else:
+            matrix = np.asarray(later_values, float)
+            counts = np.isfinite(matrix).sum(axis=0)
+            mean = mean_finite(matrix)
+            sem = np.sqrt(np.divide(np.where(np.isfinite(matrix), (matrix-mean)**2, 0).sum(axis=0),
+                                    counts*(counts-1), out=np.full(len(mean), np.nan), where=counts > 1))
+            group["followup"] = dict(mean=mean, sem=sem, n=counts,
+                included_events=int(sum(c for c, value in zip(later_counts, matrix) if np.isfinite(value).any())))
+
+
 def load_movement_detail(row, parameters, group_parameters, event_time_s, cancel=lambda: False):
     """Native, on-demand physiology and camera samples for one detected event."""
     check_source(row)
     dataset = load_dataset(row["path"])
     session = get_session(dataset, row["raw_cell_id"], row["session_id"])
     bounds = (event_time_s-parameters.epoch_pre_s, event_time_s+parameters.epoch_post_s)
-    detection = detect_recording(session, parameters)
+    link = session["metadata"].get("baseline_reference", {})
+    reference = (get_session(dataset, row["raw_cell_id"], link["session_id"])
+                 if link.get("role") == "followup" else None)
+    detection = detect_recording(session, parameters, reference)
     times = detection["time_s"]
     visible = (times >= bounds[0]) & (times <= bounds[1])
-    physiology = lfp_preview(session, row, group_parameters, bounds=(bounds[0]-detection["infusion_intervals_s"][0, 0],
-                                                                   bounds[1]-detection["infusion_intervals_s"][0, 0]), cancel=cancel)
+    first_infusion = (float(detection["infusion_intervals_s"][0, 0]) if len(detection["infusion_intervals_s"])
+                      else -float(link["elapsed_from_infusion_s"]))
+    physiology = lfp_preview(session, row, group_parameters,
+                             bounds=(bounds[0]-first_infusion, bounds[1]-first_infusion), cancel=cancel)
     return dict(time_s=times[visible]-event_time_s,
                 signals={name: values[visible] for name, values in detection["signals"].items()},
                 physiology=physiology, event_time_s=event_time_s,
-                first_infusion_s=float(detection["infusion_intervals_s"][0, 0]),
+                first_infusion_s=first_infusion,
                 bounds_s=(-parameters.epoch_pre_s, parameters.epoch_post_s))

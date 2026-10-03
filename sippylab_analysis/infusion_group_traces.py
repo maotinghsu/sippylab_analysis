@@ -93,7 +93,8 @@ def lfp_preview(session, row, parameters, bounds=None, cancel=lambda: False):
     fs = float(session["wavesurfer"]["sampling_rate_hz"])
     events = session["infusions"]["measured_WS"]
     starts, stops = np.asarray(events["onset_s"], float), np.asarray(events["offset_s"], float)
-    onset = float(starts[0])
+    onset = (float(starts[0]) if len(starts) else
+             -float(session["metadata"]["baseline_reference"]["elapsed_from_infusion_s"]))
     result = dict(metadata=dict(row), signals={}, infusion_intervals_s=np.column_stack([starts-onset, stops-onset]))
     duration = 0.
     for signal, field in (("vm", "vm_mV"), ("lfp", "lfp_uV")):
@@ -138,7 +139,8 @@ def ap_preview(session, row, bounds=None, cancel=lambda: False):
         raise ValueError("Vm is unavailable in this recording")
     fs = float(session["wavesurfer"]["sampling_rate_hz"])
     events = session["infusions"]["measured_WS"]
-    onset = float(events["onset_s"][0])
+    onset = (float(events["onset_s"][0]) if len(events["onset_s"]) else
+             -float(session["metadata"]["baseline_reference"]["elapsed_from_infusion_s"]))
     raw = np.asarray(ws["vm_mV"], float)
     cleaned, info = subthreshold_vm(raw, fs, row["cell_type"], cancel,
                                    parameters=parameters_for_row(row), return_info=True)
