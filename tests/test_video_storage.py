@@ -246,6 +246,8 @@ def test_refinement_preserves_project_paths_and_video(tmp_path, monkeypatch, exi
     # The live project can advance while the selected tracking uses an older model.
     config.write_text(yaml.safe_dump(dict(project_path=str(project), video_sets={}, iteration=28)))
     (track / "raw.h5").write_bytes(b"raw predictions")
+    if not existing_labels:
+        (track / "raw_meta.pickle").write_bytes(b"DLC metadata")
     atomic_json(track / "complete.json", dict(raw_file="raw.h5", config=str(config),
                 shuffle=7, video_identity=video_identity(video)))
     labels = project / "labeled-data" / video.stem
@@ -267,6 +269,7 @@ def test_refinement_preserves_project_paths_and_video(tmp_path, monkeypatch, exi
         assert selected["iteration"] == 27  # never silently switch to the live iteration
         assert kwargs["shuffle"] == 7
         assert (Path(kwargs["destfolder"]) / "raw.h5").exists()
+        assert (Path(kwargs["destfolder"]) / "raw_meta.pickle").exists()
         extraction_configs.append(active)
         save_test_labels(labels, "machinelabels-iter27.h5")
 

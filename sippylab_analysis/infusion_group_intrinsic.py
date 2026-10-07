@@ -143,6 +143,35 @@ def saved_test_figure(data, recording=None, sweep=None, view="sweep"):
     row = data["source"]
     heading = "Intrinsic properties" if data["kind"] == "intrinsic" else "Optopatch"
     fig.suptitle(f"{row['mouse_id']} / raw cell {row['raw_cell_id']} — {heading}", fontsize=11)
+    if view == "overlay":
+        axes = fig.subplots(2, 1, sharex=True)
+        count = 0
+        for recording_id, record in data["recordings"].items():
+            for sweep_id, entry in record.get("sweeps", {}).items():
+                fs = float(entry.get("sampling_rate_hz", np.nan))
+                if not np.isfinite(fs) or fs <= 0:
+                    raise ValueError(f"Invalid saved sampling rate: {recording_id} / {sweep_id}")
+                review = sweep_review(data, recording_id, sweep_id)
+                label = f"{recording_id} / {sweep_id} | {review.replace('Saved sweep QC: ', '')}"
+                style = "--" if "rejected" in review else "-"
+                color = f"C{count % 10}"
+                for ax, field in zip(axes, ("vm_mV", "current_pA")):
+                    if field not in entry:
+                        continue
+                    values = np.asarray(entry[field], float)
+                    if values.ndim != 1:
+                        raise ValueError(f"Saved {field} is not one-dimensional")
+                    artist, = ax.plot(np.arange(len(values))/fs, values, style, color=color,
+                                      linewidth=.6, alpha=.75, label=label)
+                    artist.get_path().should_simplify = False
+                count += 1
+        axes[0].set(ylabel="Vm (mV)", title=f"All {count} saved characterization sweeps; rejected sweeps dashed")
+        axes[1].set(ylabel="Injected current (pA)", xlabel="Time from each sweep start (s)")
+        if count:
+            axes[0].legend(fontsize=6, ncols=2, loc="upper left", bbox_to_anchor=(1.01, 1))
+        else:
+            axes[0].text(.5, .5, "No saved characterization sweeps", transform=axes[0].transAxes, ha="center")
+        return fig
     if view == "fi":
         ax = fig.subplots()
         rows = data["properties"].get("characterization", {}).get("F_I_curve", {}).values()

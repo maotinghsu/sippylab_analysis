@@ -55,16 +55,15 @@ def source_row(mouse="M1", session_id="R1"):
     return dict(path="synthetic.h5", file_size=123, file_mtime_ns=456,
         raw_cell_id="4", session_id=session_id, mouse_id=mouse,
         recording_date="2026-09-24", treatment="Cocaine", dose_mg_kg="10",
-        cell_type="D1", vm_region="DLS", lfp_region="RSC")
+        cell_type="D1", vm_region="DLS", lfp_region="RSC",
+        acquisition_start="2026-09-24T10:00:00" if session_id == "R1" else "2026-09-24T11:00:00")
 
 
 class InfusionMovementTests(unittest.TestCase):
-    def test_detects_directional_pupil_and_bodyparts_on_saved_clock(self):
+    def test_detects_only_whisker_and_face_on_saved_clock(self):
         session = synthetic_session()
         detection = detect_recording(session, MovementParameters())
-        self.assertIn(600, detection["onsets"]["pupil_dilation"])
-        self.assertIn(2400, detection["onsets"]["pupil_constriction"])
-        self.assertNotIn(1500, detection["onsets"]["pupil_dilation"])
+        self.assertEqual(set(detection["onsets"]), {"whisker", "face"})
         self.assertEqual(detection["onsets"]["whisker"].tolist(), [900, 2700])
         self.assertEqual(detection["onsets"]["face"].tolist(), [1200, 3000])
         # The detector must not bridge an excluded camera frame.
@@ -139,7 +138,10 @@ class InfusionMovementTests(unittest.TestCase):
         original = first["movement"]["types"]["whisker"]["periods"]["pre"]["traces"]["vm"]["events"][0]
         np.testing.assert_allclose(vm["units"][0]["pre"], original+1.)
         self.assertEqual(vm["included_event_counts"], [2, 2])
-        self.assertEqual(lfp["included_event_counts"], [2, 2])
+        self.assertEqual(len(lfp["units"]), 1)
+        self.assertEqual(lfp["mouse_count"], 1)
+        self.assertEqual(lfp["included_event_counts"], [0, 0])
+        self.assertTrue(np.isnan(lfp["pre_mean"]).all())
         stricter = next(g for g in build_movement_groups([first, second], MovementGroupParameters(3))
                         if g["signal"] == "vm" and g["movement_type"] == "whisker")
         self.assertEqual(stricter["included_event_counts"], [0, 0])
@@ -173,7 +175,7 @@ class InfusionMovementTests(unittest.TestCase):
         with TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as temp:
             folder = save_group_results(result, temp, save_figures=False)
             with h5py.File(folder / "group_results.h5", "r") as handle:
-                self.assertEqual(handle.attrs["schema_version"], "infusion_group_v8")
+                self.assertEqual(handle.attrs["schema_version"], "infusion_group_v12")
                 self.assertIn("movement", handle["records"]["item_000000"])
             self.assertTrue((folder / "movement_events.csv").is_file())
             self.assertTrue((folder / "movement_groups.csv").is_file())
@@ -198,13 +200,13 @@ class InfusionMovementTests(unittest.TestCase):
             self.assertEqual(settings.load_movement_reviews(row, replace(criteria, threshold_z=4)), {})
             self.assertEqual(settings.load_movement_reviews(dict(row, file_mtime_ns=457), criteria), {})
         detection = detect_recording(session, criteria)
-        review_figure = movement_review_figure(detection, "pupil_dilation")
+        review_figure = movement_review_figure(detection, "whisker")
         self.assertEqual(len(review_figure.axes), 1)
-        self.assertIn("Pupil Dilation", review_figure._suptitle.get_text())
+        self.assertIn("Whisker", review_figure._suptitle.get_text())
         review_figure.clear()
-        constriction = movement_review_figure(detection, "pupil_constriction")
+        constriction = movement_review_figure(detection, "face")
         self.assertEqual(len(constriction.axes), 1)
-        self.assertGreater(constriction.axes[0].lines[0].get_ydata()[2400], 0)
+        self.assertGreater(constriction.axes[0].lines[0].get_ydata()[1200], 0)
         constriction.clear()
         when = 20.
         visible = (detection["time_s"] >= when-1) & (detection["time_s"] <= when+2)
@@ -213,16 +215,16 @@ class InfusionMovementTests(unittest.TestCase):
             physiology=lfp_preview(session, row, GroupParameters(lfp_filter_enabled=False), bounds=(-41, -38)),
             event_time_s=when, first_infusion_s=60., bounds_s=(-1., 2.))
         figure = movement_detail_figure(detail, "synthetic event")
-        self.assertEqual(len(figure.axes), 5)
+        self.assertEqual(len(figure.axes), 4)
         labels = [axis.get_ylabel() for axis in figure.axes]
         self.assertTrue(labels[0].startswith("Vm"))
         self.assertTrue(labels[1].startswith("LFP"))
-        self.assertTrue(labels[2].startswith("Pupil"))
+        self.assertTrue(labels[2].startswith("Whisker"))
         figure.clear()
         lfp_only = deepcopy(detail)
         del lfp_only["physiology"]["signals"]["vm"]
         figure = movement_detail_figure(lfp_only, "LFP-only event")
-        self.assertEqual(len(figure.axes), 4)
+        self.assertEqual(len(figure.axes), 3)
         self.assertTrue(figure.axes[0].get_ylabel().startswith("LFP"))
         figure.clear()
 

@@ -10,7 +10,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).parent / "sippylab_analysis"))
-from video_storage import atomic_json, cache_lock, copy_verified, file_digest, read_json
+from video_storage import atomic_json, cache_lock, copy_verified, file_digest, read_json, _io_path
 from video_dlc import dlc_config_path
 
 
@@ -78,17 +78,72 @@ def validate_refinement_labels(folder, require_collected=False, collected_only=F
     return report
 
 
+def stage_refinement_predictions(tracking, destination, metadata, require_metadata=True):
+    """Copy selected raw predictions, recovering omitted sidecars from their run.
+
+    Older publication could silently skip long Windows filenames. Only the
+    recorded original completed run is eligible; compare provenance and actual
+    files before using it. Never repair/overwrite the published or original run.
+    """
+    tracking, destination = Path(tracking), Path(destination)
+    source = tracking
+    raw_name = metadata["raw_file"]
+    meta_name = Path(raw_name).stem + "_meta.pickle"
+    required = [raw_name] + ([meta_name] if require_metadata else [])
+    if any(not (_io_path(source) / name).is_file() for name in required):
+        original = metadata.get("local_run")
+        if not original:
+            raise ValueError("Refinement needs the saved raw predictions and DLC metadata; "
+                             "the selected tracking has missing files and no original run reference. "
+                             "Existing cleaned tracking remains available.")
+        source = Path(original)
+        source_io = _io_path(source)
+        original_metadata = read_json(source_io / "complete.json")
+        if not original_metadata or any(not (source_io / name).is_file() for name in required):
+            raise ValueError(f"Original completed tracking or its prediction files are unavailable: {source}. "
+                             "Existing cleaned tracking remains available.")
+        for key in ("video_identity", "raw_file", "cleaned_file", "scorer", "frames", "iteration",
+                    "shuffle", "config_sha256", "snapshotindex"):
+            if original_metadata.get(key) != metadata.get(key):
+                raise ValueError(f"Original run does not match selected tracking ({key}); refusing recovery.")
+        # The cleaned file allows recovery even if publication omitted raw.h5.
+        compare = ["model_config.yaml", metadata["cleaned_file"]]
+        if (_io_path(tracking) / raw_name).is_file():
+            compare.append(raw_name)
+        for name in compare:
+            if file_digest(source / name) != file_digest(tracking / name):
+                raise ValueError(f"Original run does not match selected tracking ({name}); refusing recovery.")
+        print(f"Recovering prediction files from the matching original completed run: {source}", flush=True)
+
+    output = _io_path(destination)
+    output.mkdir()
+    copy_verified(source / raw_name, output / raw_name)
+    for sidecar in sorted(_io_path(source).glob(Path(raw_name).stem + "*.pickle")):
+        copy_verified(sidecar, output / sidecar.name)
+    return source
+
+
 def prepare_refinement(request, deeplabcut, yaml):
     """Keep a durable project video and reuse the selected run's raw predictions."""
     video = Path(request["video"])
     tracking = Path(request["tracking_run"])
     destination = Path(request["destination"])
-    metadata = read_json(tracking / "complete.json")
+    metadata = read_json(_io_path(tracking) / "complete.json")
     if not metadata or not metadata.get("raw_file"):
         raise ValueError("Refinement needs a completed raw prediction run; run new tracking first.")
     project_config = Path(metadata.get("project_config", metadata["config"]))
     project = yaml.safe_load(project_config.read_text(encoding="utf-8"))
     project_folder = Path(project["project_path"])
+    labels = project_folder / "labeled-data" / video.stem
+    existing = list(labels.glob("CollectedData_*.h5")) + list(labels.glob("machinelabels-iter*.h5"))
+    if existing:
+        validate_refinement_labels(labels)
+    raw_predictions = destination / "predictions"
+    prediction_source = stage_refinement_predictions(tracking, raw_predictions, metadata,
+                                                    require_metadata=not existing)
+    inference_config = destination / "inference_config.yaml"
+    copy_verified(tracking / "model_config.yaml", inference_config)
+
     durable_video = project_folder / "videos" / video.name
     if durable_video.exists():
         if file_digest(durable_video) != file_digest(video):
@@ -100,19 +155,7 @@ def prepare_refinement(request, deeplabcut, yaml):
     if str(durable_video) not in project.get("video_sets", {}):
         deeplabcut.add_new_videos(str(project_config), [str(durable_video)], copy_videos=False)
 
-    inference_config = destination / "inference_config.yaml"
-    copy_verified(tracking / "model_config.yaml", inference_config)
-    raw_predictions = destination / "predictions"
-    raw_predictions.mkdir()
-    raw_file = tracking / metadata["raw_file"]
-    copy_verified(raw_file, raw_predictions / raw_file.name)
-    for source in tracking.glob(video.stem + "*.pickle"):
-        copy_verified(source, raw_predictions / source.name)
-
-    labels = project_folder / "labeled-data" / video.stem
-    existing = list(labels.glob("CollectedData_*.h5")) + list(labels.glob("machinelabels-iter*.h5"))
     if existing:
-        validate_refinement_labels(labels)
         print("Reusing existing labels; no second outlier set will be extracted.", flush=True)
     else:
         # DLC relocates project_path to the supplied config's parent directory.
@@ -122,12 +165,13 @@ def prepare_refinement(request, deeplabcut, yaml):
             deeplabcut.extract_outlier_frames(
                 str(active_config), [str(durable_video)], videotype=".avi",
                 shuffle=metadata["shuffle"], outlieralgorithm="jump", p_bound=0.8,
-                automatic=True, destfolder=str(raw_predictions))
+                automatic=True, destfolder=str(_io_path(raw_predictions)))
     if not (list(labels.glob("CollectedData_*.h5")) or list(labels.glob("machinelabels-iter*.h5"))):
         raise ValueError("No outlier labels were produced. Inspect the tracking and try manual extraction in DLC.")
     result = dict(action="prepare", labeled_folder=str(labels), durable_video=str(durable_video),
                   project_folder=str(project_folder),
                   project_config=str(project_config), shuffle=metadata["shuffle"],
+                  prediction_source_run=str(prediction_source),
                   video_identity=metadata["video_identity"], interpreter=sys.executable)
     atomic_json(destination / "complete.json", result)
 

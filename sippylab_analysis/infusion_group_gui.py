@@ -3,7 +3,6 @@ from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
 
-from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg, NavigationToolbar2QT
 from PyQt5.QtCore import Qt, QSignalBlocker
 from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QTabWidget,
     QLabel, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QFileDialog,
@@ -18,13 +17,16 @@ from .infusion_group_settings import GroupSettings
 from .infusion_group_intrinsic_gui import SavedCellTestPreview
 from .infusion_group_ap import APRemovalParameters, parameters_for_row, recording_key
 from .infusion_group_movement import (MOVEMENT_TYPES, MovementParameters, load_movement_review,
-    MovementGroupParameters, build_movement_groups, load_movement_detail, review_signature)
+    MovementGroupParameters, build_movement_groups, attach_followup_movement_groups, load_movement_detail, review_signature)
 from .infusion_dataset import load_dataset, get_session
-from .infusion_gui import InfusionQC
+from .infusion_group_tracking_gui import GroupTrackingPreview
+from .infusion_figure_gui import FigurePopup, dockify
+from .infusion_group_identity import trial_fields
 from .video_storage import video_identity
+from .infusion_group_categories_gui import CategoryWorkflow, CATEGORIES
 
 
-class InfusionGroupWindow(QWidget):
+class InfusionGroupWindow(CategoryWorkflow, QWidget):
     def __init__(self, settings=None):
         super().__init__()
         self.setWindowTitle("Infusion group analysis — saved intermediates")
@@ -33,6 +35,9 @@ class InfusionGroupWindow(QWidget):
         self.worker = None
         self._rendering = False
         self.figures = {}
+        self.popups = {}
+        self._preview_requested = set()
+        self.preview_buttons = {}
         self.settings = GroupSettings(settings)
         self._applied_parameters, restored_display = self.settings.load()
         self._restoring = False
@@ -45,24 +50,11 @@ class InfusionGroupWindow(QWidget):
         self._movement_group_dirty = False
         self.tracking_preview = None
         root = QVBoxLayout(self)
-        self.tabs = QTabWidget()
-        root.addWidget(self.tabs, 1)
-        self.pages = {}
-        for key, title in (("datasets", "1 Datasets"), ("tracking", "2 Tracking / video"),
-                           ("ap_traces", "3 AP removal"),
-                           ("movement_qc", "4 Movement detection QC"),
-                           ("movement_detail", "5 Individual movement QC"),
-                           ("movement_results", "6 Movement groups"),
-                           ("vm", "7 Moving summaries / compare"), ("power", "8 Power / heatmaps"),
-                           ("variability", "9 Pre/post SD"), ("intrinsic", "10 Intrinsic properties"),
-                           ("optopatch", "11 Optopatch"), ("ramp", "12 Ramp rheobase"),
-                           ("traces", "13 Vm / LFP traces")):
-            widget = QWidget()
-            self.tabs.addTab(widget, title)
-            self.pages[key] = QVBoxLayout(widget)
+        self.build_categories(root)
         datasets = self.pages["datasets"]
         datasets.addWidget(QLabel("Select saved infusion HDF5s, not raw WaveSurfer files.\n"
-            "Vm uses cells; LFP uses mice. Duplicate revisions start unchecked: select ONE version of each recording."))
+            "Vm uses cells; LFP groups use the first selected trial per mouse/treatment/dose (descriptive means/SEM across mice). "
+            "Duplicate revisions start unchecked: select ONE version of each recording."))
         buttons = QHBoxLayout()
         datasets.addLayout(buttons)
         self.edit_controls = []
@@ -72,7 +64,7 @@ class InfusionGroupWindow(QWidget):
             buttons.addWidget(button)
             self.edit_controls.append(button)
         self.table = QTableWidget(0, 15)
-        self.table.setHorizontalHeaderLabels(["Vm", "LFP", "Ramp", "Movement", "Mouse", "Date", "Cell", "Type", "Treatment / dose", "Vm / LFP region", "PRE ramp", "POST ramp", "Recording", "Version conflict", "Source file"])
+        self.table.setHorizontalHeaderLabels(["Vm", "LFP", "Ramp", "Movement", "Mouse", "Date", "Cell", "Type", "Treatment / dose", "Vm / LFP region", "PRE ramp", "POST ramp", "Recording trial", "Version conflict", "Source file"])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.itemChanged.connect(self.invalidate)
@@ -82,7 +74,7 @@ class InfusionGroupWindow(QWidget):
                                   "The original cam0 video must be available; no tracking runs here."))
         self.tracking_selector = QComboBox()
         tracking.addWidget(self.tracking_selector)
-        tracking_button = QPushButton("Load selected saved session")
+        tracking_button = QPushButton("Preview tracking / Save image...")
         tracking_button.clicked.connect(self.load_tracking_preview)
         tracking.addWidget(tracking_button)
         self.tracking_view = QVBoxLayout()
@@ -92,7 +84,7 @@ class InfusionGroupWindow(QWidget):
         self.shared_spins = {}
         self.period_spins = {}
         review = QPushButton("Review AP removal before analysis")
-        review.clicked.connect(lambda: self.tabs.setCurrentIndex(list(self.pages).index("ap_traces")))
+        review.clicked.connect(lambda: self.show_page("ap_traces"))
         datasets.addWidget(review)
         self.edit_controls.append(review)
         self.run_button = QPushButton("Analyze selected recordings — Vm, LFP, movement and ramps")
@@ -104,24 +96,24 @@ class InfusionGroupWindow(QWidget):
         datasets.addWidget(reset)
         self.edit_controls.append(reset)
         self.selectors, self.individual_selectors, self.preview_layouts = {}, {}, {}
-        self.split_tabs = {"vm", "power", "ramp", "movement_results"}
+        self.split_tabs = {"vm", "power", "ramp", "movement_results", "movement_rates", "intervals"}
         self._movement_figure_choices = []
         self.trace_controls = {}
-        for key in ("vm", "power", "variability", "ramp", "traces", "ap_traces", "movement_results"):
+        for key in ("vm", "power", "variability", "ramp", "traces", "ap_traces", "movement_results", "movement_rates", "intervals"):
             layout = self.pages[key]
             if key == "movement_results":
                 self.movement_results_note = QLabel(
-                    "Select Movement for the recordings in Datasets, review all four event types "
+                    "Select Movement for the recordings in Datasets, review whisker and face events "
                     "for each recording, then click Analyze selected recordings to build the groups.")
                 self.movement_results_note.setWordWrap(True)
                 layout.addWidget(self.movement_results_note)
                 movement_run = QPushButton("Analyze selected recordings to build movement groups")
-                movement_run.clicked.connect(self.analyze)
+                movement_run.clicked.connect(lambda: self.analyze(category="movement"))
                 layout.addWidget(movement_run)
                 self.edit_controls.append(movement_run)
                 controls = QHBoxLayout()
                 layout.addLayout(controls)
-                controls.addWidget(QLabel("Minimum events per cell/mouse and PRE/POST period"))
+                controls.addWidget(QLabel("Minimum events per Vm cell / LFP trial / rate mouse and PRE/POST period"))
                 self.movement_min_events = QSpinBox()
                 self.movement_min_events.setRange(1, 1000000)
                 self.movement_min_events.setValue(self._movement_group_parameters.min_events_per_unit_period)
@@ -140,14 +132,7 @@ class InfusionGroupWindow(QWidget):
                 controls.addWidget(QLabel("Step (s)"))
                 self.add_analysis_spin(controls, "moving_step_s", .01, 86400)
                 controls.addWidget(QLabel("Minimum valid coverage"))
-                self.add_analysis_spin(controls, "min_coverage", .01, 1)
-                band = QHBoxLayout()
-                layout.addLayout(band)
-                band.addWidget(QLabel("Moving power band (Hz)"))
-                self.add_analysis_spin(band, "bin_power_low_hz", .01, 10000)
-                band.addWidget(QLabel("to"))
-                self.add_analysis_spin(band, "bin_power_high_hz", .02, 10000)
-                band.addStretch(1)
+                self.add_analysis_spin(controls, "min_coverage", .01, 1, shared=True)
                 button = QPushButton("Apply / recalculate moving summaries")
                 button.clicked.connect(lambda: self.recalculate("vm"))
                 controls.addWidget(button)
@@ -155,11 +140,23 @@ class InfusionGroupWindow(QWidget):
                 self.moving_method_label = QLabel()
                 self.moving_method_label.setWordWrap(True)
                 layout.addWidget(self.moving_method_label)
-                note = QLabel("The shared PRE period supplies the baseline for moving mean, power and firing rate; "
-                              "POST does not change these moving curves. Hann timing and LFP preprocessing are set in step 7. "
+                note = QLabel("The shared PRE period supplies the baseline for moving mean and firing rate; "
+                              "POST does not change these moving curves. Power uses recorded Vm/LFP in Power / heatmaps. "
                               "Centered windows do not cross QC exclusions.")
                 note.setWordWrap(True)
                 layout.addWidget(note)
+                self.filter_enabled = QCheckBox("LFP band-pass for voltage / SD / movement (zero phase)")
+                self.filter_enabled.setChecked(GroupParameters().lfp_filter_enabled)
+                self.filter_enabled.toggled.connect(self.invalidate)
+                self.filter_enabled.toggled.connect(self.update_method_label)
+                filter_controls = QHBoxLayout()
+                layout.addLayout(filter_controls)
+                filter_controls.addWidget(self.filter_enabled)
+                filter_controls.addWidget(QLabel("LFP low cutoff (Hz)"))
+                self.add_analysis_spin(filter_controls, "lfp_low_hz", .01, 10000)
+                filter_controls.addWidget(QLabel("High cutoff (Hz)"))
+                self.add_analysis_spin(filter_controls, "lfp_high_hz", .02, 10000)
+                self.edit_controls.append(self.filter_enabled)
             if key == "variability":
                 controls = QHBoxLayout()
                 layout.addLayout(controls)
@@ -174,7 +171,7 @@ class InfusionGroupWindow(QWidget):
                 controls.addWidget(button)
                 self.edit_controls.append(button)
                 layout.addWidget(QLabel("SD-only periods: PRE is relative to FIRST infusion onset; POST is relative to FINAL infusion end. "
-                                       "Other comparisons use the shared periods in steps 6/7 and minimum coverage set in step 6."))
+                                       "Other comparisons use the shared periods in Moving summaries / Power and minimum coverage set in Moving summaries."))
             if key == "power":
                 self.add_period_controls(layout, key)
                 spectral = QHBoxLayout()
@@ -184,19 +181,8 @@ class InfusionGroupWindow(QWidget):
                 spectral.addWidget(QLabel("Spectral step (s)"))
                 self.add_analysis_spin(spectral, "spectral_step_s", .01, 600)
                 spectral.addStretch(1)
-                self.filter_enabled = QCheckBox("Enable LFP band-pass (zero phase)")
-                self.filter_enabled.setChecked(GroupParameters().lfp_filter_enabled)
-                self.filter_enabled.toggled.connect(self.invalidate)
-                self.filter_enabled.toggled.connect(self.update_method_label)
-                filter_controls = QHBoxLayout()
-                layout.addLayout(filter_controls)
-                filter_controls.addWidget(self.filter_enabled)
-                filter_controls.addWidget(QLabel("LFP low cutoff (Hz)"))
-                self.add_analysis_spin(filter_controls, "lfp_low_hz", .01, 10000)
-                filter_controls.addWidget(QLabel("High cutoff (Hz)"))
-                self.add_analysis_spin(filter_controls, "lfp_high_hz", .02, 10000)
-                self.edit_controls.append(self.filter_enabled)
                 for prefix, label in (("vm_frequency", "Vm frequency range"), ("lfp_frequency", "LFP frequency range"),
+                                      ("bin_power", "Unsmoothed power time-course band"),
                                       ("comparison_power", "Shared PRE / POST power band")):
                     controls = QHBoxLayout()
                     layout.addLayout(controls)
@@ -210,31 +196,69 @@ class InfusionGroupWindow(QWidget):
                 self.method_label = QLabel()
                 self.method_label.setWordWrap(True)
                 layout.addWidget(self.method_label)
+                power_note = QLabel("Group PSD: mean ± SEM across Vm cells or LFP mice (first trial per treatment/dose). "
+                                    "Individual: PRE/POST power, averaged PSD, heatmaps, time courses, and linked follow-up power.")
+                power_note.setWordWrap(True)
+                layout.addWidget(power_note)
                 self.add_heatmap_controls(layout)
             if key == "ramp":
-                self.ramp_require_three = QCheckBox("Require all three accepted ramp sweeps per side")
-                self.ramp_require_three.setChecked(GroupParameters().ramp_require_three)
-                self.ramp_require_three.toggled.connect(self.invalidate)
-                layout.addWidget(self.ramp_require_three)
-                self.edit_controls.append(self.ramp_require_three)
+                minimum = QHBoxLayout()
+                minimum.addWidget(QLabel("Minimum accepted sweeps per side (all qualified sweeps are averaged)"))
+                self.ramp_minimum = QSpinBox()
+                self.ramp_minimum.setRange(1, 100000)
+                self.ramp_minimum.setValue(3)
+                self.ramp_minimum.valueChanged.connect(lambda: self.invalidate(categories={"intrinsic"}))
+                minimum.addWidget(self.ramp_minimum)
+                layout.addLayout(minimum)
+                self.edit_controls.append(self.ramp_minimum)
                 self.ramp_table = QTableWidget(0, 8)
-                self.ramp_table.setHorizontalHeaderLabels(["Mouse / cell", "Session", "PRE (pA)", "PRE accepted", "POST (pA)", "POST accepted", "Paired eligible", "Reason"])
+                self.ramp_table.setHorizontalHeaderLabels(["Mouse / cell", "Session / comparison", "PRE (pA)", "PRE accepted", "POST / Following (pA)", "POST / Following accepted", "Paired eligible", "Reason"])
                 self.ramp_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
                 self.ramp_table.horizontalHeader().setStretchLastSection(True)
-                self.ramp_table.setMaximumHeight(180)
                 layout.addWidget(self.ramp_table)
                 controls = QHBoxLayout()
                 self.ramp_preview_controls = controls
                 self.ramp_period, self.ramp_sweep = QComboBox(), QComboBox()
-                self.ramp_period.addItems(["PRE", "POST"])
+                self.ramp_period.addItems(["PRE", "POST", "Following"])
+                self.ramp_mouse, self.ramp_neuron = QComboBox(), QComboBox()
+                for selector, width in ((self.ramp_mouse, 8), (self.ramp_neuron, 6), (self.ramp_sweep, 20)):
+                    selector.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+                    selector.setMinimumContentsLength(width)
+                self.ramp_mouse.currentIndexChanged.connect(self.ramp_mouse_changed)
+                self.ramp_neuron.currentIndexChanged.connect(self.ramp_neuron_changed)
+                controls.addWidget(QLabel("PRE / POST / Following"))
                 controls.addWidget(self.ramp_period)
+                controls.addWidget(QLabel("Mouse ID"))
+                controls.addWidget(self.ramp_mouse)
+                controls.addWidget(QLabel("Neuron ID"))
+                controls.addWidget(self.ramp_neuron)
+                controls.addWidget(QLabel("Sweep ID"))
                 controls.addWidget(self.ramp_sweep, 1)
-                self.ramp_load = QPushButton("Load selected recording's ramp sweeps")
+                self.ramp_load = QPushButton("Load sweeps")
                 controls.addWidget(self.ramp_load)
                 self.ramp_load.clicked.connect(self.load_ramps)
                 self.ramp_period.currentIndexChanged.connect(self.ramp_period_changed)
                 self.ramp_sweep.currentIndexChanged.connect(self.draw_ramp)
-                self.edit_controls.extend([self.ramp_period, self.ramp_sweep, self.ramp_load])
+                self.edit_controls.extend([self.ramp_period, self.ramp_mouse, self.ramp_neuron, self.ramp_sweep, self.ramp_load])
+            if key in {"intervals", "movement_rates"}:
+                controls = QHBoxLayout()
+                layout.addLayout(controls)
+                controls.addWidget(QLabel("Nonoverlapping interval (s)"))
+                self.add_analysis_spin(controls, "interval_s" if key == "intervals" else "movement_interval_s", .01, 86400)
+                controls.addWidget(QLabel("Minimum valid coverage"))
+                self.add_analysis_spin(controls, "min_coverage", .01, 1, shared=True)
+                if key == "intervals":
+                    self.interval_mode = QComboBox()
+                    self.interval_mode.addItem("Absolute values", "absolute")
+                    self.interval_mode.addItem("Subtract recording PRE baseline", "delta")
+                    self.interval_mode.currentIndexChanged.connect(self.interval_display_changed)
+                    controls.addWidget(self.interval_mode)
+                    self.edit_controls.append(self.interval_mode)
+                note = QLabel("Half-open bins aligned to first measured infusion onset, including PRE and infusion. "
+                              "Rates use valid exposure; low-coverage bins are unavailable. "
+                              "The PRE/POST event minimum does not apply to these intervals.")
+                note.setWordWrap(True)
+                layout.addWidget(note)
             if key in self.split_tabs:
                 sections = QTabWidget()
                 layout.addWidget(sections, 1)
@@ -251,6 +275,8 @@ class InfusionGroupWindow(QWidget):
                     selector.currentIndexChanged.connect(
                         lambda index, tab=key, selected_level=level: self.preview(tab, selected_level))
                     section.addWidget(selector)
+                    if key == "ramp" and level == "individual":
+                        selector.hide()
                     (self.selectors if level == "group" else self.individual_selectors)[key] = selector
                     self.edit_controls.append(selector)
                     view = QVBoxLayout()
@@ -297,7 +323,7 @@ class InfusionGroupWindow(QWidget):
                 self.trace_button = QPushButton("Load / refresh traces")
                 self.trace_button.clicked.connect(self.load_trace)
                 controls.addWidget(self.trace_button)
-                layout.addWidget(QLabel("Range is relative to first infusion onset. Zooming here does not change analysis windows.\n"
+                layout.addWidget(QLabel("Time is infusion-relative when a measured onset or saved link exists; otherwise recording-relative. Zooming here does not change analysis windows.\n"
                     "Every native sample is plotted. Enter a shorter range and reload for detail. "
                     "Filtering always uses the full valid segments."))
                 self.edit_controls.extend([self.trace_all, self.trace_start, self.trace_end, self.trace_button])
@@ -352,8 +378,17 @@ class InfusionGroupWindow(QWidget):
         self.stop_button.clicked.connect(self.stop)
         self.stop_button.setEnabled(False)
         controls.addWidget(self.stop_button)
+        self.add_category_extras()
         self.update_method_label()
         self.restore_controls(self._applied_parameters, restored_display)
+        for key, layout in self.preview_layouts.items():
+            button = QPushButton("Preview / Save figure...")
+            button.clicked.connect(lambda checked=False, name=key: self.open_preview(name))
+            layout.addWidget(button)
+            self.preview_buttons[key] = button
+        self.dock_workspaces = [dockify(layout, self.settings, key, tuple(self.preview_layouts.values()))
+                                for key, layout in self.pages.items() if key not in {"intrinsic", "optopatch"}]
+        self.dock_workspaces.extend(p.workspace for p in self.saved_test_previews.values())
 
     def add_movement_result_controls(self, layout, level):
         controls = QHBoxLayout()
@@ -399,6 +434,7 @@ class InfusionGroupWindow(QWidget):
         self.preview("movement_results", "group")
 
     def refresh_movement_individual_choices(self, *_):
+        result = self.results.get("movement")
         selector = self.individual_selectors.get("movement_results")
         if selector is None:
             return
@@ -409,66 +445,75 @@ class InfusionGroupWindow(QWidget):
             if choice_level(choice) == "individual" and choice["index"] == index and choice["movement_type"] == name:
                 selector.addItem(choice["title"], choice)
         selector.blockSignals(False)
-        events = ([] if self.result is None or index is None or name is None else
-                  [event for event in self.result["records"][index]["movement"]["events"] if event["type"] == name])
+        events = ([] if result is None or index is None or name is None else
+                  [event for event in result["records"][index]["movement"]["events"] if event["type"] == name])
         self.movement_result_event_number.setRange(1 if events else 0, len(events))
         self.preview("movement_results", "individual")
 
     def movement_result_record_changed(self, *_):
+        result = self.results.get("movement")
         index = self.movement_result_record.currentData()
         self.movement_result_type.blockSignals(True)
         self.movement_result_type.clear()
-        if self.result is not None and index is not None:
-            for name, info in self.result["records"][index]["movement"]["types"].items():
+        if result is not None and index is not None:
+            for name, info in result["records"][index]["movement"]["types"].items():
                 if info["review"] == "approved":
                     self.movement_result_type.addItem(name.replace("_", " ").title(), name)
         self.movement_result_type.blockSignals(False)
         self.refresh_movement_individual_choices()
 
     def load_movement_result_event(self):
+        result = self.results.get("movement")
         index, name = self.movement_result_record.currentData(), self.movement_result_type.currentData()
-        if self.result is None or index is None or name is None or self.worker is not None:
+        if result is None or index is None or name is None or self.worker is not None:
             return
-        events = [event for event in self.result["records"][index]["movement"]["events"] if event["type"] == name]
+        events = [event for event in result["records"][index]["movement"]["events"] if event["type"] == name]
         number = self.movement_result_event_number.value()
         if not 1 <= number <= len(events):
             return
-        record = self.result["records"][index]
+        record = result["records"][index]
         row = record["metadata"]
         when = events[number-1]["ws_time_s"]
-        parameters = MovementParameters(**self.result["movement_parameters"])
-        group_parameters = GroupParameters(**self.result["parameters"])
+        parameters = MovementParameters(**result["movement_parameters"])
+        group_parameters = GroupParameters(**result["parameters"])
         def ready(detail):
             title = f"{row['mouse_id']} / {row['session_id']} | {name.replace('_', ' ')} | event {number}/{len(events)}"
             self.show_figure("movement_results", movement_detail_figure(detail, title), "individual")
             self.status.setText("Individual movement event loaded from the saved recording.")
+        self._preview_requested.add("movement_results_individual")
         self.task(lambda log, cancel: load_movement_detail(row, parameters, group_parameters, when, cancel), ready)
 
     def movement_group_criteria_changed(self, *_):
+        result = self.results.get("movement")
         self._movement_group_dirty = True
-        self.save_button.setEnabled(False)
-        if self.result is not None:
+        self.category_changed()
+        if result is not None:
             for key in ("movement_results", "movement_results_individual"):
                 self.clear_preview(key)
         self.movement_results_note.setText("Minimum changed. Apply it to refresh movement groups and exports.")
 
     def apply_movement_group_minimum(self):
+        result = self.results.get("movement")
         parameters = MovementGroupParameters(self.movement_min_events.value())
         parameters.validate()
         self._movement_group_parameters = parameters
         self.settings.save_movement_group(parameters)
         self._movement_group_dirty = False
-        if self.result is None:
+        if result is None:
             self.movement_results_note.setText("Minimum saved. Analyze selected recordings to build movement groups.")
             return
-        self.result["movement_group_parameters"] = asdict(parameters)
-        self.result["movement_groups"] = build_movement_groups(self.result["records"], parameters)
+        result["movement_group_parameters"] = asdict(parameters)
+        result["movement_groups"] = build_movement_groups(
+            [r for r in result["records"] if not r.get("linked_followup")], parameters)
+        attach_followup_movement_groups(result["movement_groups"], result["records"],
+                                        parameters.min_events_per_unit_period)
         self.populate_movement_results()
         self.save_button.setEnabled(self.worker is None and self._display_valid)
         self.status.setText(f"Movement groups recalculated with at least {parameters.min_events_per_unit_period} events per unit and period.")
 
     def populate_movement_results(self):
-        self._movement_figure_choices = [choice for choice in figure_choices(self.result)
+        result = self.results.get("movement")
+        self._movement_figure_choices = [choice for choice in figure_choices(result)
                                          if choice["tab"] == "movement_results"]
         self.movement_group_type.blockSignals(True)
         self.movement_group_type.clear()
@@ -479,7 +524,7 @@ class InfusionGroupWindow(QWidget):
         self.movement_group_type.blockSignals(False)
         self.movement_result_record.blockSignals(True)
         self.movement_result_record.clear()
-        for index, record in enumerate(self.result["records"]):
+        for index, record in enumerate(result["records"]):
             if record.get("movement"):
                 meta = record["metadata"]
                 self.movement_result_record.addItem(f"{meta['mouse_id']} / {meta['session_id']}", index)
@@ -491,7 +536,7 @@ class InfusionGroupWindow(QWidget):
             self.movement_results_note.setText(
                 f"{count} movement group figures are ready. Group and Individual have separate previews; "
                 "choose an event type, then choose a figure or individual event.")
-        elif any(row.get("include_movement") for row in self.result["selection"]):
+        elif any(row.get("include_movement") for row in result["selection"]):
             self.movement_results_note.setText("No movement groups were produced. Check the log and QC decisions.")
         else:
             self.movement_results_note.setText("Select Movement in Datasets, review its event types, and analyze again.")
@@ -591,11 +636,10 @@ class InfusionGroupWindow(QWidget):
             parameters.validate()
             self.settings.save_movement(parameters)
             self.movement_record_changed()
-            self.invalidate()
+            self.invalidate(categories={"movement"})
         except ValueError as error:
             self.movement_note.setText(str(error))
-            self.result = None
-            self.save_button.setEnabled(False)
+            self.invalidate(categories={"movement"})
 
     def refresh_movement_records(self):
         if not hasattr(self, "movement_record") or self.table.rowCount() != len(self.rows):
@@ -652,6 +696,7 @@ class InfusionGroupWindow(QWidget):
             self._movement_row_signature = review_signature(row, parameters)
             self.movement_type_changed()
             self.status.setText("Detected movement events. Inspect markers and each individual event before approval.")
+        self._preview_requested.add("movement_qc")
         self.task(lambda log, cancel: load_movement_review(row, parameters, cancel), ready)
 
     def movement_type_changed(self, *_):
@@ -687,7 +732,7 @@ class InfusionGroupWindow(QWidget):
         for source in self.rows:
             if (source["path"], source["raw_cell_id"], source["session_id"]) == (row["path"], row["raw_cell_id"], row["session_id"]):
                 source["movement_reviews"] = deepcopy(reviews)
-        self.invalidate(preserve_movement_qc=True)
+        self.invalidate(preserve_movement_qc=True, categories={"movement"})
         self.movement_note.setText(" | ".join(f"{kind.replace('_', ' ')}: {reviews.get(kind, {}).get('status', 'pending')}"
                                                for kind in MOVEMENT_TYPES))
         self.status.setText(f"{name.replace('_', ' ').title()} {status}; analyze again to update group results.")
@@ -707,6 +752,7 @@ class InfusionGroupWindow(QWidget):
             title = f"{row['mouse_id']} / {row['session_id']} | {name.replace('_', ' ')} | {when:.3f} s"
             self.show_figure("movement_detail", movement_detail_figure(detail, title))
             self.status.setText("Individual movement preview loaded on the saved WaveSurfer clock.")
+        self._preview_requested.add("movement_detail")
         self.task(lambda log, cancel: load_movement_detail(row, parameters, group_parameters, when, cancel), ready)
 
     def restore_controls(self, parameters, display):
@@ -720,7 +766,8 @@ class InfusionGroupWindow(QWidget):
                 for peer in peers:
                     peer.setValue(parameters[key])
             self.filter_enabled.setChecked(parameters["lfp_filter_enabled"])
-            self.ramp_require_three.setChecked(parameters["ramp_require_three"])
+            self.ramp_minimum.setValue(parameters["ramp_min_accepted_sweeps"])
+            self.interval_mode.setCurrentIndex(self.interval_mode.findData(display.get("interval_mode", "absolute")))
             common = display["heatmaps"]["vm"]
             self.heatmap_full.setChecked(common["full_range"])
             self.heatmap_start.setValue(common["start_s"])
@@ -824,7 +871,7 @@ class InfusionGroupWindow(QWidget):
         row["ap_removal"] = asdict(parameters)
         selector.setItemData(selector.currentIndex(), row)
         self.clear_preview("ap_traces")
-        self.invalidate()
+        self.invalidate(categories={"infusion", "movement"})
         self.ap_note.setText("AP settings changed for this recording. Apply and preview to inspect; downstream results need reanalysis.")
 
     def reset_ap(self):
@@ -849,7 +896,7 @@ class InfusionGroupWindow(QWidget):
         self.settings.save_ap(row, parameters_for_row(row))
         choice = dict(kind="trace", view="ap_removed", index=0,
                       title=f"{row['mouse_id']} / {row['raw_cell_id']} / {row['session_id']} | AP removal")
-        context = dict(parameters=asdict(self.parameters()))
+        context = dict(parameters=asdict(self.parameters()), display_settings=deepcopy(self.display_settings))
         def ready(data):
             self.show_figure("ap_traces", make_figure(context, choice, data))
             info = data["ap_removal"]
@@ -861,6 +908,7 @@ class InfusionGroupWindow(QWidget):
                                  + ("Flags: " + "; ".join(labels.get(r, r) for r in reasons) if reasons else "All detected cuts have valid boundaries and anchors."))
             self.status.setText("AP preview uses the same settings and native samples as downstream analysis.")
         self.status.setText("Loading native Vm and applying this recording's AP settings…")
+        self._preview_requested.add("ap_traces")
         self.task(lambda log, cancel: load_ap_preview(row, bounds=bounds, cancel=cancel), ready)
 
     def reset_defaults(self):
@@ -926,11 +974,20 @@ class InfusionGroupWindow(QWidget):
                 blocker = QSignalBlocker(peer)
                 peer.setValue(value)
                 del blocker
-        self.invalidate()
+        self.invalidate(categories={"infusion", "movement"})
 
     def recalculate(self, tab):
         self._return_tab = tab
-        self.analyze()
+        self.analyze(category=self.page_categories[tab])
+
+    def interval_display_changed(self, *_):
+        self.display_settings["interval_mode"] = self.interval_mode.currentData()
+        result = self.results.get("infusion")
+        if result is not None:
+            result["display_settings"] = deepcopy(self.display_settings)
+            self.preview("intervals")
+            self.preview("intervals", "individual")
+        self.remember_settings()
 
     def add_heatmap_controls(self, layout):
         time = QHBoxLayout()
@@ -994,6 +1051,7 @@ class InfusionGroupWindow(QWidget):
                 colors[key].setEnabled(enabled and not colors["auto"].isChecked())
 
     def update_heatmap_display(self, *_):
+        result = self.results.get("infusion")
         self.heatmap_control_state()
         try:
             settings = {}
@@ -1003,86 +1061,160 @@ class InfusionGroupWindow(QWidget):
                     color_min=colors["low"].value(), color_max=colors["high"].value(), scale=colors["scale"].currentData(),
                     frequency_bin_hz=colors["bin"].value())
                 config.validate(signal)
-                window = self.result["parameters"]["spectral_window_s"] if self.result is not None else self.spins["spectral_window_s"].value()
+                window = result["parameters"]["spectral_window_s"] if result is not None else self.spins["spectral_window_s"].value()
                 if config.frequency_bin_hz + 1e-9 < 1/window:
                     raise ValueError(f"Heatmap bin width must be at least the native spacing ({1/window:g} Hz)")
                 settings[signal] = asdict(config)
         except ValueError as error:
             self._display_valid = False
-            self.save_button.setEnabled(False)
+            self.category_changed()
             self.status.setText(str(error))
             return
         self._display_valid = True
-        self.display_settings = dict(heatmaps=settings)
+        self.display_settings.update(heatmaps=settings, figure_layouts=self.settings.load_figure_layouts(),
+                                     interval_mode=self.interval_mode.currentData())
         self.remember_settings()
-        if self.result is not None:
-            self.result["display_settings"] = deepcopy(self.display_settings)
+        if result is not None:
+            result["display_settings"] = deepcopy(self.display_settings)
             for level, selectors in (("group", self.selectors), ("individual", self.individual_selectors)):
                 choice = selectors["power"].currentData()
                 if choice is not None and choice["kind"] in {"heatmap", "individual"}:
                     self.preview("power", level)
-            self.save_button.setEnabled(self.worker is None and not self._movement_group_dirty)
+            self.category_changed()
             self.status.setText("Heatmap display updated; numerical results are unchanged.")
 
     def update_method_label(self, *_):
         window, step = self.spins["spectral_window_s"].value(), self.spins["spectral_step_s"].value()
         overlap = f"{100*(1-step/window):g}% overlap" if step <= window else "INVALID: step exceeds window"
-        filtering = (f"LFP edge guard: {3/self.spins['lfp_low_hz'].value():g} s per segment end; power near cutoffs is attenuated."
-                     if self.filter_enabled.isChecked() else "LFP filter disabled: SD/power use unfiltered LFP.")
+        filtering = (f"Voltage / SD / movement LFP edge guard: {3/self.spins['lfp_low_hz'].value():g} s per segment end."
+                     if self.filter_enabled.isChecked() else "Voltage / SD / movement LFP filter disabled.")
         self.moving_method_label.setText(
             f"Centered {self.spins['moving_window_s'].value():g}-second moving window / "
             f"{self.spins['moving_step_s'].value():g}-second step; "
             f"minimum valid coverage {self.spins['min_coverage'].value():.0%}. "
-            "Mean voltage, Vm firing rate (AP count / valid seconds) and "
-            f"{self.spins['bin_power_low_hz'].value():g}–{self.spins['bin_power_high_hz'].value():g} Hz power "
-            "subtract each recording's shared PRE baseline. Absolute values and baselines are exported.")
+            "Mean voltage and Vm firing rate (AP count / valid seconds) "
+            "subtract each recording's shared PRE baseline. Absolute values and baselines are exported. " + filtering)
         self.method_label.setText(
             f"Power: Hann {window:g} s / step {step:g} s; {overlap}; "
             f"nominal native frequency spacing: {1/window:g} Hz. "
-            "PRE/POST power: Vm in mV²; LFP in µV². Vm uses applied per-recording AP settings.\n"
-            "These periods and processing settings also affect other analysis steps; "
-            "the shared minimum valid coverage is set in step 6. " + filtering)
+            "Recorded Vm (APs retained) and unfiltered LFP; no moving average. "
+            f"Power time courses show one absolute {self.spins['bin_power_low_hz'].value():g}–"
+            f"{self.spins['bin_power_high_hz'].value():g} Hz value per Hann window. "
+            "PRE/POST power: Vm in mV²; LFP in µV². QC exclusions and nonfinite gaps remain excluded.\n"
+            "PRE/POST periods also affect other analysis steps; "
+            "the shared minimum valid coverage is set in Moving summaries.")
 
     def parameters(self):
         return GroupParameters(**{key: spin.value() for key, spin in self.spins.items()},
-            lfp_filter_enabled=self.filter_enabled.isChecked(), ramp_require_three=self.ramp_require_three.isChecked())
+            lfp_filter_enabled=self.filter_enabled.isChecked(), ramp_min_accepted_sweeps=self.ramp_minimum.value())
 
-    def invalidate(self, *_, preserve_movement_qc=False):
-        if self._rendering:
+    def invalidate(self, *args, preserve_movement_qc=False, categories=None):
+        if self._rendering or self._restoring:
             return
-        self.result = None
-        self.save_button.setEnabled(False)
-        self.ramp_table.setRowCount(0)
-        self.ramp_data = None
-        self.ramp_sweep.clear()
-        for key in self.selectors:
-            if key != "ap_traces":
-                self.selectors[key].clear()
-                self.clear_preview(key)
-        for key, selector in self.individual_selectors.items():
-            selector.clear()
-            self.clear_preview(key+"_individual")
-        self.moving_compare_first.clear()
-        self.moving_compare_second.clear()
-        self.clear_preview("vm_compare")
-        self._movement_figure_choices = []
+        if categories is None:
+            sender = self.sender()
+            name = next((key for key, spin in self.spins.items() if spin is sender), "")
+            if sender in getattr(self, "movement_spins", {}).values():
+                categories = {"movement"}
+            elif sender in getattr(self, "ap_spins", {}).values() or sender is getattr(self, "filter_enabled", None) or name.startswith("lfp_"):
+                categories = {"infusion", "movement"}
+            elif name == "movement_interval_s":
+                categories = {"movement"}
+            elif name and name not in {"min_coverage", "pre_start_s", "pre_end_s", "post_start_s", "post_end_s", "followup_start_s", "followup_end_s"}:
+                categories = {"infusion"}
+            elif sender is self.table and args:
+                categories = ({"intrinsic"} if args[0].column() == 2 else {"movement"} if args[0].column() == 3 else {"infusion", "movement"})
+            else:
+                categories = {"infusion", "movement", "intrinsic"}
+        for category in categories:
+            self.results.pop(category, None)
+        self._preview_requested.clear()
+        self.result = self.results.get(self.active_category())
+        self._rendering = True
+        try:
+            for key, selector in self.selectors.items():
+                if self.page_categories.get(key) in categories and key != "traces":
+                    selector.clear()
+                    self.clear_preview(key)
+            for key, selector in self.individual_selectors.items():
+                if self.page_categories.get(key) in categories and key != "ramp":
+                    selector.clear()
+                    self.clear_preview(key+"_individual")
+            if "intrinsic" in categories:
+                self.ramp_table.setRowCount(0)
+            if "infusion" in categories:
+                self.moving_compare_first.clear()
+                self.moving_compare_second.clear()
+                self.clear_preview("vm_compare")
+                self.clear_preview("traces")
+            if "movement" in categories:
+                self._movement_figure_choices = []
+                self.movement_results_note.setText("Review whisker and face QC, then run Movement-related analysis.")
+        finally:
+            self._rendering = False
         self.refresh_ap_records()
         if not preserve_movement_qc:
             self.refresh_movement_records()
-        self.movement_results_note.setText(
-            "Select Movement in Datasets, review every event type for each selected recording, "
-            "then click Analyze selected recordings to build the groups.")
-        self.status.setText("Selection/parameters changed. Analyze to refresh results.")
+        self.category_changed()
+        self.status.setText("Selection/parameters changed. Re-run the affected analysis category.")
 
     def clear_preview(self, key):
-        layout = self.preview_layouts[key]
-        while layout.count():
-            widget = layout.takeAt(0).widget()
-            if widget is not None:
-                widget.close()
-                widget.deleteLater()
+        if key in self.popups:
+            self.popups[key].invalidate()
         if key in self.figures:
             self.figures.pop(key).clear()
+
+    def figure_layout_changed(self):
+        self.display_settings["figure_layouts"] = self.settings.load_figure_layouts()
+        if self.result is not None:
+            self.result["display_settings"] = deepcopy(self.display_settings)
+
+    def open_preview(self, key):
+        if key == "pupil":
+            self.load_pupil()
+            return
+        if key == "ramp_individual" and key not in self.figures:
+            self.load_ramps()
+            return
+        if key == "traces":
+            self.load_trace()
+            return
+        if key not in self.figures:
+            loaders = {"ap_traces": self.apply_ap_preview, "movement_qc": self.load_movement_qc,
+                       "movement_detail": self.load_movement_detail}
+            if key in loaders:
+                loaders[key]()
+            else:
+                self.status.setText("Select and load or analyze a recording before previewing its figure.")
+            return
+        self._display_popup(key)
+        if not self.popups[key].validate_source():
+            return
+        self.popups[key].show()
+        self.popups[key].raise_()
+        self.popups[key].activateWindow()
+
+    def _display_popup(self, key):
+        fig = self.figures[key]
+        if key not in self.popups:
+            self.popups[key] = FigurePopup(self.settings, self.figure_layout_changed, self)
+        if hasattr(fig, "_preview_source"):
+            sources = [fig._preview_source]
+        elif key == "ap_traces":
+            sources = [self.selectors["ap_traces"].currentData()]
+        elif key in {"movement_qc", "movement_detail"}:
+            sources = [self.movement_record.currentData()]
+        else:
+            category = self.page_categories.get(key.replace("_individual", "").replace("_compare", ""))
+            result = self.results.get(category)
+            sources = [r["metadata"] for r in result["records"]] if result else []
+        sources = deepcopy([row for row in sources if row is not None])
+        def validate():
+            for row in sources:
+                check_source(row)
+        title = getattr(fig, "_preview_title", None) or (fig._suptitle.get_text().splitlines()[0]
+                 if fig._suptitle else key.replace("_", " ").title())
+        self.popups[key].set_figure(fig, getattr(fig, "_layout_family", key), title, validate)
 
     def task(self, function, completed, failed=None):
         if self.worker is not None:
@@ -1102,13 +1234,13 @@ class InfusionGroupWindow(QWidget):
         worker.start()
 
     def finished(self):
+        self._preview_requested.clear()
         worker, self.worker = self.worker, None
         for control in self.edit_controls:
             control.setEnabled(True)
         self.heatmap_control_state()
         self.stop_button.setEnabled(False)
-        self.save_button.setEnabled(self.result is not None and self._display_valid
-                                    and not self._movement_group_dirty)
+        self.category_changed()
         if worker is not None:
             worker.deleteLater()
 
@@ -1146,6 +1278,8 @@ class InfusionGroupWindow(QWidget):
             prior = next((r for r in self.rows if recording_key(r) == recording_key(row)), None)
             if row["raw_cell_id"] is not None:
                 row["ap_removal"] = deepcopy(prior["ap_removal"]) if prior and "ap_removal" in prior else asdict(self.settings.load_ap(row))
+                if prior and prior.get("ramp_reference"):
+                    row["ramp_reference"] = deepcopy(prior["ramp_reference"])
         self.rows = rows
         self.clear_tracking_preview()
         self.tracking_selector.clear()
@@ -1164,7 +1298,7 @@ class InfusionGroupWindow(QWidget):
                 self.table.setItem(index, col, item)
             values = [row["mouse_id"], row["recording_date"], row["raw_cell_id"] or "—", row["cell_type"] or "LFP only",
                 f"{row['treatment']} / {row['dose_mg_kg']} mg/kg", f"{row['vm_region'] or '—'} / {row['lfp_region']}",
-                row["ramp_pre"], row["ramp_post"], row["session_id"], "Choose one revision" if row["version_conflict"] else "", row["path"]]
+                row["ramp_pre"], row["ramp_post"], trial_fields(row)["trial_label"], "Choose one revision" if row["version_conflict"] else "", row["path"]]
             for col, value in enumerate(values, 4):
                 item = QTableWidgetItem(str(value))
                 item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
@@ -1176,6 +1310,7 @@ class InfusionGroupWindow(QWidget):
         self.status.setText(f"Loaded {len(rows)} recordings from {len(self.paths)} files. Review Vm/LFP/ramp/movement selections.")
         for preview in self.saved_test_previews.values():
             preview.set_catalog(rows)
+        self.refresh_native_previews()
 
     def clear(self):
         self.catalog_ready([])
@@ -1217,63 +1352,85 @@ class InfusionGroupWindow(QWidget):
                     return
             self.clear_tracking_preview()
             try:
-                self.tracking_preview = InfusionQC(session, self, video, embedded=True, read_only=True)
-                self.tracking_view.addWidget(self.tracking_preview)
+                self.tracking_preview = GroupTrackingPreview(session, self.settings, self, video,
+                                                            validator=lambda: check_source(row))
+                self.tracking_preview.show()
                 self.status.setText(f"Saved video/tracking preview: {row['session_id']}")
             except Exception as error:
                 self.show_error(str(error))
         self.task(load, ready)
 
-    def analyze(self):
+    def analyze(self, checked=False, category=None):
+        category = category or self.active_category()
+        if category == "qc" or self.worker is not None:
+            return
         try:
             parameters = self.parameters()
-            parameters.validate()
-            movement_parameters = self.movement_parameters()
-            movement_parameters.validate()
+            movement_parameters = self.movement_parameters() if category == "movement" else MovementParameters()
             movement_group_parameters = MovementGroupParameters(self.movement_min_events.value())
-            movement_group_parameters.validate()
-            self.update_heatmap_display()
-            if not self._display_valid:
-                raise ValueError("Correct the heatmap display controls before analysis")
+            if category == "movement":
+                movement_parameters.validate()
+                movement_group_parameters.validate()
+            if category == "infusion":
+                self.update_heatmap_display()
+                if not self._display_valid:
+                    raise ValueError("Correct the heatmap display controls before infusion analysis")
             rows = deepcopy(self.rows)
             for index, row in enumerate(rows):
                 for col, signal in enumerate(("vm", "lfp", "ramp", "movement")):
                     row["include_"+signal] = self.table.item(index, col).checkState() == Qt.Checked
-                if row["include_movement"]:
+                if category == "movement" and row["include_movement"]:
                     row["movement_reviews"] = self.settings.load_movement_reviews(row, movement_parameters)
                     signature = review_signature(row, movement_parameters)
                     pending = [name for name in MOVEMENT_TYPES if row["movement_reviews"].get(name, {}).get("signature") != signature]
                     if pending:
+                        self.show_page("movement_qc")
                         raise ValueError(f"Movement QC pending for {row['session_id']}: {', '.join(pending)}")
-            validate_selection(rows)
         except ValueError as error:
             self.show_error(str(error))
             return
-        self.invalidate()
-        self.status.setText("Analyzing saved data; no tracking or training will run.")
-        self.movement_results_note.setText("Analyzing selected recordings and building movement groups…")
+        self.invalidate(categories={category}, preserve_movement_qc=True)
+        self.status.setText("Running " + CATEGORIES[category][0] + " from saved data.")
         self.task(lambda log, cancel: analyze_datasets(rows, parameters, log, cancel, movement_parameters,
-            movement_group_parameters), self.analysis_ready)
+            movement_group_parameters, analysis_category=category), self.analysis_ready)
 
     def analysis_ready(self, result):
+        category = result.get("analysis_category", "all")
+        if category == "all":
+            for name in ("movement", "intrinsic", "infusion"):
+                self.analysis_ready(dict(deepcopy(result), analysis_category=name))
+            return
+        self.results[category] = result
+        self.tabs.setCurrentWidget(self.category_widgets[category])
         self.result = result
-        self._movement_group_dirty = False
+        if category == "movement":
+            self._movement_group_dirty = False
         self._movement_group_parameters = MovementGroupParameters(**result.get("movement_group_parameters", {}))
         self.movement_min_events.blockSignals(True)
         self.movement_min_events.setValue(self._movement_group_parameters.min_events_per_unit_period)
         self.movement_min_events.blockSignals(False)
         self.settings.save_movement_group(self._movement_group_parameters)
-        self._applied_parameters = result["parameters"]
+        current = asdict(self.parameters())
+        try:
+            GroupParameters(**current).validate()
+            self._applied_parameters = current
+        except ValueError:
+            # Persist the valid category while retaining the previous defaults for others.
+            owned = ({"ramp_min_accepted_sweeps", "ramp_require_three"} if category == "intrinsic" else
+                {"movement_interval_s", "pre_start_s", "pre_end_s", "post_start_s", "post_end_s", "followup_start_s", "followup_end_s", "min_coverage", "lfp_filter_enabled", "lfp_low_hz", "lfp_high_hz"} if category == "movement" else
+                set(current) - {"ramp_min_accepted_sweeps", "ramp_require_three", "movement_interval_s"})
+            self._applied_parameters.update({k: result["parameters"][k] for k in owned})
         self.remember_settings()
         self.result["display_settings"] = deepcopy(self.display_settings)
-        self.ramp_table.setRowCount(0)
+        if category == "intrinsic":
+            self.ramp_table.setRowCount(0)
         for record in result["records"]:
-            if "ramp" not in record:
+            if category != "intrinsic" or "ramp" not in record:
                 continue
             meta, ramp = record["metadata"], record["ramp"]
             pre, post = ramp["periods"]["pre"], ramp["periods"]["post"]
-            values = [f"{meta['mouse_id']} / {meta['raw_cell_id']}", meta["session_id"],
-                      f"{pre['mean_pA']:.3g}", f"{pre['valid_count']}/{pre['expected_count']}",
+            values = [f"{meta['mouse_id']} / {meta['raw_cell_id']}", meta["session_id"] + (" / Following" if ramp.get("ignored_pre") else ""),
+                      "Ignored" if ramp.get("ignored_pre") else f"{pre['mean_pA']:.3g}", f"{pre['valid_count']}/{pre['expected_count']}",
                       f"{post['mean_pA']:.3g}", f"{post['valid_count']}/{post['expected_count']}",
                       "Yes" if not ramp["reason"] else "No", ramp["reason"]]
             index = self.ramp_table.rowCount()
@@ -1283,26 +1440,34 @@ class InfusionGroupWindow(QWidget):
                 item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                 item.setToolTip(value)
                 self.ramp_table.setItem(index, col, item)
-        for key, selector in self.selectors.items():
-            if key != "ap_traces":
-                selector.clear()
-        for selector in self.individual_selectors.values():
-            selector.clear()
+        self._rendering = True
+        for selectors in (self.selectors, self.individual_selectors):
+            for key, selector in selectors.items():
+                if self.page_categories.get(key) == category and key != "traces":
+                    selector.clear()
         for choice in figure_choices(result):
             tab = choice["tab"]
-            if tab in {"ap_traces", "movement_results"}:
+            if tab in {"ap_traces", "movement_results", "traces"} or choice["kind"] == "ramp_trace":
                 continue
             selectors = (self.individual_selectors if tab in self.split_tabs
                          and choice_level(choice) == "individual" else self.selectors)
             selectors[tab].addItem(choice["title"], choice)
-        self.moving_compare_first.blockSignals(True)
-        self.moving_compare_first.clear()
-        for choice in figure_choices(result):
-            if choice["kind"] in {"moving", "individual_moving"}:
-                self.moving_compare_first.addItem(choice["title"], choice)
-        self.moving_compare_first.blockSignals(False)
-        self.populate_moving_second()
-        self.populate_movement_results()
+        self._rendering = False
+        if category == "infusion":
+            self.moving_compare_first.blockSignals(True)
+            self.moving_compare_first.clear()
+            for choice in figure_choices(result):
+                if choice["kind"] in {"moving", "individual_moving"}:
+                    self.moving_compare_first.addItem(choice["title"], choice)
+            self.moving_compare_first.blockSignals(False)
+            self.populate_moving_second()
+        if category == "movement":
+            self.populate_movement_results()
+        for key in self.selectors:
+            if self.page_categories.get(key) == category and key != "traces":
+                self.preview(key)
+                if key in self.individual_selectors and key != "ramp":
+                    self.preview(key, "individual")
         for record in result["records"]:
             row = record["metadata"]
             if "ap_removal" in row:
@@ -1312,22 +1477,19 @@ class InfusionGroupWindow(QWidget):
                             f"{len(result['skipped'])} skipped. Coverage, reasons and statistics are included in exports.")
         self.save_button.setEnabled(self.worker is None and self._display_valid)
         if self._return_tab is not None:
-            self.tabs.setCurrentIndex(list(self.pages).index(self._return_tab))
+            self.show_page(self._return_tab)
             self._return_tab = None
-            return
-        for key in ("movement_results", "vm", "power", "variability", "ramp", "traces"):
-            if self.selectors[key].count() or self.individual_selectors.get(key) and self.individual_selectors[key].count():
-                self.tabs.setCurrentIndex(list(self.pages).index(key))
-                break
+        self.category_changed()
 
     def populate_moving_second(self, *_):
+        result = self.results.get("infusion")
         first = self.moving_compare_first.currentData()
         second = self.moving_compare_second
         previous = second.currentData()
         second.blockSignals(True)
         second.clear()
         if first is not None:
-            for choice in figure_choices(self.result) if self.result is not None else []:
+            for choice in figure_choices(result) if result is not None else []:
                 if (choice["kind"] in {"moving", "individual_moving"} and choice != first
                         and (choice["signal"], choice["metric"]) == (first["signal"], first["metric"])):
                     second.addItem(choice["title"], choice)
@@ -1340,32 +1502,35 @@ class InfusionGroupWindow(QWidget):
         self.preview_moving_compare()
 
     def preview_moving_compare(self, *_):
+        result = self.results.get("infusion")
         first = self.moving_compare_first.currentData()
         second = self.moving_compare_second.currentData()
         self.clear_preview("vm_compare")
-        if self.result is None or first is None or second is None:
+        if result is None or first is None or second is None:
             return
         choice = dict(kind="moving_compare", first=first, second=second)
         try:
-            self.show_figure("vm_compare", make_figure(self.result, choice))
+            self.show_figure("vm_compare", make_figure(result, choice))
         except ValueError as error:
             self.status.setText(str(error))
 
     def preview(self, tab, level="group"):
+        if self._rendering:
+            return
         if tab == "ap_traces":
             self.ap_record_changed()
+            return
+        if tab == "traces" or (tab == "ramp" and level == "individual"):
             return
         key = tab+"_individual" if level == "individual" and tab in self.split_tabs else tab
         self.clear_preview(key)
         selectors = self.individual_selectors if level == "individual" and tab in self.split_tabs else self.selectors
         choice = selectors[tab].currentData()
-        if self.result is None or choice is None or (tab == "movement_results" and self._movement_group_dirty):
+        result = self.result_for_page(tab)
+        if result is None or choice is None or (tab == "movement_results" and self._movement_group_dirty):
             return
-        if tab == "ramp":
-            self.ramp_data = None
-            self.ramp_sweep.clear()
         try:
-            self.show_figure(tab, make_figure(self.result, choice), level)
+            self.show_figure(tab, make_figure(result, choice), level)
         except ValueError as error:
             self.status.setText(str(error))
 
@@ -1373,70 +1538,35 @@ class InfusionGroupWindow(QWidget):
         key = tab+"_individual" if level == "individual" and tab in self.split_tabs else tab
         self.clear_preview(key)
         self.figures[key] = fig
-        canvas = FigureCanvasQTAgg(fig)
-        self.preview_layouts[key].addWidget(NavigationToolbar2QT(canvas, self))
-        self.preview_layouts[key].addWidget(canvas)
-        canvas.draw_idle()
+        if key in self.popups or key in self._preview_requested:
+            self._display_popup(key)
+        if key in self._preview_requested:
+            self._preview_requested.discard(key)
+            self.popups[key].show()
+            self.popups[key].raise_()
 
     def load_trace(self, checked=False, tab="traces"):
         if tab == "ap_traces":
             self.apply_ap_preview()
-            return
-        choice = self.selectors[tab].currentData()
-        if self.result is None or choice is None or self.worker is not None:
-            return
-        full, start, end = self.trace_controls[tab]
-        bounds = None if full.isChecked() else (start.value(), end.value())
-        if bounds is not None and bounds[0] >= bounds[1]:
-            self.show_error("Trace start must be before trace end")
-            return
-        result = self.result
-        row = result["records"][choice["index"]]["metadata"]
-        self.status.setText("Loading and processing full finite segments at native sampling rate…")
-        def ready(data):
-            self.show_figure(tab, make_figure(result, choice, data))
-            self.status.setText("Trace preview loaded at native sampling rate; gaps retained.")
-        loader = load_ap_preview if tab == "ap_traces" else load_lfp_preview
-        self.task(lambda log, cancel: loader(row, GroupParameters(**result["parameters"]), bounds, cancel), ready)
+        else:
+            self.load_native_trace()
 
     def load_ramps(self):
-        choice = self.individual_selectors["ramp"].currentData()
-        if self.result is None or choice is None or self.worker is not None:
-            return
-        if choice["kind"] != "ramp_trace":
-            self.status.setText("Choose a recording's Ramp raw sweeps entry before loading.")
-            return
-        row = self.result["records"][choice["index"]]["metadata"]
-        def ready(data):
-            self.ramp_data = data
-            self.ramp_period_changed()
-            self.status.setText("Saved ramp sweeps loaded; reviewed thresholds retained.")
-        self.task(lambda log, cancel: load_ramp_preview(row, cancel), ready)
+        self.load_native_ramps()
 
     def ramp_period_changed(self, *_):
-        self.ramp_sweep.blockSignals(True)
-        self.ramp_sweep.clear()
-        if self.ramp_data is not None:
-            period = self.ramp_period.currentText().lower()
-            self.ramp_sweep.addItems(list(self.ramp_data[period].get("sweeps", {})))
-        self.ramp_sweep.blockSignals(False)
-        self.draw_ramp()
+        CategoryWorkflow.ramp_period_changed(self)
 
     def draw_ramp(self, *_):
-        if self.ramp_data is None or self.result is None:
-            return
-        choice = self.individual_selectors["ramp"].currentData()
-        if choice is None or choice["kind"] != "ramp_trace":
-            return
-        choice = dict(choice, period=self.ramp_period.currentText().lower(), sweep=self.ramp_sweep.currentText() or None)
-        self.show_figure("ramp", make_figure(self.result, choice, self.ramp_data), "individual")
+        self.draw_native_ramp()
 
     def save(self):
-        if self.result is None or not self._display_valid or self._movement_group_dirty:
+        if self.result is None or (self.active_category() == "infusion" and not self._display_valid) or (self.active_category() == "movement" and self._movement_group_dirty):
             return
         folder = QFileDialog.getExistingDirectory(self, "Choose group-analysis output root")
         if folder:
-            result, figures = self.result, self.save_figures.isChecked()
+            self.figure_layout_changed()
+            result, figures = deepcopy(self.result), self.save_figures.isChecked()
             self.task(lambda log, cancel: save_group_results(result, folder, figures, cancel, log),
                       lambda path: self.status.setText(f"Saved new group-analysis run: {path}"))
 
@@ -1450,9 +1580,15 @@ class InfusionGroupWindow(QWidget):
             self.stop()
             event.ignore()
             return
+        for workspace in self.dock_workspaces:
+            workspace.save_layout()
+        for popup in self.popups.values():
+            popup.close()
         for key in self.preview_layouts:
             self.clear_preview(key)
         self.clear_tracking_preview()
         for preview in self.saved_test_previews.values():
+            if preview.popup is not None:
+                preview.popup.close()
             preview.clear_data()
         event.accept()

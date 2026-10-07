@@ -8,11 +8,12 @@ import numpy as np
 
 from .infusion_dataset import get_session, load_dataset
 from .infusion_group_traces import check_source, lfp_preview
+from .infusion_group_identity import group_unit, unit_type, trial_fields, contributing_mice, lfp_group_records
 from .infusion_trimming import analysis_view
 from .video_storage import check_cancel
 
 
-MOVEMENT_TYPES = ("pupil_dilation", "pupil_constriction", "whisker", "face")
+MOVEMENT_TYPES = ("whisker", "face")
 GROUP_TRACE_HZ = 1000.
 
 
@@ -75,27 +76,6 @@ def _nominal_step(times):
     return float(np.median(steps)) if len(steps) else np.nan
 
 
-def _pupil_change_z(metrics, times, onset, nominal, reference_statistics=None):
-    px = np.asarray(metrics["pupil_px"], float)
-    closed = np.asarray(metrics["eye_closed"], bool)
-    gap = np.asarray(metrics["acquisition_gap_before"], bool)
-    valid = np.isfinite(px) & ~closed & np.asarray(metrics["in_ws_coverage"], bool)
-    change = np.r_[np.nan, np.diff(px)]
-    adjacent = valid & np.r_[False, valid[:-1]] & ~gap
-    adjacent &= np.r_[False, np.diff(times) <= 1.5*nominal]
-    change[~adjacent] = np.nan
-    reference = change[(times >= onset-60.) & (times < onset) & np.isfinite(change)]
-    z = np.full(len(times), np.nan)
-    if reference_statistics is not None:
-        mean, sd = reference_statistics
-    else:
-        mean = float(np.mean(reference)) if len(reference) >= 2 else np.nan
-        sd = float(np.std(reference, ddof=0)) if len(reference) >= 2 else np.nan
-    if sd > 0 and np.isfinite(sd):
-        z = (change - mean) / sd
-    return z
-
-
 def movement_signals(session, reference_session=None):
     """Return masked camera signals; no tracking, alignment, or DLC rerun."""
     metrics = analysis_view(session)["video_metrics"]
@@ -105,30 +85,9 @@ def movement_signals(session, reference_session=None):
     nominal = _nominal_step(times)
     if not np.isfinite(nominal) or nominal <= 0:
         raise ValueError("Cannot determine camera frame spacing")
-    if reference_session is None:
-        onset = float(session["infusions"]["measured_WS"]["onset_s"][0])
-        pupil_reference = None
-    else:
-        reference_metrics = analysis_view(reference_session)["video_metrics"]
-        reference_times = np.asarray(reference_metrics["ws_time_s"], float)
-        reference_onset = float(reference_session["infusions"]["measured_WS"]["onset_s"][0])
-        reference_nominal = _nominal_step(reference_times)
-        # Reuse the same finite, adjacent-frame change estimator as the source QC.
-        px = np.asarray(reference_metrics["pupil_px"], float)
-        closed = np.asarray(reference_metrics["eye_closed"], bool)
-        gap = np.asarray(reference_metrics["acquisition_gap_before"], bool)
-        valid = np.isfinite(px) & ~closed & np.asarray(reference_metrics["in_ws_coverage"], bool)
-        adjacent_ref = valid & np.r_[False, valid[:-1]] & ~gap
-        adjacent_ref &= np.r_[False, np.diff(reference_times) <= 1.5*reference_nominal]
-        changes = np.r_[np.nan, np.diff(px)]
-        selection = adjacent_ref & (reference_times >= reference_onset-60.) & (reference_times < reference_onset)
-        changes = changes[selection]
-        pupil_reference = (float(np.mean(changes)), float(np.std(changes, ddof=0))) if len(changes) >= 2 else (np.nan, np.nan)
-        onset = -np.inf
     eligible = np.asarray(metrics["in_ws_coverage"], bool)
     adjacent = np.r_[False, np.diff(times) <= 1.5*nominal]
-    signals = {"pupil_dilation": _pupil_change_z(metrics, times, onset, nominal, pupil_reference)}
-    signals["pupil_constriction"] = -signals["pupil_dilation"]
+    signals = {}
     for name in ("whisker", "face"):
         values = np.asarray(metrics[name+"_z"], float).copy()
         values[~adjacent | np.asarray(metrics["acquisition_gap_before"], bool)] = np.nan
@@ -269,20 +228,76 @@ def analyze_movement(session, row, parameters, group_parameters, processed, appr
                     count=len(traces), mean=np.mean(traces, axis=0),
                     # Kept per event so export can include each approved aligned epoch.
                     events=np.asarray(traces))
-        types[name] = dict(review="approved", candidate_count=len(indices), periods=periods)
+        duration = group_parameters.movement_interval_s
+        first = int(np.floor((times[0]-first_infusion)/duration))
+        last = int(np.ceil((times[-1]+nominal/2-first_infusion)/duration))
+        starts = np.arange(first, last)*duration
+        rates = [_rate(times, valid, onset_times, (start+first_infusion, start+duration+first_infusion),
+                       nominal, group_parameters.min_coverage) for start in starts]
+        bins = dict(start_s=starts, end_s=starts+duration, time_s=starts+duration/2, interval_s=duration)
+        for field in ("count", "valid_duration_s", "coverage", "rate_hz", "reason"):
+            bins[field] = [item[field] for item in rates]
+        types[name] = dict(review="approved", candidate_count=len(indices), periods=periods, bins=bins)
     return dict(types=types, events=events, approvals=approvals,
                 trace_time_s=np.arange(-round(parameters.epoch_pre_s*GROUP_TRACE_HZ),
                                        round(parameters.epoch_post_s*GROUP_TRACE_HZ)+1)/GROUP_TRACE_HZ,
                 group_trace_hz=GROUP_TRACE_HZ)
 
 
+def build_movement_bin_groups(records):
+    """Counts/exposure within each mouse, then equal mouse means per interval."""
+    from .infusion_group import mean_finite
+    grouped = defaultdict(list)
+    seen = set()
+    for record in records:
+        meta = record["metadata"]
+        identity = (meta["mouse_id"], meta["recording_date"], meta.get("source_recording_id") or meta["session_id"])
+        for name, info in record.get("movement", {}).get("types", {}).items():
+            if info.get("review") != "approved" or not info.get("bins") or (identity, name) in seen:
+                continue
+            seen.add((identity, name))
+            grouped[(name, meta["treatment"], meta["dose_mg_kg"])].append((meta, info["bins"]))
+    groups = []
+    for (name, treatment, dose), members in sorted(grouped.items()):
+        duration = members[0][1]["interval_s"]
+        observed = np.concatenate([b["start_s"] for _, b in members])
+        starts = np.arange(round(observed.min()/duration), round(observed.max()/duration)+1)*duration
+        mice = defaultdict(list)
+        for meta, bins in members:
+            if bins["interval_s"] != duration:
+                raise ValueError("Cannot group different movement intervals")
+            mice[meta["mouse_id"]].append(bins)
+        units = []
+        for mouse, repeats in sorted(mice.items()):
+            count, exposure = np.zeros(len(starts)), np.zeros(len(starts))
+            contributions = np.zeros(len(starts), int)
+            for bins in repeats:
+                positions = np.searchsorted(starts, bins["start_s"])
+                valid = np.isfinite(bins["rate_hz"])
+                count[positions[valid]] += np.asarray(bins["count"])[valid]
+                exposure[positions[valid]] += np.asarray(bins["valid_duration_s"])[valid]
+                contributions[positions[valid]] += 1
+            rate = np.divide(count, exposure, out=np.full(len(starts), np.nan), where=exposure > 0)
+            units.append(dict(mouse_id=mouse, count=count, valid_duration_s=exposure, rate_hz=rate,
+                              contributing_recordings=contributions))
+        matrix = np.array([u["rate_hz"] for u in units])
+        n, mean = np.isfinite(matrix).sum(axis=0), mean_finite(matrix)
+        ss = np.where(np.isfinite(matrix), (matrix-mean)**2, 0).sum(axis=0)
+        sem = np.sqrt(np.divide(ss, n*(n-1), out=np.full(len(starts), np.nan), where=n > 1))
+        groups.append(dict(movement_type=name, treatment=treatment, dose_mg_kg=dose, unit_type="mouse",
+            interval_s=duration, start_s=starts, end_s=starts+duration, time_s=starts+duration/2,
+            units=units, mean=mean, sem=sem, contributing_mice=n))
+    return groups
+
+
 def build_movement_groups(records, parameters=None):
-    """Pool events/exposure within biological units, then weight units equally."""
+    """Pool events within Vm cells/LFP trials and exposure within mice."""
     from .infusion_group import mean_finite, paired_statistics
     parameters = parameters or MovementGroupParameters()
     parameters.validate()
     minimum = parameters.min_events_per_unit_period
     grouped = defaultdict(list)
+    lfp_members = {id(r) for r in lfp_group_records(records)}
     for record in records:
         movement = record.get("movement")
         if not movement:
@@ -293,6 +308,8 @@ def build_movement_groups(records, parameters=None):
                 continue
             grouped[("rate", name, meta["treatment"], meta["dose_mg_kg"], "", "")].append(record)
             for signal in ("vm", "lfp"):
+                if signal == "lfp" and id(record) not in lfp_members:
+                    continue
                 if any(signal in p["traces"] for p in info["periods"].values()):
                     grouped[(signal, name, meta["treatment"], meta["dose_mg_kg"],
                              meta[signal+"_region"], meta["cell_type"] if signal == "vm" else "")].append(record)
@@ -310,8 +327,7 @@ def build_movement_groups(records, parameters=None):
         units = defaultdict(list)
         for record in members:
             meta = record["metadata"]
-            unit = ((meta["mouse_id"], meta["recording_date"], meta["raw_cell_id"])
-                    if signal == "vm" else (meta["mouse_id"],))
+            unit = group_unit(meta, signal)
             units[unit].append(record)
         summaries = []
         for unit, repeats in sorted(units.items()):
@@ -337,8 +353,11 @@ def build_movement_groups(records, parameters=None):
             summaries.append(dict(unit=list(unit), mouse_id=unit[0], recordings=len(repeats),
                                   event_counts=counts, eligible=eligible, valid_durations_s=durations,
                                   pre=pair[0], post=pair[1]))
+        if signal == "lfp":
+            for item, (_, repeats) in zip(summaries, sorted(units.items())):
+                item.update(trial_fields(repeats[0]["metadata"]))
         group = dict(signal=signal, movement_type=name, treatment=treatment, dose_mg_kg=dose,
-                     region=region, cell_type=cell_type, unit_type="cell" if signal == "vm" else "mouse",
+                     region=region, cell_type=cell_type, unit_type=unit_type(signal),
                      units=summaries, mouse_count=len({s["mouse_id"] for s in summaries}),
                      min_events_per_unit_period=minimum)
         if signal == "rate":
@@ -360,6 +379,7 @@ def build_movement_groups(records, parameters=None):
                 group[period+"_mean"] = mean
                 group[period+"_sem"] = sem
                 group[period+"_n"] = count
+                group[period+"_mice"] = contributing_mice([u["unit"] for u in summaries], np.isfinite(matrix))
         result.append(group)
     return result
 
@@ -367,6 +387,8 @@ def build_movement_groups(records, parameters=None):
 def attach_followup_movement_groups(groups, records, minimum):
     """Attach later events to existing biological units without incrementing N."""
     from .infusion_group import mean_finite, paired_statistics
+    references = {(r["metadata"]["path"], r["metadata"]["raw_cell_id"], r["metadata"]["session_id"]): r["metadata"]
+                  for r in records if not r.get("linked_followup")}
     for group in groups:
         signal, name = group["signal"], group["movement_type"]
         later_by_unit = defaultdict(list)
@@ -381,8 +403,10 @@ def attach_followup_movement_groups(groups, records, minimum):
             info = record["movement"]["types"][name]
             if info["review"] != "approved":
                 continue
-            unit = ((meta["mouse_id"], meta["recording_date"], meta["raw_cell_id"])
-                    if signal == "vm" else (meta["mouse_id"],))
+            reference = references.get((meta["path"], meta["raw_cell_id"], meta.get("baseline_reference", {}).get("session_id")))
+            if signal == "lfp" and reference is None:
+                continue
+            unit = group_unit(reference if signal == "lfp" else meta, signal)
             later_by_unit[unit].append(info["periods"]["followup"])
         if not later_by_unit:
             continue
@@ -417,6 +441,7 @@ def attach_followup_movement_groups(groups, records, minimum):
             sem = np.sqrt(np.divide(np.where(np.isfinite(matrix), (matrix-mean)**2, 0).sum(axis=0),
                                     counts*(counts-1), out=np.full(len(mean), np.nan), where=counts > 1))
             group["followup"] = dict(mean=mean, sem=sem, n=counts,
+                mouse_count=contributing_mice([u["unit"] for u in group["units"]], np.isfinite(matrix)),
                 included_events=int(sum(c for c, value in zip(later_counts, matrix) if np.isfinite(value).any())))
 
 

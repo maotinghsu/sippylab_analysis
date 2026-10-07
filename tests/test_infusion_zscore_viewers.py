@@ -79,20 +79,23 @@ def test_independent_ranges_and_comparison_band():
     assert "Nyquist" in bad["issues"][0]["reason"]
 
 
-def test_group_absolute_and_delta_power_equal_unit_weights():
+def test_group_absolute_power_equal_first_trial_weights():
     first = analyze_recording(numerical_session(), metadata(), GroupParameters())
     second, third = deepcopy(first), deepcopy(first)
+    first["metadata"]["acquisition_start"] = "2026-09-14T10:00:00"
+    second["metadata"]["acquisition_start"] = "2026-09-14T11:00:00"
+    second["metadata"].update(session_id="recording2", source_recording_id="recording2")
     third["metadata"]["mouse_id"] = "M2"
     for record, value in ((first, 2), (second, 6), (third, 10)):
         for signal in (record["signals"]["lfp"],):
             spec = signal["spectrum"]
             spec["psd"][:] = value
             spec["pre_comparison_power"], spec["post_comparison_power"] = 0., value
-            signal["moving"]["power_delta"][:] = value
+            signal["power_series"]["power"][:] = value
     group = next(g for g in build_groups([first,second,third]) if g["signal"] == "lfp")
-    np.testing.assert_allclose(group["psd"], 7)
-    np.testing.assert_allclose(group["moving"]["metrics"]["power_delta"]["mean"], 7)
-    np.testing.assert_allclose(group["comparison_power_statistics"]["mean"], [0,7])
+    np.testing.assert_allclose(group["psd"], 6)
+    np.testing.assert_allclose(group["power_series"]["mean"], 6)
+    np.testing.assert_allclose(group["comparison_power_statistics"]["mean"], [0,6])
 
 
 def test_ap_viewer_native_crop_is_full_processing_crop():
@@ -136,10 +139,10 @@ def test_settings_roundtrip_and_invalid_fallback(tmp_path):
     params = asdict(GroupParameters(interval_s=7.5, comparison_power_high_hz=6))
     display = dict(heatmaps={s: asdict(HeatmapDisplay(color_min=0, color_max=8, auto_color=False)) for s in ("vm","lfp")})
     settings.save(params, display)
-    assert settings.load() == (params, display)
-    saved = json.loads(store.value("setup_v4"))
+    assert settings.load() == (params, dict(display, figure_layouts={}, interval_mode="absolute"))
+    saved = json.loads(store.value("setup_v5"))
     saved["parameters"]["pre_start_s"] = 20
-    store.setValue("setup_v4", json.dumps(saved))
+    store.setValue("setup_v5", json.dumps(saved))
     restored, _ = settings.load()
     assert restored["pre_start_s"] == -60 and restored["interval_s"] == 7.5
     settings.reset()
@@ -155,7 +158,7 @@ def test_gui_restores_applied_parameters_and_display(app, tmp_path):
     window = InfusionGroupWindow(store)
     try:
         assert asdict(window.parameters()) == params
-        assert window.display_settings == display
+        assert window.display_settings == dict(display, figure_layouts={}, interval_mode="absolute")
         for tab in ("vm", "power"):
             assert window.period_spins[tab]["pre_start_s"].value() == -45
             assert window.period_spins[tab]["post_end_s"].value() == 80
@@ -180,16 +183,16 @@ def test_gui_native_ramp_and_ap_load(app, saved_dataset, monkeypatch):
     monkeypatch.setattr(window, "show_error", errors.append)
     try:
         window.catalog_ready(read_catalog([path]))
-        window.analyze()
-        wait_until(app, lambda: window.worker is None)
-        assert not errors and window.tabs.count() == 13
-        selector = window.individual_selectors["ramp"]
-        selector.setCurrentIndex(next(i for i in range(selector.count()) if selector.itemData(i)["kind"] == "ramp_trace"))
+        window.show_page("ramp")
+        assert not errors and window.tabs.count() == 4
+        assert window.ramp_mouse.count() == 1 and window.ramp_neuron.count() == 1
         window.load_ramps()
         wait_until(app, lambda: window.worker is None)
         assert not errors and window.ramp_sweep.count() > 0
         assert len(window.figures["ramp_individual"].axes) == 2
         window.ramp_period.setCurrentIndex(1)
+        window.load_ramps()
+        wait_until(app, lambda: window.worker is None)
         assert len(window.figures["ramp_individual"].axes) == 2
         window.load_trace(tab="ap_traces")
         wait_until(app, lambda: window.worker is None)

@@ -365,7 +365,7 @@ def ramp_rheobase(sweeps, decisions=None, dvdt_threshold=20.):
         results[key] = entry
     valid = [r["rheobase_pA"] for r in results.values() if r["accepted"]]
     return dict(mean_pA=float(np.mean(valid)) if valid else np.nan, valid_count=len(valid),
-                expected_count=3, sweeps=results,
+                expected_count=len(results), sweeps=results,
                 method="first_AP_dVdt_threshold_measured_current_no_holding_subtraction")
 
 

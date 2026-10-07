@@ -20,24 +20,24 @@ def result_with_constant_pre():
     return dict(parameters=asdict(p), selection=[], records=[record], groups=build_groups([record]), skipped=[])
 
 
-def test_vm_no_zscores_and_delta_interval_power():
+def test_vm_no_zscores_and_absolute_unsmoothed_power():
     result = result_with_constant_pre()
     vm = result["records"][0]["signals"]["vm"]
     assert "psd_zscore" not in vm["spectrum"] and "power_zscore" not in vm["moving"]
     assert vm["spectrum"]["normalization"] == "none"
     assert vm["spectrum"]["pre_comparison_reason"] == ""
     assert np.isclose(vm["spectrum"]["pre_comparison_power"], .02)
-    moving = vm["moving"]
-    np.testing.assert_allclose(moving["power"][moving["end_s"] <= -10], .02, atol=1e-10)
+    series = vm["power_series"]
+    np.testing.assert_allclose(series["power"][series["end_s"] <= -10], .02, atol=1e-10)
     choices = [c for c in figure_choices(result) if c.get("metric") == "power" and
-               (c.get("signal") == "vm" or (c["kind"] == "moving" and result["groups"][c["index"]]["signal"] == "vm"))]
+               c.get("signal") == "vm"]
     assert len(choices) == 2
     for choice in choices:
         fig = make_figure(result, choice)
         values = next(line.get_ydata() for line in fig.axes[0].lines if line.get_label().startswith(("Recording", "Group mean")))
-        curve = (result["groups"][choice["index"]]["moving"] if choice["kind"] == "moving"
-                 else result["records"][choice["index"]]["signals"]["vm"]["moving"])
-        np.testing.assert_allclose(values[curve["end_s"] <= -10], 0., atol=1e-10)
+        curve = (result["groups"][choice["index"]]["power_series"] if choice["kind"] == "power_series"
+                 else result["records"][choice["index"]]["signals"]["vm"]["power_series"])
+        np.testing.assert_allclose(values[curve["time_s"] <= -11], .02, atol=1e-10)
         assert "mV²" in fig.axes[0].get_ylabel() and "z-score" not in choice["title"]
         fig.clear()
 
@@ -86,7 +86,7 @@ def test_exports_physical_signal_units_without_zscores(tmp_path):
     assert all(r["metric"] != "power_zscore" for r in tables["moving_groups"])
     folder = save_group_results(result, tmp_path, save_figures=False)
     with h5py.File(folder/"group_results.h5") as handle:
-        assert handle.attrs["schema_version"] == "infusion_group_v8"
+        assert handle.attrs["schema_version"] == "infusion_group_v12"
         maps = _read_node(handle["heatmaps"])["recordings"]["0"]
         assert maps["vm"]["units"] == "mV²/Hz" and maps["vm"]["normalization"] == "none"
         assert maps["lfp"]["units"] == "µV²/Hz" and maps["lfp"]["normalization"] == "none"
@@ -108,7 +108,7 @@ def test_legacy_settings_migrate_both_zscore_colors(tmp_path):
     store.setValue("setup_v1",json.dumps(dict(parameters=params,display_settings=old_display)))
     settings = GroupSettings(store)
     restored, display = settings.load()
-    assert restored == dict(params, moving_window_s=7.5, moving_step_s=1.)
+    assert restored == dict(params, interval_s=5., moving_window_s=7.5, moving_step_s=1.)
     assert display["heatmaps"]["lfp"] == dict(old_display["heatmaps"]["lfp"], auto_color=True,color_min=0.,color_max=1.)
     assert display["heatmaps"]["vm"] == dict(old_display["heatmaps"]["vm"], auto_color=True,color_min=0.,color_max=1.)
     settings.save(restored,display)

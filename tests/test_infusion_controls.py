@@ -96,6 +96,9 @@ def test_short_intervals_preserve_means_and_rates_without_power():
 def test_delta_grouping_uses_recording_baselines_before_equal_unit_averages():
     first = analyze_recording(numerical_session(), metadata(), GroupParameters())
     second, third = deepcopy(first), deepcopy(first)
+    first["metadata"]["acquisition_start"] = "2026-09-14T10:00:00"
+    second["metadata"]["acquisition_start"] = "2026-09-14T11:00:00"
+    second["metadata"].update(session_id="recording2", source_recording_id="recording2")
     third["metadata"]["mouse_id"] = "M2"
     for record, value, baseline in ((first, 10, 7), (second, 100, 91), (third, 40, 20)):
         for signal in record["signals"].values():
@@ -123,8 +126,9 @@ def test_sd_windows_are_independent_and_export_their_bounds():
     changed = analyze_recording(session, metadata(), p)
     for signal in ("vm", "lfp"):
         left, right = original["signals"][signal], changed["signals"][signal]
-        for metric in ("mean", "power", "firing_rate") if signal == "vm" else ("mean", "power"):
+        for metric in ("mean", "firing_rate") if signal == "vm" else ("mean",):
             np.testing.assert_equal(left["moving"][metric+"_delta"], right["moving"][metric+"_delta"])
+        np.testing.assert_equal(left["power_series"]["power"], right["power_series"]["power"])
         np.testing.assert_equal(left["spectrum"]["psd"], right["spectrum"]["psd"])
         assert left["windows"] == right["windows"]
     assert changed["signals"]["lfp"]["sd_windows"]["post"]["sd"] > original["signals"]["lfp"]["sd_windows"]["post"]["sd"]
@@ -233,7 +237,7 @@ def test_decimal_interval_boundaries_never_duplicate_samples_or_spikes():
 def test_gui_controls_invalidation_and_display_only_redraw(app):
     window = InfusionGroupWindow()
     try:
-        result = synthetic_result()
+        result = dict(synthetic_result(), analysis_category="infusion")
         window.analysis_ready(result)
         selection = window.selectors["power"]
         selection.setCurrentIndex(next(i for i in range(selection.count()) if selection.itemData(i)["kind"] == "heatmap"))
@@ -269,14 +273,14 @@ def test_gui_apply_recalculates_and_returns_to_the_requested_tab(app, saved_data
         window.spins["moving_window_s"].setValue(2.5)
         window.recalculate("vm")
         wait_until(app, lambda: window.worker is None)
-        assert not errors and window.tabs.currentIndex() == list(window.pages).index("vm")
+        assert not errors and window.current_page() == "vm"
         assert window.result["parameters"]["moving_window_s"] == 2.5
         before = window.result["records"][0]["signals"]["vm"]["moving"]["mean_delta"].copy()
         window.spins["sd_pre_start_s"].setValue(-5)
         window.spins["sd_post_end_s"].setValue(5)
         window.recalculate("variability")
         wait_until(app, lambda: window.worker is None)
-        assert not errors and window.tabs.currentIndex() == list(window.pages).index("variability")
+        assert not errors and window.current_page() == "variability"
         assert window.result["parameters"]["pre_start_s"] == -10
         assert window.result["parameters"]["sd_pre_start_s"] == -5
         np.testing.assert_equal(before, window.result["records"][0]["signals"]["vm"]["moving"]["mean_delta"])
@@ -287,7 +291,7 @@ def test_gui_apply_recalculates_and_returns_to_the_requested_tab(app, saved_data
         assert window.period_spins["vm"]["post_end_s"].value() == 12
         window.recalculate("power")
         wait_until(app, lambda: window.worker is None)
-        assert not errors and window.tabs.currentIndex() == list(window.pages).index("power")
+        assert not errors and window.current_page() == "power"
         assert window.result["parameters"]["pre_end_s"] == -2
         assert window.result["parameters"]["post_end_s"] == 12
     finally:

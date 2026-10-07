@@ -62,31 +62,53 @@ for steps, units, QC rules, limitations, and example validation.
 Restart the GUI and choose **Infusion group analysis — saved intermediates**
 (or `python run_gui.py --infusion-group`).
 
-1. **Datasets:** add multiple saved `<MouseID>_infusion.h5` files or discover a
-   folder. Review the independent Vm/LFP/Ramp checkboxes. Duplicate saved revisions
-   start unchecked: choose one version of each recording.
-2. **Tracking / video:** choose a saved session to preview original cam0 video,
-   saved DLC points, Vm/LFP and behavior traces together. It is read-only.
-   Review AP removal and movement detection in their tabs, then click
-   **Analyze selected recordings**. Dataset selection has no numerical controls.
-3. **Moving summaries / compare (tab 7):** adjust moving window, step, power band
-   and shared minimum valid coverage (default 80%). PRE/POST periods are editable
-   here and in tab 8; the two copies stay synchronized. PRE is relative to the
-   **first infusion onset** and POST to the **final infusion end** (defaults
-   −60..0 and 0..60 seconds). Preview group/individual curves or overlay two.
-4. **Power / heatmaps (tab 8):** adjust Hann timing (default 2 s / 0.5 s), LFP
-   filtering (default 1–50 Hz), frequency ranges, shared PRE/POST periods and
-   comparison power band. Choose individual/group Vm or LFP results. Heatmaps show
-   absolute 1–10 Hz PSD with no infusion overlay; valid-unit counts remain in exports.
-   Vm groups use cells; LFP groups use mice. Treatments/doses/regions stay separate.
-5. **Pre/post SD (tab 9)** has independent period controls for spike-removed Vm
-   and filtered LFP variability. **Ramp rheobase (tab 12)** has the optional
-   three-accepted-sweeps-per-side requirement.
-6. **LFP filter traces:** choose a recording and **Load / refresh traces** for
-   synchronized before/after panels. Infusion, QC gaps and filter-edge guards have
-   separate legends; a shorter display range can be loaded without changing metrics.
-7. **Save new group-analysis run** writes numerical HDF5/CSV, selections and
-   parameters under `<output>/Infusion_Group/run_NNN`. PNG/SVG export is optional.
+Select saved HDF5s in the shared dataset panel, then use these main tabs:
+
+1. **QC:** tracking/video, AP removal, whisker/face detection and individual QC.
+2. **Movement-related analysis:** pupil dynamics, editable 5-second whisker/face
+   rates, and existing PRE/POST movement groups and event-triggered responses.
+   Pupil dynamics uses saved pixels or z-scores without pupil event approvals.
+3. **Infusion-aligned Vm/LFP analysis:** editable 5-second Vm/firing-rate intervals,
+   existing moving summaries/Compare, power/heatmaps and independent PRE/POST SD.
+   Set the LFP voltage band-pass in **Moving summaries** (default 1-50 Hz).
+4. **Intrinsic property analysis:** ramps, saved intrinsic properties, Optopatch
+   and native Vm/LFP previews. Ramp means include all accepted finite sweeps,
+   with an editable minimum of 3 per side. Following recordings compare their
+   saved POST with original PRE and remain separate from immediate POST.
+   The Individual browser selects period, mouse, neuron and one sweep. Intrinsic
+   properties also has **Preview / Save all sweeps** for a native-time overlay.
+
+Each analysis category runs and saves independently. Movement QC cannot block
+infusion or intrinsic analysis. Switching categories retains results and selections.
+Vm units are cells; each LFP infusion recording remains a separate trial, with
+one LFP region per mouse and descriptive trial means/SEM. Save this category
+writes HDF5/CSV and optional PNG/SVG under
+`<output>/Infusion_Group/<Category>/run_NNN` (schema `infusion_group_v12`).
+
+Every LFP group average uses the earliest selected infusion trial per mouse,
+treatment and dose across recording dates. Later trials remain available in
+Individual; missing first-trial data never causes a substitution. Group PRE/POST
+PSD shows mean ± SEM across Vm cells or retained LFP mice. Power / heatmaps →
+Individual offers PRE/POST 1–4 Hz power (editable band), averaged PRE/POST PSD,
+and PRE / immediate POST / later follow-up power for each linked follow-up.
+Use Preview / Save figure to export these views. New results include frequency-wise
+PSD mean/SEM/counts and an audit of the retained and excluded LFP trials.
+
+Power / heatmaps uses recorded Vm with APs retained and recorded LFP without
+additional bandpass filtering. Power time courses integrate each Hann spectral
+window independently, with no moving average or PRE subtraction. Hann timing
+remains editable (default 2 s / 0.5 s); PRE/POST comparisons average spectra in
+the selected periods. Moving summaries retains voltage and firing rate, and
+contains the LFP filter controls for voltage/SD/movement. Power CSVs preserve
+raw-input provenance, window validity, cell/trial identities and mouse counts.
+
+Use **Preview / Save figure** in each figure step to open a separate window.
+Adjust figure width/height in inches, DPI, and individual panel/colorbar positions;
+move titles and legends with the same editor. Drag step-panel headers and borders
+to rearrange and resize the application. **Panels** restores hidden sections;
+**Reset layout** restores defaults. Layouts are remembered between sessions and
+used for batch exports. Popup saves support PNG, SVG and PDF. Tracking/video opens
+its own synchronized popup with movable panels and a PNG snapshot button.
 
 Numerical group analysis needs only saved HDF5s; video preview also needs the
 matching original video. Saved v1/v2/v3/v4 infusion intermediates are supported.
@@ -94,7 +116,7 @@ For a no-syringe-pulse sweep from the same patched neuron, select its accepted
 infusion sweep as the baseline reference in pairing, or use **Link accepted
 follow-up** in Save / reopen for existing HDF5s. The group result shows PRE,
 immediate POST and an editable later follow-up period without counting another
-neuron. The previous intermediate format is separate.
+neuron or LFP trial. The previous intermediate format is separate.
 See [detailed group-analysis definitions](INFUSION_WORKFLOW.md#group-analysis-of-saved-intermediates).
 
 ## Videos-only workflow

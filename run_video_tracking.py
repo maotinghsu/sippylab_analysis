@@ -13,7 +13,7 @@ import sys
 
 # Import shared filesystem helpers without importing the analysis package/Qt.
 sys.path.insert(0, str(Path(__file__).parent / "sippylab_analysis"))
-from video_storage import cache_lock
+from video_storage import cache_lock, _io_path
 from video_dlc import dlc_config_path
 
 
@@ -49,8 +49,12 @@ def track_video(request):
 
     video = Path(request["video"]).resolve()
     destination = Path(request["destination"]).resolve()
-    destination.mkdir(parents=True, exist_ok=True)
-    if any(destination.iterdir()):
+    # DLC appends a long scorer/snapshot name before writing metadata and HDF5.
+    # Use extended drive/UNC paths at every output I/O boundary, including DLC
+    # itself; publication-only handling is too late for direct network tracking.
+    output = _io_path(destination)
+    output.mkdir(parents=True, exist_ok=True)
+    if any(output.iterdir()):
         raise ValueError(f"Tracking destination must be an empty reserved run: {destination}")
     model_path = Path(request.get("config") or config.CONFIG_PATH)
     model_text = model_path.read_text(encoding="utf-8")
@@ -64,17 +68,17 @@ def track_video(request):
     with dlc_config_path(model_path, project["project_path"]) as active_config:
         deeplabcut.analyze_videos(str(active_config), [str(video)], videotype=".avi",
                                   save_as_csv=False, shuffle=shuffle,
-                                  destfolder=str(destination))
+                                  destfolder=str(output))
         deeplabcut.filterpredictions(str(active_config), [str(video)], videotype=".avi",
                                      save_as_csv=False, shuffle=shuffle,
-                                     destfolder=str(destination))
-    filtered = list(destination.glob(video.stem + "*_filtered.h5"))
+                                     destfolder=str(output))
+    filtered = list(output.glob(video.stem + "*_filtered.h5"))
     if len(filtered) != 1:
         raise ValueError(f"Expected one filtered tracking file; found {len(filtered)}.")
-    raw = [p for p in destination.glob(video.stem + "*.h5") if p not in filtered]
+    raw = [p for p in output.glob(video.stem + "*.h5") if p not in filtered]
     if len(raw) != 1:
         raise ValueError(f"Expected one raw tracking file; found {len(raw)}.")
-    cleaned = destination / "cleaned.h5"
+    cleaned = output / "cleaned.h5"
     shutil.copy2(filtered[0], cleaned)
     clean_dlc_tracking(str(cleaned), bounds=request["bounds"])
     data = pd.read_hdf(cleaned)
@@ -103,11 +107,11 @@ def track_video(request):
                                  pupil_min_open=config.PUPIL_MIN_OPEN_POINTS,
                                  pupil_close_min_frames=config.PUPIL_CLOSE_MIN_FRAMES))
     # Keep the exact inference configuration as provenance without modifying the model.
-    (destination / "model_config.yaml").write_text(model_text, encoding="utf-8")
-    temp = destination / "complete.json.tmp"
+    (output / "model_config.yaml").write_text(model_text, encoding="utf-8")
+    temp = output / "complete.json.tmp"
     temp.write_text(json.dumps(metadata, indent=2, allow_nan=False), encoding="utf-8")
-    os.replace(temp, destination / "complete.json")
-    print(f"Tracking complete: {cleaned}", flush=True)
+    os.replace(temp, output / "complete.json")
+    print(f"Tracking complete: {destination / cleaned.name}", flush=True)
 
 
 if __name__ == "__main__":

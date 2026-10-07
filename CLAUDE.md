@@ -3,6 +3,170 @@
 Context and hard-won lessons for working on this package. Read this before
 touching the ingestion / behavior-alignment / DLC kinematics flow.
 
+## First-trial LFP groups and PSD uncertainty (2026-10-06)
+
+The latest user rule supersedes historical all-trial LFP averaging below. Every
+LFP group average uses only the earliest selected infusion trial per mouse,
+treatment and dose, across dates. Choose the cohort before metric validity or
+movement-event thresholds; never substitute a later trial for missing data.
+Order by acquisition date and saved WaveSurfer sweep start, then use unique
+filename acquisition counters when timestamps are absent. Ambiguous ordering
+requires selecting one candidate. Keep all selected recordings individually
+available. Linked follow-ups contribute only through a retained source trial.
+Vm repeats still average within cells; behavioral rates retain mouse aggregation.
+
+Group PRE/POST PSD averages eligible Hann windows within recordings, then Vm
+repeats within cells and cells equally, or retained LFP trials equally. PRE and
+POST are independently available. Frequency-wise SEM is sample SD/sqrt(N) across
+cells or mice, unavailable for N < 2; individual PSD has no SEM.
+Power / heatmaps Individual now includes PRE/POST comparison-band power (default
+1–4 Hz), averaged PRE/POST PSD, and a separate three-period power figure for each
+selected linked follow-up. Popup and batch saving share the same descriptors
+and layout presets; LFP power/PSD/colorbars use scientific e notation.
+
+New group exports use infusion_group_v12, retain first-trial selection provenance,
+and add psd_groups.csv (period/frequency mean, SEM, N, mouse count and units) plus
+lfp_trial_selection.csv. Source intermediates and old result runs are untouched.
+
+Validation: the full package suite passed **534 tests**, with six existing
+library/version warnings, in ephys_behavior_analysis using offscreen Qt/Agg.
+Compilation and package import passed. New cases cover fixed cohorts before
+analysis failure, ordering/ambiguity, all LFP summaries, independent PSD periods,
+cell-weighted SEM, excluded-source follow-ups, all six new signal/figure popup
+toolbar-save combinations, batch PNG/SVG exports and v12 HDF5/CSV provenance.
+Representative Vm/LFP group PSD and individual comparison plots were rendered
+and visually inspected. Generated verification artifacts were kept outside the
+package and removed after validation; no experimental pipeline was run.
+
+## Current infusion group categories (2026-10-06)
+
+### Recorded-signal power update
+
+The user's explicit raw-power choice supersedes all historical processed-signal
+or moving-power rules below: power/PSD/heatmaps now use recorded Vm with APs
+retained and recorded LFP without an additional bandpass. Exclusion-aware saved
+arrays, original sampling rates and gaps remain authoritative. Hann timing stays
+editable at its existing 2 s / 0.5 s defaults; no new 4-second default was selected.
+Hann tapering, per-window constant detrending and Welch-style PRE/POST spectral
+averaging remain. Individual heatmap columns and band-power time points have no
+additional temporal averaging. Absolute power uses mV² for Vm and µV² for LFP.
+
+`infusion_group_power.py` integrates each Hann PSD independently and groups the
+result on the spectral time grid, retaining cell/trial weighting and mouse counts.
+Power / heatmaps owns the time-course band (existing `bin_power_*` settings,
+default 1–10 Hz) and comparison band (default 1–4 Hz). Moving summaries retains
+voltage/rate and now owns LFP filtering for voltage/SD/movement. Those processing
+settings cannot alter power values or edge coverage. Invalid LFP voltage filtering
+reports unavailable voltage metrics while preserving valid raw power.
+
+Exports advance to `infusion_group_v11`, including `power_series` for recordings
+and groups, plus power_recordings/power_units/power_groups CSVs. Store input_signal,
+AP/filter flags, no-smoothing/no-normalization labels and missing-window reasons.
+Current moving and fixed Vm/rate outputs contain no power; the interval helper
+retains optional legacy band summaries for direct callers. Linked follow-up power
+uses recorded samples on the original infusion clock and remains absolute.
+The earlier category implementation/validation below describes its original v10 state.
+
+Validation: the final focused run passed **82 tests** for raw power, bins/AP,
+display controls and group analysis, after the broader infusion run exercised
+332 cases and identified four old assertions about moving-power navigation.
+Regression coverage checks recorded-sample periodograms against SciPy directly,
+retained spikes/QC gaps, independence from AP/filter/moving settings, unfiltered
+edge coverage, linked clocks, figure data and CSV/HDF5 provenance. Exported Vm
+and LFP power plots were visually inspected. Tests used offscreen Qt/Agg and
+synthetic inputs; generated outputs stayed outside the package and were cleaned.
+
+This section supersedes the historical flat-tab, pupil-event and strict-three-ramp
+rules below. `infusion_group_categories_gui.py` defines stable navigation IDs.
+Shared dataset selection sits above four main tabs:
+
+- **QC:** saved tracking/video, AP removal, whisker/face detection and individual QC.
+- **Movement-related analysis:** pupil dynamics, whisker/face interval rates,
+  existing PRE/POST groups and movement-triggered Vm/LFP responses.
+- **Infusion-aligned Vm/LFP analysis:** fixed-interval Vm/firing rate, existing
+  moving summaries/Compare, power/PSD/heatmaps, and independent PRE/POST SD.
+- **Intrinsic property analysis:** ramp rheobase, saved intrinsic properties,
+  Optopatch, and native Vm/LFP previews.
+
+Results, run/export actions and invalidation belong to their category. Switching
+categories preserves selections, results and layouts; movement approval cannot
+block infusion or intrinsic analysis. Shared AP/filter/period controls invalidate
+only their dependent categories. Saved intrinsic/Optopatch, pupil, ramp and native
+trace previews can load before analysis. Missing infusion timing uses an explicitly
+recording-relative clock in native previews.
+
+Pupil events were removed from group detection and approval. The dynamics popup
+uses native diameter pixels by default, optionally the saved z-score, preserving
+closures, exclusions, camera gaps and measured infusion shading. It requires no
+video file and makes no automated claim that infusion succeeded.
+
+Independent fixed intervals default to **5 s** for Vm/rate and whisker/face.
+Half-open bins span the full recording on first measured infusion onset, including
+PRE and infusion. Coverage uses the full requested duration (default 80%). Vm
+means use AP-removed samples; firing rate uses the same unique AP peaks as removal
+over finite original Vm seconds. Absolute values are the initial display; a display
+switch selects PRE-subtracted values. Both are exported. Behavioral rates divide
+reviewed counts by valid camera exposure, pool counts/exposure within mouse, then
+weight mice equally. Valid zero-event bins remain zero. The existing five-event
+minimum applies only to PRE/POST groups, never short-interval rates. Existing
+moving-window analysis and moving CSV exports remain available. Linked Vm bins
+retain the source baseline and elapsed time without adding another cell.
+
+`infusion_group_ramps.py` averages all accepted finite saved sweep rheobases,
+deduplicating saved acquisition/sweep provenance. The minimum is editable, default
+3 per side; legacy summary-only inputs retain their saved means/counts. New ramp
+`expected_count` is the actual number of stored sweeps. Saved Following links or
+explicit group-only source assignments compare original PRE against later saved
+POST labelled **Following**; later PRE is ignored. Sources must match mouse, date,
+neuron and condition. Successive Following recordings have separate comparisons.
+Assignments do not edit source datasets or continuous timing. The Individual
+browser selects PRE/POST/Following, mouse, neuron, then one sweep, including rejected
+sweeps, and preserves original thresholds.
+
+Intrinsic **Preview / Save all sweeps** overlays every saved characterization
+sweep in the selected dataset/cell, including multiple recordings. Vm/current
+remain on each sweep's native time from start; rejected sweeps are dashed and
+labelled. Existing single-sweep and F-I previews remain.
+
+Settings advance to `setup_v5`, preserving previous moving timing while assigning
+independent 5-second interval defaults. Category exports use `infusion_group_v10`
+and `Infusion_Group/<Category>/run_NNN`; completion markers use the same schema.
+They include relevant existing tables plus fixed-bin recording/unit/group tables,
+coverage, reasons, baseline provenance and ramp comparison identities. Figure
+popups disconnect toolbar/editor Matplotlib callbacks before Qt child deletion to
+prevent stale mouse events from updating a deleted QLabel. Keep generated test
+and preview artifacts outside the package and clean them after verification.
+
+Validation: the full suite passed **507 tests** in `ephys_behavior_analysis` with
+Qt offscreen and the Agg backend. A final focused run passed **25 tests** for
+categories, previews and display controls. Coverage includes half-open bins,
+exposure pooling, silent/unavailable bins, source baselines and gaps, ramp sweep
+deduplication/Following separation, pupil masking, intrinsic overlays, category
+invalidation, exports/settings and toolbar disposal. Offscreen layouts were
+rendered and inspected. No full experimental analysis or live desktop review
+was run. Generated test/preview artifacts were removed after verification.
+
+### Figure toolbar Save and reopened ramp metadata fixes (2026-10-06)
+
+Qt reparents the figure toolbar to the popup's body QWidget when inserting it
+into the layout. Toolbar Save now retains an explicit popup save callback and
+clears it on disposal. Exports still use the popup's source validation, dimensions,
+DPI and PNG/SVG/PDF controls.
+
+HDF5 reloads ramp source sizes, nanosecond timestamps and numeric sweep IDs as
+NumPy scalars. Ramp identity JSON now converts these to native scalars, retaining
+exact integer precision and the same identities before and after saving. Never
+stringify the metadata or convert timestamps to floats: that changes duplicate
+detection. The source datasets and saved rheobase measurements are unchanged.
+
+Validation: five regression cases first reproduced the reported errors. After
+the fixes, **107 tests passed** across categories, figure layouts, group analysis,
+group extensions and saved-test previews in `ephys_behavior_analysis` (offscreen
+Qt/Agg). Coverage exercises the actual toolbar Save action for PNG/SVG/PDF,
+source validation, exact PNG dimensions, disposed callbacks and HDF5 ramp
+roundtrips, including aliases, conflicting values and timestamps one nanosecond
+apart. Temporary test outputs were kept outside the package and cleaned afterward.
+
 ## What this is
 A deduplicated Python package assembled from Mao-Ting's five original scripts
 (`Individual_analysis_v2`, `Intermediate_structure`, `Intermediate_structure_v2`,
@@ -208,6 +372,59 @@ gaps, three native piezo gaps. QC screenshots are `.validation_infusion_real`.
 Validation reused explicitly selected existing cleaned DLC; no inference,
 training, source mutation or automatic human-QC approval occurred.
 
+## Infusion group trials and editable popup figures (2026-10-04)
+
+The infusion group workflow uses one **LFP trial per distinct infusion recording**,
+keyed by mouse/date/source recording (session ID fallback), including different
+recordings from the same raw neuron. Dataset rows, individual selectors, movement
+heatmap rows and CSV/HDF5 units retain trial identity and readable mouse/date/neuron/
+source labels. One LFP region per selected mouse is resolved on copied metadata:
+RSP aliases RSC, missing values inherit a unique known region, and conflicts block
+analysis. Saved intermediates are never changed. Vm and ramp grouping remains per
+mouse/date/raw cell; behavioral movement rates remain per mouse.
+
+All LFP paired metrics, PSD/heatmaps, moving summaries and movement traces use
+separate trials, equal trial means and SEM, with distinct mouse counts alongside
+trial counts. These LFP results are descriptive; do not run Wilcoxon or present
+trial SEM as across-mouse uncertainty. The movement event minimum applies per
+LFP trial/period. Linked later sweeps attach to the original infusion trial,
+including movement results, without increasing N.
+
+Figure previews are popup-only. Each applicable step has **Preview / Save figure**;
+tracking has **Preview tracking / Save image**. Drag application dock headers to
+rearrange sections and borders to resize, or use **Panels / Reset layout**. The
+figure popup edits inches, export DPI, axes/colorbar rectangles, title/caption and
+legend positions. Numeric controls or dragging the selected panel work; drag its
+lower-right corner to resize. Window resizing affects the viewport, not export
+inches. PNG/SVG/PDF preserve the edited canvas dimensions without tight cropping.
+
+Figure presets are keyed by family and structure (safe hashed HDF5 keys), stored
+under `figure_layouts_v1` in QSettings, and restored on subsequent previews. Popup
+window/editor-dock geometry and application dock arrangements use independent
+versioned keys; controls provide a layout reset. Group saves snapshot presets in
+`display_settings.json` and HDF5, and batch PNG/SVG exports apply the same presets.
+Display edits do not recalculate metrics or invalidate movement reviews. Source
+checks and invalidation prevent saving stale selections. Tracking remains a
+synchronized read-only video/trace popup with rearrangeable panels and PNG capture.
+
+New group output is `infusion_group_v9`; v1/v2/v3/v4 intermediate readers remain.
+The 13 tabs include Tracking / video at step 2: moving controls are step 7, power
+and LFP filter controls step 8, SD step 9, intrinsic/Optopatch steps 10/11, ramps
+step 12 and Vm/LFP traces step 13. Earlier dated notes below describe the previous
+UI numbering or schema where indicated. The legacy Go/NoGo LFP workflow still
+uses mice as its statistical units.
+
+Validation: the complete suite passed (473 tests, six existing warnings). After
+the final popup zoom and tracking snapshot adjustments, 64 focused GUI tests
+passed; the final 18 trial/layout/link checks also passed. Synthetic offscreen
+power, intrinsic and synchronized tracking views were visually inspected.
+Tests cover separate LFP acquisitions from one neuron, trial/mouse counts,
+follow-up association, movement thresholds, dock restoration, stale-source
+blocking, exact export dimensions and saved layout roundtrips through HDF5.
+No experimental analysis outputs were overwritten. Generated test and preview
+artifacts were removed after verification; live desktop interaction and a full
+experimental group run were not performed.
+
 ## Infusion group movement extension (2026-09-24)
 
 `infusion_group_movement.py` adds reviewed movement detection from the saved
@@ -252,8 +469,8 @@ forward/backward (zero phase) separately per finite run. Exclude 3/low_hz second
 at both edges; short runs stay NaN and coverage losses are reported. Disable the
 filter to use unfiltered LFP. Never AP-clean LFP. Raw inputs/masks/clocks remain
 unchanged; this does not alter legacy LFP paths. Pair complete recording
-means, then equally average repeats in a cell/condition for Vm or mouse/condition
-for LFP. Vm identity is mouse+acquisition date+raw ID, not raw ID alone. Separate
+means, then equally average repeats in a cell/condition for Vm. LFP recordings
+remain separate trials within each condition. Vm identity is mouse+acquisition date+raw ID, not raw ID alone. Separate
 treatment/dose/region, additionally cell type for Vm; never restrict LFP by type.
 
 Power uses native-rate periodograms in complete, editable periodic Hann windows:
@@ -303,8 +520,8 @@ Means/PSD use applied AP settings/filtering. Rate uses unique peaks detected
 before interpolation within original finite Vm runs, divided by valid seconds;
 valid silent bins are zero, insufficient/missing bins unavailable. Detector is
 the per-recording configurable dV/dt method (defaults CIN 10, others 15 mV/ms, 2 ms separation).
-Average recordings within cells/mice before metric-specific mean/SEM/N; repeated
-recordings do not inflate unit counts. Export additive HDF5 bins and
+Average Vm recordings within cells before metric-specific mean/SEM/N; LFP
+recordings remain separate descriptive trials with distinct-mouse counts. Export additive HDF5 bins and
 bins_recordings/bins_units/bins_groups CSVs with validity and coverage provenance.
 
 Updated 2026-10-01: step 6 replaces the interval results above with centered
@@ -317,7 +534,7 @@ its own selected recording PRE baseline before repeat and equal-biological-unit
 averaging. Group and Individual previews remain separate; Compare overlays any
 two distinct curves with matching signal and metric, including mixed levels.
 Batch saves `moving_recordings`, `moving_units`, `moving_groups` CSVs and HDF5
-schema `infusion_group_v8`; the legacy interval helper remains callable for old
+schema `infusion_group_v8` at that time (now v9); the legacy interval helper remains callable for old
 scripts but does not drive step 6 or its exports. General Qt settings use
 `setup_v4`, mapping an older saved `interval_s` to moving width when migrating.
 
@@ -373,12 +590,12 @@ frequency spacing from heatmap bin width and identify a shorter final display bi
 Remove fraction/N auxiliary panels while exporting counts.
 Individual shading uses actual DO2 ON intervals; group shading
 is proportional to the fraction of contributing units infusing, preserving
-variable pulse durations and keeping infusion-period data. Pre/post Vm and power
-figures (also SD/rheobase) show paired units, means/SEM and unadjusted two-sided paired Wilcoxon
+variable pulse durations and keeping infusion-period data. Vm and ramp
+figures show paired cells, means/SEM and unadjusted two-sided paired Wilcoxon
 (N<2 unavailable, all-zero differences p=1). No between-condition or heatmap-pixel
 tests. Figures preview in Qt with navigation; output is a NEW
 Infusion_Group/run_NNN with selection/parameters JSON, numerical group_results.h5
-(group schema v8), recordings/ramps/units/statistics/skipped/moving and movement CSVs and optional SVG/PNG. Figure folders use
+(group schema v9), recordings/ramps/units/statistics/skipped/moving and movement CSVs and optional SVG/PNG. Figure folders use
 Whole_cell/<region> or LFP/<region>. Completion is published last; cancellations
 leave incomplete runs rather than overwriting old ones. Parameter/selection edits
 invalidate displayed results, preventing stale exports.
@@ -536,6 +753,46 @@ Long DLC filenames plus `.partial` can exceed MAX_PATH even when the final name
 fits; this must work with `LongPathsEnabled=0`. Preserve ordinary paths in source
 identities and publication metadata. A failed publication can be retried from
 completed local tracking into the next numbered run without rerunning DLC.
+
+Direct tracking output also uses extended paths (2026-10-05). The MTH157 error
+after 48,009 frames was reproduced with a 262-character metadata file path:
+ordinary Windows writes failed, while extended-path writes succeeded. The worker
+passes extended output paths into DLC inference/filtering and uses them for
+cleanup, HDF5 validation, model snapshots and the final completion marker.
+Source identity and config provenance keep their ordinary paths. A failure at
+this first metadata write precedes saved predictions, so retry must rerun that
+recording in a new reserved run. The existing GUI loads the updated worker on
+**Retry failed item**; keep it open to retain the queue and completed reviews.
+Validation: 61 targeted tests passed, including synthetic inference outputs at
+240/262/310 characters, filtering/cleanup, retained failed runs, and actual
+DEEPLABCUT-environment metadata/HDF5 I/O without loading a model. The real network
+recording was not rerun.
+
+Publication/refinement follow-up (2026-10-05): MTH157 Cocaine3 exposed ordinary
+`Path.is_file()` silently returning False for long source filenames. Publication
+retained raw/cleaned HDF5 but omitted metadata/full pickles and filtered HDF5;
+the original completed `tracking_work` run still contained every file. Publication
+now enumerates/checks extended source paths and rejects missing manifest-referenced
+HDF5 files before publishing. Regression coverage includes long source paths,
+in addition to the earlier long destination-path tests.
+
+The refinement worker stages raw predictions plus matching pickle sidecars before
+project registration/extraction. If an older publication omitted them, it uses
+only its recorded `local_run`, checking the completed manifest's recording/model
+identity and matching model-config/cleaned/raw hashes. It records that source in
+the preparation manifest and never alters either tracking run or fabricates
+metadata. Existing validated labels can be reopened without requiring metadata
+for a new extraction. Genuine missing/mismatched sources fail before model/project
+changes. The fresh worker loads this recovery fix in the current GUI: **Retry
+failed item**, then **Refine tracking** in QC. Save the completed batch before
+restarting the GUI to load the publication change in its analysis process.
+
+Validation: 74 targeted tests passed, including the actual DLC readers and jump
+detector on synthetic recovered output with model lookup/image writes intercepted.
+A separate read-only check of the real Cocaine3 recording recovered and loaded all
+48,000 frames and DLC metadata into temporary workspace files; original/published
+file hashes were unchanged. No real inference, extraction, labels or training ran.
+Generated validation files were removed afterward.
 
 Durable outputs use `<Treatment>/<dose>mg_kg/YYYY-MM-DD_MouseID`, adding `_2`,
 `_3`, etc. for different source sessions with the same date/mouse. Reopening an

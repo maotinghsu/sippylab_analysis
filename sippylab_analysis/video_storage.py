@@ -278,12 +278,18 @@ def stage_recording(video, cache_root, info, log=lambda message: None, cancel=la
 def publish_tracking(local_run, output, log=lambda message: None, cancel=lambda: False):
     """Copy a completed local DLC run to durable output and verify every file."""
     local_run = Path(local_run)
-    metadata = read_json(local_run / "complete.json")
+    source_folder = _io_path(local_run)
+    metadata = read_json(source_folder / "complete.json")
     if not metadata:
         raise ValueError("The local tracking run is incomplete.")
+    for key in ("cleaned_file", "raw_file", "filtered_file"):
+        if metadata.get(key) and not (source_folder / metadata[key]).is_file():
+            raise ValueError(f"Completed tracking is missing {key}: {metadata[key]}")
     destination = reserve_run(Path(output) / "tracking")
     copied = {}
-    for source in sorted(local_run.iterdir()):
+    # Path.is_file() silently returns False for ordinary Windows paths beyond
+    # MAX_PATH. Enumerate in the extended namespace so sidecars are never skipped.
+    for source in sorted(source_folder.iterdir()):
         if source.is_file() and source.name not in ("complete.json", "published.json"):
             copied[source.name] = copy_verified(source, destination / source.name, log, cancel)
     check_cancel(cancel)

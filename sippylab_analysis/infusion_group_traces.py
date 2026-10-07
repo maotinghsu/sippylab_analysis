@@ -94,8 +94,8 @@ def lfp_preview(session, row, parameters, bounds=None, cancel=lambda: False):
     events = session["infusions"]["measured_WS"]
     starts, stops = np.asarray(events["onset_s"], float), np.asarray(events["offset_s"], float)
     onset = (float(starts[0]) if len(starts) else
-             -float(session["metadata"]["baseline_reference"]["elapsed_from_infusion_s"]))
-    result = dict(metadata=dict(row), signals={}, infusion_intervals_s=np.column_stack([starts-onset, stops-onset]))
+             -float(session.get("metadata", {}).get("baseline_reference", {}).get("elapsed_from_infusion_s", 0)))
+    result = dict(metadata=dict(row), time_label=preview_time_label(session), signals={}, infusion_intervals_s=np.column_stack([starts-onset, stops-onset]))
     duration = 0.
     for signal, field in (("vm", "vm_mV"), ("lfp", "lfp_uV")):
         if field not in ws:
@@ -128,6 +128,7 @@ def load_lfp_preview(row, parameters, bounds=None, cancel=lambda: False):
     session = get_session(dataset, row["raw_cell_id"], row["session_id"])
     preview = lfp_preview(session, row, parameters, bounds, cancel)
     check_cancel(cancel)
+    check_source(row)
     return preview
 
 
@@ -140,7 +141,7 @@ def ap_preview(session, row, bounds=None, cancel=lambda: False):
     fs = float(session["wavesurfer"]["sampling_rate_hz"])
     events = session["infusions"]["measured_WS"]
     onset = (float(events["onset_s"][0]) if len(events["onset_s"]) else
-             -float(session["metadata"]["baseline_reference"]["elapsed_from_infusion_s"]))
+             -float(session.get("metadata", {}).get("baseline_reference", {}).get("elapsed_from_infusion_s", 0)))
     raw = np.asarray(ws["vm_mV"], float)
     cleaned, info = subthreshold_vm(raw, fs, row["cell_type"], cancel,
                                    parameters=parameters_for_row(row), return_info=True)
@@ -148,7 +149,7 @@ def ap_preview(session, row, bounds=None, cancel=lambda: False):
     def panel(values, label):
         return dict(line=preview_line(values, fs, onset, bounds, cancel=cancel), gaps_s=gaps,
                     edge_intervals_s=[], label=label, units="mV")
-    return dict(signals=dict(vm=panel(raw, "Raw Vm (QC gaps retained)")), ap_removal=info,
+    return dict(time_label=preview_time_label(session), signals=dict(vm=panel(raw, "Raw Vm (QC gaps retained)")), ap_removal=info,
                 peak_time_s=info["peak_indices"]/fs-onset, peak_voltage_mV=raw[info["peak_indices"]],
                 removal_windows_s=info["merged_windows"]/fs-onset,
                 cleaned_vm=panel(cleaned, "AP-removed Vm (analysis input)"),
@@ -160,7 +161,9 @@ def load_ap_preview(row, parameters=None, bounds=None, cancel=lambda: False):
     check_cancel(cancel)
     check_source(row)
     dataset = load_dataset(row["path"])
-    return ap_preview(get_session(dataset, row["raw_cell_id"], row["session_id"]), row, bounds, cancel)
+    preview = ap_preview(get_session(dataset, row["raw_cell_id"], row["session_id"]), row, bounds, cancel)
+    check_source(row)
+    return preview
 
 
 def load_ramp_preview(row, cancel=lambda: False):
@@ -169,4 +172,11 @@ def load_ramp_preview(row, cancel=lambda: False):
     dataset = load_dataset(row["path"])
     session = get_session(dataset, row["raw_cell_id"], row["session_id"])
     check_cancel(cancel)
+    check_source(row)
     return {p: session_ramp(session, p) for p in ("pre", "post")}
+
+
+def preview_time_label(session):
+    measured = session["infusions"]["measured_WS"]["onset_s"]
+    link = session.get("metadata", {}).get("baseline_reference", {})
+    return "Seconds from first measured infusion onset" if len(measured) or "elapsed_from_infusion_s" in link else "Seconds from recording start (no infusion timing)"

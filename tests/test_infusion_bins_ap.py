@@ -74,7 +74,7 @@ def test_incomplete_ap_and_missing_neighborhood_are_auditable():
 
 
 def bins_for(values, fs=1000, onset=0., peaks=(), raw=None, **options):
-    parameters = GroupParameters(lfp_filter_enabled=False, **options)
+    parameters = GroupParameters(lfp_filter_enabled=False, **dict(dict(interval_s=10), **options))
     spectrum = spectral_series(values, fs, onset, [(onset, onset+1)], dict(pre=(0, 10), post=(10, 20)), parameters)
     return ten_second_bins(values, fs, onset, [(onset, onset+1)], spectrum, parameters, raw, peaks)
 
@@ -160,6 +160,9 @@ def test_partial_bins_long_windows_and_nyquist_failure_preserve_other_metrics():
 def test_equal_unit_weighting_and_metric_specific_missingness():
     record = analyze_recording(numerical_session(), metadata(), GroupParameters())
     second, third = deepcopy(record), deepcopy(record)
+    record["metadata"]["acquisition_start"] = "2026-09-14T10:00:00"
+    second["metadata"]["acquisition_start"] = "2026-09-14T11:00:00"
+    second["metadata"].update(session_id="recording2", source_recording_id="recording2")
     third["metadata"]["mouse_id"] = "M2"
     for item, value in zip((record, second, third), (1, 3, 10)):
         for signal in item["signals"].values():
@@ -228,7 +231,8 @@ def test_gui_bin_band_controls_and_all_metric_choices(app):
                    for i in range(window.individual_selectors["vm"].count())) == 1
         window.spins["bin_power_high_hz"].setValue(30)
         assert window.result is None and window.parameters().bin_power_high_hz == 30
-        assert "1–30 Hz" in window.moving_method_label.text()
+        assert "1–30 Hz" in window.method_label.text()
+        assert "1–30 Hz" not in window.moving_method_label.text()
     finally:
         window.close()
         window.deleteLater()

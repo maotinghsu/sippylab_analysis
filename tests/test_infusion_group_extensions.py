@@ -109,18 +109,15 @@ def test_population_sd_and_coverage():
     assert np.isnan(window_summary(np.array([1., 2., np.nan, 4.]), 1, (0, 4), .8)["sd"])
 
 
-def test_filtered_lfp_sd_and_power_use_identical_native_data():
+def test_lfp_sd_uses_filtered_data_and_power_uses_recorded_data():
     session = numerical_session()
     p = GroupParameters()
     filtered, _ = filter_lfp(session["wavesurfer"]["lfp_uV"], 1000, p)
     result = analyze_recording(session, metadata(), p)
     summary = result["signals"]["lfp"]["windows"]["pre"]
     assert summary["sd"] == pytest.approx(np.std(filtered[10000:70000], ddof=0))
-    # Forward/backward filtering squares the amplitude response (fourth power for PSD).
-    sos = butter(4, [1, 50], btype="bandpass", fs=1000, output="sos")
-    _, response = sosfreqz(sos, worN=[2, 8], fs=1000)
-    expected_power = np.sum(np.array([4.5, 2.])*abs(response)**4)
-    assert result["signals"]["lfp"]["spectrum"]["pre_power"] == pytest.approx(expected_power, rel=.001)
+    # Recorded 2/8 Hz sinusoids have powers 3²/2 and 2²/2, without filter attenuation.
+    assert result["signals"]["lfp"]["spectrum"]["pre_power"] == pytest.approx(6.5, rel=.001)
     preview = lfp_preview(session, metadata(), p, (-60, -59))
     kept = np.isfinite(preview["filtered"]["time_s"])
     index = np.rint((preview["filtered"]["time_s"][kept]+70)*1000).astype(int)
@@ -130,6 +127,9 @@ def test_filtered_lfp_sd_and_power_use_identical_native_data():
 def test_sd_repeats_are_averaged_as_metrics_not_pooled_samples():
     first = analyze_recording(numerical_session(), metadata(), GroupParameters())
     second = deepcopy(first)
+    first["metadata"]["acquisition_start"] = "2026-09-14T10:00:00"
+    second["metadata"]["acquisition_start"] = "2026-09-14T11:00:00"
+    second["metadata"].update(session_id="recording2", source_recording_id="recording2")
     third = deepcopy(first)
     third["metadata"]["mouse_id"] = "M2"
     for r, pair in zip((first, second, third), ((1, 2), (3, 8), (10, 20))):
@@ -137,10 +137,15 @@ def test_sd_repeats_are_averaged_as_metrics_not_pooled_samples():
             for period, sd in zip(("pre", "post"), pair):
                 signal["sd_windows"][period]["sd"] = sd
     for group in build_groups([first, second, third]):
-        assert group["sd_statistics"]["n"] == 2
-        np.testing.assert_equal(group["units"][0]["sd_pair"], [2, 5])
-        assert group["units"][0]["paired_recordings"]["sd"] == 2
-        assert group["sd_statistics"]["delta_mean"] == 6.5
+        if group["signal"] == "vm":
+            assert group["sd_statistics"]["n"] == 2
+            np.testing.assert_equal(group["units"][0]["sd_pair"], [2, 5])
+            assert group["units"][0]["paired_recordings"]["sd"] == 2
+            assert group["sd_statistics"]["delta_mean"] == 6.5
+        else:
+            assert group["sd_statistics"]["n"] == 2
+            np.testing.assert_equal([u["sd_pair"] for u in group["units"]], [[1, 2], [10, 20]])
+            assert group["sd_statistics"]["delta_mean"] == pytest.approx(5.5)
 
 
 def ramp_session(pre_count=2, post_count=3, pre=100., post=120.):
@@ -153,7 +158,7 @@ def ramp_session(pre_count=2, post_count=3, pre=100., post=120.):
 def ramp_record(session=None, strict=False, **meta):
     row = metadata(**meta)
     row.update(include_vm=False, include_lfp=False, include_ramp=True)
-    return analyze_recording(session or ramp_session(), row, GroupParameters(ramp_require_three=strict))
+    return analyze_recording(session or ramp_session(), row, GroupParameters(ramp_require_three=strict, ramp_min_accepted_sweeps=1))
 
 
 @pytest.mark.parametrize("pre_count,post_count,strict,eligible", [(2, 3, False, True), (1, 1, False, True),
@@ -173,7 +178,7 @@ def test_ramp_missing_period_and_continuous_failure_are_independent():
     assert "POST: Ramp not recorded" in record["ramp"]["reason"]
     assert record["ramp"]["periods"]["pre"]["mean_pA"] == 100
     full = numerical_session()
-    full.update(ramp_session())
+    full.update(ramp_session(pre_count=3))
     full["infusions"]["measured_WS"] = dict(onset_s=[], offset_s=[])
     row = metadata(include_ramp=True)
     result = analyze_recording(full, row, GroupParameters())
@@ -182,7 +187,7 @@ def test_ramp_missing_period_and_continuous_failure_are_independent():
 
 
 def test_ramp_cell_weighting_and_counting():
-    records = [ramp_record(ramp_session(pre=100, post=120)), ramp_record(ramp_session(pre=200, post=240)),
+    records = [ramp_record(ramp_session(pre=100, post=120)), ramp_record(ramp_session(pre=200, post=240), source="second"),
                ramp_record(ramp_session(pre=300, post=360), cell="2")]
     group = build_ramp_groups(records)[0]
     np.testing.assert_equal(group["units"][0]["rheobase_pair"], [150, 180])
@@ -191,12 +196,14 @@ def test_ramp_cell_weighting_and_counting():
     assert group["units"][0]["paired_recordings"]["rheobase"] == 2
 
 
-def test_filter_failure_preserves_vm_and_ramps():
+def test_filter_failure_preserves_raw_lfp_power_vm_and_ramps():
     session = numerical_session()
-    session.update(ramp_session())
+    session.update(ramp_session(pre_count=3))
     result = analyze_recording(session, metadata(include_ramp=True), GroupParameters(lfp_high_hz=600))
-    assert set(result["signals"]) == {"vm"}
-    assert result["issues"][0]["signal"] == "lfp"
+    assert set(result["signals"]) == {"vm", "lfp"}
+    assert result["issues"][0]["signal"] == "lfp_voltage"
+    assert np.isnan(result["signals"]["lfp"]["windows"]["pre"]["sd"])
+    assert result["signals"]["lfp"]["spectrum"]["pre_power"] == pytest.approx(6.5)
     assert np.isfinite(result["ramp"]["pair"]).all()
 
 
@@ -309,7 +316,7 @@ def test_gui_editable_parameters_ramp_counts_and_background_trace(app, saved_dat
         window.spins["spectral_step_s"].setValue(.5)
         window.spins["pre_start_s"].setValue(-10)
         window.spins["post_end_s"].setValue(12)
-        window.analyze()
+        window.analyze(category="intrinsic")
         wait_until(app, lambda: window.worker is None)
         assert not errors and window.ramp_table.rowCount() == 1
         assert "/3" in window.ramp_table.item(0, 3).text()
@@ -319,15 +326,15 @@ def test_gui_editable_parameters_ramp_counts_and_background_trace(app, saved_dat
         window.load_trace()
         wait_until(app, lambda: window.worker is None)
         assert not errors and len(window.figures["traces"].axes) == 2
-        window.ramp_require_three.setChecked(True)
+        window.ramp_minimum.setValue(4)
         assert window.result is None and window.ramp_table.rowCount() == 0
         # Independent ramp-only selection does not require any continuous signal.
         window.table.item(0, 0).setCheckState(Qt.Unchecked)
         window.table.item(0, 1).setCheckState(Qt.Unchecked)
-        window.analyze()
+        window.analyze(category="intrinsic")
         wait_until(app, lambda: window.worker is None)
         assert not errors and window.selectors["ramp"].count() == 1
-        assert window.individual_selectors["ramp"].count() == 1
+        assert window.ramp_mouse.count() == 1 and window.ramp_neuron.count() == 1
         assert window.selectors["power"].count() == 0
     finally:
         window.close()

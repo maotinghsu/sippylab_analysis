@@ -141,23 +141,42 @@ reader-specific fix.
 - Infusion group analysis is a separate launcher mode (`--infusion-group`). Load
   saved infusion v1/v2/v3/v4 intermediates, resolve duplicate acquisition
   revisions explicitly, and process one dataset at a time. Always consume
-  analysis_view; AP-clean Vm within contiguous finite segments using configurable
-  infusion_group_ap with per-recording settings. Never AP-clean LFP, bridge QC gaps or compress time.
-  Group LFP now defaults to editable 1–50 Hz fourth-order SOS Butterworth,
+  analysis_view. Power/PSD/heatmaps use recorded Vm with APs retained and recorded
+  LFP without additional bandpass filtering. Keep QC exclusions and nonfinite gaps.
+  Voltage/SD/movement use configurable infusion_group_ap within finite Vm runs.
+  Never AP-clean LFP, bridge QC gaps or compress time. For voltage/SD/movement,
+  group LFP defaults to editable 1–50 Hz fourth-order SOS Butterworth,
   forward/backward zero phase, separately per finite run. Mask 3/low_hz seconds
   at both run edges; short runs stay NaN. This is group-only, not legacy LFP.
   Editable PRE offsets reference first measured DO2 onset; POST offsets reference
   final measured offset (defaults -60..0 and 0..60 s, 80% requested coverage).
-  Vm units are mouse/date/raw-cell; LFP units are mice. Average repeated recordings
-  within units before group means/SEM and paired Wilcoxon. Split conditions/doses/
+  Vm units are mouse/date/raw-cell; LFP units are individual infusion recording
+  trials keyed by mouse/date/source_recording_id (session ID fallback). Keep distinct
+  acquisitions separate even for the same neuron in individual views. All LFP
+  group averages use only the earliest selected infusion trial per mouse/treatment/dose
+  across dates. Fix the cohort before metric/QC eligibility; never replace an
+  unusable first trial. Order by acquisition date/saved sweep start, falling back
+  to unique WaveSurfer filename acquisition counters; ambiguity requires selecting
+  one candidate. Linked group follow-ups must belong to a retained source trial.
+  Labels include mouse/date/raw
+  neuron ID when available/source. Resolve one LFP region per selected mouse,
+  canonicalizing RSP to RSC and filling missing values only from one known region;
+  conflicting regions block analysis without editing source files. Vm repeats
+  average within cells; retained first LFP trials receive equal weights and descriptive means/SEM across mice,
+  with trial and distinct-mouse counts and no inferential p-values. Split conditions/doses/
   regions; Vm splits cell types, LFP does not. Only complete recording-level pairs
   contribute to paired summaries. No between-condition or per-pixel tests.
   Native-rate editable Hann/step PSD defaults to 2 s/0.5 s (75% overlap), complete finite windows and constant
   detrending and absolute density retained in exports. Vm/LFP spectral ranges
-  are independently editable (default 1–10 Hz). Both signals retain absolute PSD
-  (Vm mV²/Hz, LFP µV²/Hz) and PRE/POST band power (mV²/µV²). Interval power
-  subtracts the recording PRE mean before unit averaging. No group z-scores.
-  Missing baselines prevent deltas; constant valid baselines remain usable. Heatmaps
+  have frequency-wise PRE/POST PSD means and sample-SD/sqrt(N) SEM across Vm
+  cells or retained LFP mice, with no SEM for N < 2. PRE/POST PSD eligibility is
+  independent. Individual Power supports PRE/POST comparison-band power, averaged
+  PSD without SEM, and per-linked-follow-up three-period power previews/saves.
+  The spectral ranges are independently editable (default 1–10 Hz). Both signals retain absolute PSD
+  (Vm mV²/Hz, LFP µV²/Hz) and PRE/POST band power (mV²/µV²). Power time courses
+  integrate each Hann periodogram independently, with no additional moving average,
+  interval averaging, PRE subtraction or z-scores. Missing PRE does not block valid
+  absolute power. Voltage/rate deltas still require their respective baselines. Heatmaps
   show PSD without infusion TTL overlays or legends; infusion-period data remain
   in the PSD, and coverage/counts are exported without fraction/N panels. Preview all figures,
   honor save controls, and publish new versioned results with completion last.
@@ -166,9 +185,12 @@ reader-specific fix.
   Welch-style; heatmap columns remain individual modified periodograms.
   Trace SD is ddof=0 on AP-removed Vm / processed LFP. Average complete recording
   metric pairs within units, not pooled samples; SD differs from group SEM.
-  Ramp inclusion is independent of Vm/LFP: use saved reviewed means/counts,
-  >=1 accepted sweep each side by default, optional strict 3/3 each side. No
-  threshold recalculation/step-rheobase substitution. Ramp unit is cell, grouped
+  Ramp inclusion is independent of Vm/LFP: average every accepted finite saved
+  sweep measurement, with an editable minimum of 3 per side. Deduplicate source
+  sweeps using saved provenance; legacy summary-only records use saved counts.
+  HDF5 returns NumPy metadata scalars: convert them to native scalars for JSON
+  identities, preserving exact integer timestamps and source/sweep deduplication.
+  No threshold recalculation/step-rheobase substitution. Ramp unit is cell, grouped
   like Vm; missing ramps never block other metrics, no-patch never invents ramps.
   Lazy native previews retain every Vm/LFP sample and gap/edge guard, including
   exports. Never downsample/envelope traces; disable their line-path simplification.
@@ -179,19 +201,18 @@ reader-specific fix.
   firing rate uses unique detected peaks on original finite Vm runs divided by
   valid seconds (same applied AP detector as removal). Coverage uses the full selected
   moving window. Windows crossing a signal-specific QC exclusion are unavailable.
-  Complete Hann windows within each moving window supply editable-band integrated
-  power (default 1-10 Hz); PRE/POST comparisons
-  have a separate shared editable band, default 1–4 Hz. Average repeats within cells/mice before
-  metric-specific group means/SEM/counts; missing Vm never implies zero rate.
+  Moving summaries contain voltage and firing rate only. Power / heatmaps has an
+  independent unsmoothed power time-course band (default 1–10 Hz); PRE/POST
+  comparisons have a separate shared editable band, default 1–4 Hz. Average Vm repeats within cells;
+  retain the first LFP trial per mouse/condition for metric-specific group means/SEM/counts; missing Vm never implies zero rate.
   Trace preview defaults to recorded Vm above filtered LFP with independent
   voltage axes; single-signal recordings show one panel. Before/after LFP remains
   a separate diagnostic choice. Signal selections govern metrics, not previews.
-  Voltage/power/rate moving plots show metric minus that recording's selected PRE baseline before
+  Voltage/rate moving plots show metric minus that recording's selected PRE baseline before
   averaging repeats/units; keep absolute results, baselines, differences, coverage
-  and reasons in exports. Baseline power uses the mean complete PRE-window PSD
-  integrated over the same editable band; baseline
-  rate is AP count / valid seconds. Missing baselines never imply zero differences.
-  Step 6 has Group, Individual and Compare previews. Compare overlays any two
+  and reasons in exports. Baseline rate is AP count / valid seconds.
+  Missing baselines never imply zero differences.
+  Step 7 has Group, Individual and Compare previews. Compare overlays any two
   distinct moving curves with the same signal and metric, including mixed
   group/individual pairs; group SEM remains visible. The toolbar exports the
   displayed comparison, while batch output exports standard individual/group curves.
@@ -202,22 +223,52 @@ reader-specific fix.
   to 1 Hz, cannot be finer than native spacing, and averages absolute density.
   Label native frequency spacing separately from display-bin width, including a
   shorter final display bin. Band comparison power is independent of display bins.
-  Group schema v8 includes physical units, AP settings, detections, cut indices,
+  Group schema v12 records first-trial selection provenance, PSD SEM/counts,
+  psd_groups/lfp_trial_selection CSVs, raw power inputs and unsmoothed power_series,
+  with power_recordings/power_units/power_groups CSVs. No power in current moving
+  or Vm/rate fixed-interval outputs. The interval helper retains optional legacy
+  power calculations for existing direct callers. Other fields include category, fixed intervals, ramp comparison
+  sources/timepoints, trial identity, distinct-mouse counts, saved figure
+  layouts, physical units, AP settings, detections, cut indices,
   reviewed movement events/epochs, movement-group minimum/counts, and moving-window
-  recording/unit/group results. General settings use setup_v4; migrate the old
-  interval duration to moving-window width and old z-score colors to automatic PSD
+  recording/unit/group results. General settings use setup_v5; preserve moving
+  timing and initialize independent Vm and movement intervals to 5 s when migrating.
+  Migrate old z-score colors to automatic PSD
   limits while retaining valid parameters/time/display bins. Per-recording AP
   overrides use a separate hashed source-revision identity in ap_recordings_v1.
-  Group tab order: Datasets, AP removal, Movement detection QC, Individual movement QC,
-  Movement groups, Moving summaries / compare, Power, SD, Intrinsic properties, Optopatch, Ramps, Traces.
-  Keep Datasets focused on file/recording selection and the analyze/reset actions.
-  Step 6 owns moving timing, moving power band and the shared minimum coverage;
-  step 7 owns Hann timing, LFP filter/cutoffs, spectral ranges, comparison power
-  band and heatmap display. Both steps 6 and 7 expose synchronized PRE/POST
+  Shared dataset selection sits above four main tabs: QC (tracking/video, AP
+  removal, movement detection and individual movement QC); Movement-related
+  analysis (pupil dynamics, whisker/face intervals, movement groups);
+  Infusion-aligned Vm/LFP analysis (Vm/rate intervals, moving summaries, power,
+  SD); Intrinsic property analysis (ramps, intrinsic properties, Optopatch,
+  native Vm/LFP preview). Use stable page IDs for navigation, never numeric indices.
+  Each analysis category runs, retains and exports its own results. Movement QC
+  gates only movement analysis. Invalidate only categories affected by an edit.
+  Moving summaries owns moving timing and LFP voltage/SD/movement filter controls.
+  Power owns Hann timing, spectral ranges, time-course/comparison bands and heatmap
+  display. AP and LFP filter settings must not change power/PSD values, coverage or
+  edge validity. A voltage-filter failure must preserve valid recorded-signal power.
+  Moving summaries and Power expose synchronized PRE/POST
   period controls: first-onset PRE and final-offset POST use one shared value per
-  field in GroupParameters. Step 8 owns independent SD periods; step 11 owns the
-  strict three-accepted-ramp-sweeps option. Changing any analysis control
-  invalidates stale results; Apply recalculates and returns to its step.
+  field in GroupParameters. SD owns its independent periods; Ramps owns its
+  minimum accepted sweep count. Apply recalculates and returns to the requested page.
+  Native pupil and Vm/LFP previews also work before any analysis. Without measured
+  infusion timing or a saved timing link, label native previews recording-relative.
+  Fixed Vm/rate and whisker/face intervals are independently editable, default
+  5 s, half-open and anchored to first measured infusion onset. Include PRE,
+  infusion and POST; assess coverage against the full requested bin (default 80%).
+  Vm means use AP-removed samples; rates use the same peaks as AP removal divided
+  by finite raw exposure. Valid silent bins are zero; low-coverage bins are NaN.
+  Show absolute Vm/rate by default, optionally PRE-subtracted; export both.
+  Behavioral rates pool counts/exposure within mouse before equal mouse weighting.
+  The five-event PRE/POST minimum must never suppress short-interval rates.
+  Following ramps use a saved link or explicit group-only source assignment under
+  the same mouse/date/neuron/condition. Ignore their PRE, compare original PRE
+  with saved later POST labelled Following, and keep successive timepoints separate.
+  Never change continuous alignment or source datasets for a ramp-only assignment.
+  Ramp preview selectors are PRE/POST/Following, mouse, neuron, sweep; display
+  one sweep with original thresholds and acceptance/rejection. Newly generated
+  ramp expected_count is the actual saved sweep count, not a hardcoded three.
   Intrinsic/Optopatch tabs are read-only saved-cell browsers available before
   group analysis, independent of signal inclusion and group settings. Select a
   dataset revision, raw cell, recording and sweep; deduplicate repeated sessions
@@ -240,22 +291,46 @@ reader-specific fix.
   AP edits invalidate results; the same detector feeds moving-window firing rates.
   Use full finite segments before cropping. Never AP-clean LFP.
 - Group infusion movement uses only saved aligned camera metrics and analysis_view
-  masks. Detect pupil dilation/constriction from signed diameter changes and
-  whisker/face from saved pre-infusion-reference displacement z-scores. Do not
-  bridge camera gaps, eye closures, or excluded periods. Editable threshold,
+  masks. Detect only whisker/face events from saved pre-infusion-reference
+  displacement z-scores. Pupil is a separate dynamics preview (pixels or saved
+  z-score) with measured infusion shading, closures and gaps, no event approvals
+  or automated infusion-success classification. Do not bridge camera gaps or
+  excluded periods. Editable threshold,
   quiet baseline, separation and epoch settings live in MovementParameters.
   Require per-recording/per-type QC approval tied to source revision and criteria;
   rejected types contribute no movement results. MovementGroupParameters sets a
-  separate, default five-event minimum per cell/mouse and PRE/POST period for
+  separate, default five-event minimum per Vm cell / LFP trial / rate mouse and PRE/POST period for
   rates and Vm/LFP traces; changing it never invalidates detection approvals.
-  Pool eligible events and valid camera seconds across repeated recordings within
-  biological units before averaging units equally. Count a shared camera/LFP
+  Pool Vm events within cells, LFP events within each retained first trial, and valid
+  camera seconds/events within mice for behavioral rates, then weight units equally.
+  Never pool LFP trials to meet the event minimum. Count a shared camera/LFP
   source once across cell rows, while retaining distinct Vm cells. Export per-unit eligibility
   and title each average with PRE/POST included-event totals. Infusion-period
   events remain visible/exported but do not enter PRE/POST summaries. Event-aligned
   analysis uses complete native Vm/LFP epochs, AP-removed Vm/processed LFP, and
   each event's -1..-0.5 s baseline by default; group traces use an explicit 1 kHz
-  interpolation grid. Individual QC orders available Vm, LFP, pupil, whisker, face.
+  interpolation grid. Individual movement QC orders available Vm, LFP, whisker, face.
+  Intrinsic all-sweep preview overlays every saved characterization sweep for
+  the selected dataset/cell on native time from sweep start, with Vm/current,
+  source/sweep labels and rejected sweeps dashed. Keep single-sweep and F-I views.
+- Infusion group figures use popup-only previews with explicit Preview / Save
+  buttons in every applicable step. `infusion_figure_gui` owns movable/resizable
+  dock sections and the shared figure editor; `infusion_figure_layout` applies
+  the same figure inches/DPI, axes/colorbar, title/caption and legend positions to
+  previews and PNG/SVG/PDF saves. Batch PNG/SVG exports use the same saved presets,
+  with no tight-crop resizing. Match presets by figure family and structure, never
+  by a recording title. Keep layouts in versioned QSettings keys and snapshot them
+  in group results; layout edits must not invalidate numerical results or movement QC.
+  Disconnect toolbar and popup Matplotlib callbacks before deleting Qt canvas /
+  toolbar widgets; late motion events must not access a deleted QLabel.
+  Route toolbar Save through an explicit popup callback: Qt layout insertion
+  reparents the toolbar to the body QWidget. Clear that callback on disposal.
+  Restore dock/window geometry across sessions and offer Reset layout. The tracking
+  popup stays synchronized and read-only; its movable panels remain inside the PNG
+  snapshot window. Selection/analysis/source changes disable obsolete figure saves.
+  Linked LFP follow-ups attach to their original infusion trial, including movement
+  groups and CSV identity, and never create a new trial. Intermediate v1-v4 reading,
+  Vm/ramp cell grouping, and behavioral rate mouse grouping remain supported.
 - New infusion alignment uses WS channel 3 DO3 and channel 4 measured syringe
   TTL. Preserve camera hardware spacing, native Harp piezo, and native clocks;
   store aligned WS seconds/sample positions separately. DO3 is PC-timestamped:
@@ -279,7 +354,7 @@ reader-specific fix.
   -60..0 s pre-first-DO2 values (population SD). Never fabricate a DO2 onset.
   WaveSurfer run clocks or an explicitly entered offset place the follow-up on
   elapsed infusion time. Vm/LFP remain native units; their PRE baseline comes
-  from the source. A linked sweep does not increase cell or mouse N. Save links
+  from the source. A linked sweep does not increase cell, LFP trial, or mouse N. Save links
   and complete tracking plus original cam0 path in v4, verify HDF5 readback.
   Older saved revisions can be linked and saved anew without retracking.
 - Group follow-up windows are editable, default 0..60 s from the follow-up
@@ -313,7 +388,18 @@ reader-specific fix.
   numbered run folders. Undosed Saline is explicitly 0 mg/kg.
 - Verified copies and digest reads use Windows extended drive/UNC paths so long
   DLC filenames and temporary `.partial` files work without registry changes.
+  The tracking worker must also pass extended output paths into DLC inference,
+  filtering and cleanup: direct network tracking can exceed MAX_PATH before
+  publication, at the first metadata write after inference reaches 100%.
+  Use the same paths for config snapshots and completion markers, published last.
   Keep those I/O prefixes out of saved source identities and publication paths.
+  Publication must enumerate/check source files in the extended namespace too:
+  ordinary Path.is_file() can silently omit long metadata/full/filtered filenames.
+  Refinement may recover omitted predictions/metadata only from the recorded
+  original completed run, after matching recording/model provenance and the
+  saved model config, cleaned tracking and available raw prediction hashes.
+  Stage recovered files into a new preparation run; never overwrite old runs or
+  invent metadata. Existing valid human labels remain reusable without extraction.
 - Show only face_2 on standalone QC video, matching its analyzed face trace.
   Preserve all model points in saved tracking. Baseline normalization remains
   (value - PRE-INFUSION mean) / PRE-INFUSION population standard deviation.
@@ -375,7 +461,7 @@ reader-specific fix.
   (`LFP_EXCLUDE_MICE`) are independent. Do not let either list suppress the
   other signal path. LFP trace and heatmap limits must remain separately
   GUI-editable from their Whole-cell equivalents.
-- In LFP mode, pool all eligible recordings/trials within an animal before
+- In the legacy Go/NoGo LFP workflow only, pool eligible recordings/trials within an animal before
   computing a mean or applying trial thresholds. QC stays recording-level, but
   figures, SEM, and statistics use animals. Use raw baseline-subtracted µV and
   never send LFP through AP cleaning/detection or cell-intrinsic analyses.
@@ -384,8 +470,17 @@ reader-specific fix.
 
 ## Verification
 
-There is no comprehensive committed unit-test suite. Scale verification to the
-change and prefer small synthetic tests around the touched behavior.
+Run the relevant committed tests in `tests/`; scale verification to the change
+and use synthetic data for regression coverage.
+
+Keep the package root clean after testing. Root-level `.pytest*`, `.validation*`
+and misspelled `.validaation*` items are generated test/preview artifacts, not project inputs;
+run pytest with its temporary directory and cache outside this package when
+practical, then remove generated artifacts after the checks finish. Before any
+cleanup, verify each target is untracked, stays inside the package root, and is
+not a source file or fixture. Preserve `tests/`, examples, lab data, and other
+unrelated files. Historical validation paths mentioned in the guides may no
+longer exist after cleanup.
 
 ```powershell
 python -m compileall -q sippylab_analysis run_analysis.py run_intermediate_structure.py run_gui.py

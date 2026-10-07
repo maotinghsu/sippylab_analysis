@@ -16,7 +16,7 @@ class GroupSettings:
     def load(self):
         defaults = asdict(GroupParameters())
         display = {s: asdict(HeatmapDisplay.for_signal(s)) for s in ("vm", "lfp")}
-        key = next((k for k in ("setup_v4", "setup_v3", "setup_v2", "setup_v1") if self.store.contains(k)), "setup_v4")
+        key = next((k for k in ("setup_v5", "setup_v4", "setup_v3", "setup_v2", "setup_v1") if self.store.contains(k)), "setup_v5")
         try:
             saved = json.loads(self.store.value(key, "{}"))
         except (TypeError, ValueError):
@@ -25,10 +25,13 @@ class GroupSettings:
             saved = {}
         incoming = saved.get("parameters", {})
         if isinstance(incoming, dict):
-            if key != "setup_v4" and "moving_window_s" not in incoming and "interval_s" in incoming:
+            if key not in {"setup_v4", "setup_v5"} and "moving_window_s" not in incoming and "interval_s" in incoming:
                 incoming = dict(incoming, moving_window_s=incoming["interval_s"])
                 if "moving_step_s" not in incoming and isinstance(incoming["interval_s"], (int, float)):
                     incoming["moving_step_s"] = min(1., incoming["interval_s"])
+            if key != "setup_v5":
+                incoming = dict(incoming, interval_s=5., movement_interval_s=5.,
+                                ramp_require_three=False, ramp_min_accepted_sweeps=3)
             candidate = {k: incoming.get(k, v) for k,v in defaults.items()}
             try:
                 GroupParameters(**candidate).validate()
@@ -62,13 +65,28 @@ class GroupSettings:
             except (AttributeError, TypeError, ValueError):
                 pass
             display[signal]["frequency_bin_hz"] = max(display[signal]["frequency_bin_hz"], 1/defaults["spectral_window_s"])
-        return defaults, dict(heatmaps=display)
+        mode = incoming.get("interval_mode", "absolute") if isinstance(incoming, dict) else "absolute"
+        return defaults, dict(heatmaps=display, figure_layouts=self.load_figure_layouts(),
+                              interval_mode=mode if mode in {"absolute", "delta"} else "absolute")
+
+    def load_figure_layouts(self):
+        try:
+            value = json.loads(self.store.value("figure_layouts_v1", "{}"))
+            return value if isinstance(value, dict) else {}
+        except (TypeError, ValueError):
+            return {}
+
+    def save_figure_layout(self, key, layout):
+        value = self.load_figure_layouts()
+        value[key] = layout
+        self.store.setValue("figure_layouts_v1", json.dumps(value))
+        self.store.sync()
 
     def save(self, parameters, display_settings):
         GroupParameters(**parameters).validate()
         for signal, config in display_settings["heatmaps"].items():
             HeatmapDisplay(**config).validate(signal)
-        self.store.setValue("setup_v4", json.dumps(dict(parameters=parameters, display_settings=display_settings)))
+        self.store.setValue("setup_v5", json.dumps(dict(parameters=parameters, display_settings=display_settings)))
         self.store.sync()
 
     def reset(self):
@@ -76,6 +94,7 @@ class GroupSettings:
         self.store.remove("setup_v2")
         self.store.remove("setup_v3")
         self.store.remove("setup_v4")
+        self.store.remove("setup_v5")
         self.store.remove("movement_parameters_v1")
         self.store.remove("movement_group_parameters_v1")
         self.store.sync()

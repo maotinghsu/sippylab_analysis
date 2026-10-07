@@ -1,7 +1,7 @@
 """Cell-level saved-test browsers embedded in the infusion group window."""
 from copy import deepcopy
 
-from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg, NavigationToolbar2QT
+from .infusion_figure_gui import FigurePopup, dockify
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox,
                             QPushButton, QPlainTextEdit)
@@ -20,10 +20,11 @@ class SavedCellTestPreview(QWidget):
         self.kind, self.owner = kind, owner
         self.rows, self.data, self.figure = [], None, None
         self.generation = 0
+        self.popup = None
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         note = QLabel("Browse saved cell tests before or after group analysis. Values and QC decisions are read-only. "
-                      "Use the plot toolbar to save the displayed figure.")
+                      "Use Preview / Save figure to adjust and export the figure.")
         note.setWordWrap(True)
         root.addWidget(note)
         source_controls = QHBoxLayout()
@@ -50,7 +51,6 @@ class SavedCellTestPreview(QWidget):
         root.addWidget(self.status)
         self.summary = QPlainTextEdit()
         self.summary.setReadOnly(True)
-        self.summary.setMaximumHeight(175)
         root.addWidget(self.summary)
         self.plot_layout = QVBoxLayout()
         root.addLayout(self.plot_layout, 1)
@@ -61,16 +61,48 @@ class SavedCellTestPreview(QWidget):
         self.sweep.currentIndexChanged.connect(self.draw)
         self.view.currentIndexChanged.connect(self.draw)
         self.load_button.clicked.connect(self.load)
+        self.preview_button = QPushButton("Preview / Save figure...")
+        self.preview_button.clicked.connect(self.open_figure)
+        self.plot_layout.addWidget(self.preview_button)
+        if kind == "intrinsic":
+            self.view.addItem("Overlay all saved sweeps", "overlay")
+            self.overlay_button = QPushButton("Preview / Save all sweeps...")
+            self.overlay_button.clicked.connect(self.open_overlay)
+            self.plot_layout.addWidget(self.overlay_button)
+        self.workspace = dockify(root, owner.settings, kind, (self.plot_layout,))
 
     def clear_plot(self):
-        while self.plot_layout.count():
-            widget = self.plot_layout.takeAt(0).widget()
-            if widget is not None:
-                widget.close()
-                widget.deleteLater()
+        if self.popup is not None:
+            self.popup.invalidate()
         if self.figure is not None:
             self.figure.clear()
             self.figure = None
+
+    def open_overlay(self):
+        self.view.setCurrentIndex(self.view.findData("overlay"))
+        self.draw()
+        self.open_figure()
+
+    def open_figure(self):
+        if self.figure is None or self.data is None:
+            self.status.setText("Load saved tests before opening a figure.")
+            return
+        try:
+            check_source(self.data["source"])
+        except (ValueError, OSError) as error:
+            self.clear_data()
+            self.owner.show_error(str(error))
+            return
+        if self.popup is None:
+            self.popup = FigurePopup(self.owner.settings, self.owner.figure_layout_changed, self.owner)
+        source = dict(self.data["source"])
+        title = f"{source['mouse_id']} / neuron {source['raw_cell_id']} | {self.kind} | {self.recording.currentText()} / {self.sweep.currentText()}"
+        if self.view.currentData() == "overlay":
+            title = f"{source['mouse_id']} / neuron {source['raw_cell_id']} | All saved characterization sweeps"
+        self.popup.set_figure(self.figure, self.kind+"|"+str(self.view.currentData()), title,
+                              lambda: check_source(source))
+        self.popup.show()
+        self.popup.raise_()
 
     def clear_data(self):
         self.generation += 1
@@ -180,7 +212,5 @@ class SavedCellTestPreview(QWidget):
             self.status.setText(str(error))
             self.owner.show_error(str(error))
             return
-        canvas = FigureCanvasQTAgg(self.figure)
-        self.plot_layout.addWidget(NavigationToolbar2QT(canvas, self))
-        self.plot_layout.addWidget(canvas)
-        canvas.draw_idle()
+        if self.popup is not None and self.popup.isVisible():
+            self.open_figure()

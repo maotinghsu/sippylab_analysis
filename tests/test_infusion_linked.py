@@ -86,7 +86,7 @@ def test_real_no_pulse_link_reuses_qc_baseline(acquisition, tmp_path):
     assert save_dataset(dataset, tmp_path).is_file()
 
 
-def test_followup_movement_uses_source_pupil_change_and_one_unit():
+def test_followup_movement_uses_saved_whisker_clock_and_one_unit():
     source = synthetic_session()
     later = deepcopy(source)
     later["infusions"]["measured_WS"] = dict(onset_s=np.array([]), offset_s=np.array([]))
@@ -100,7 +100,7 @@ def test_followup_movement_uses_source_pupil_change_and_one_unit():
     later_approvals = {name: dict(status="approved", signature=review_signature(later_row, criteria)) for name in MOVEMENT_TYPES}
     params = GroupParameters(lfp_filter_enabled=False, followup_end_s=60.)
     detection = detect_recording(later, criteria, source)
-    assert len(detection["onsets"]["pupil_dilation"]) > 0
+    assert len(detection["onsets"]["whisker"]) > 0
     first_movement = analyze_movement(source, row, criteria, params, {}, approvals)
     later_movement = analyze_movement(later, later_row, criteria, params, {}, later_approvals,
                                       reference_session=source)
@@ -108,7 +108,7 @@ def test_followup_movement_uses_source_pupil_change_and_one_unit():
                dict(metadata=later_row, movement=later_movement, linked_followup=True)]
     groups = build_movement_groups(records[:1], MovementGroupParameters(min_events_per_unit_period=1))
     attach_followup_movement_groups(groups, records, 1)
-    group = next(g for g in groups if g["signal"] == "rate" and g["movement_type"] == "pupil_dilation")
+    group = next(g for g in groups if g["signal"] == "rate" and g["movement_type"] == "whisker")
     assert len(group["units"]) == 1
     assert group["followup"]["included_events"] > 0
 
@@ -144,7 +144,7 @@ def test_bulk_pairing_can_choose_earlier_confirmed_same_cell(app):
         dialog.close()
 
 
-def test_group_tracking_tab_opens_saved_video_without_tracking(app, acquisition, tmp_path):
+def test_group_tracking_tab_opens_saved_video_without_tracking(app, acquisition, tmp_path, monkeypatch):
     path = save_dataset(dataset_for(aligned_session(acquisition)), tmp_path)
     window = InfusionGroupWindow()
     try:
@@ -154,6 +154,18 @@ def test_group_tracking_tab_opens_saved_video_without_tracking(app, acquisition,
         assert window.tracking_preview is not None
         assert window.tracking_preview.refine_button.isHidden()
         assert window.tracking_preview.result.tracking.shape[0] == len(acquisition["frames"])
+        preview = window.tracking_preview
+        assert preview.isWindow() and preview.isVisible()
+        assert len(preview.workspace.docks) == len(preview.plots)+1
+        preview.seek(20)
+        assert preview.frame == preview.slider.value() == 20
+        assert all(line.value() == pytest.approx(preview.times[20]) for line in preview.playheads.values())
+        image = tmp_path / "tracking_popup.png"
+        monkeypatch.setattr("sippylab_analysis.infusion_group_tracking_gui.QFileDialog.getSaveFileName",
+                            lambda *a: (str(image), "PNG (*.png)"))
+        assert preview.snapshot_button.isVisible()
+        preview.snapshot_button.click()
+        assert image.is_file()
     finally:
         window.close()
 

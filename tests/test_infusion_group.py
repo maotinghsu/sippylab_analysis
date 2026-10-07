@@ -217,16 +217,21 @@ def test_multi_pulse_post_window_uses_final_offset_and_shading():
     np.testing.assert_array_equal(result["infusion_intervals_s"], [[0, 5], [15, 20]])
 
 
-def test_group_weights_are_cells_for_vm_animals_for_lfp():
+def test_group_weights_are_cells_for_vm_and_first_trials_for_lfp():
     records = []
-    for mouse, cell, delta in [("A", "1", 2), ("A", "1", 4), ("A", "2", 10), ("B", "1", 20)]:
-        records.append(analyze_recording(numerical_session(delta=delta), metadata(mouse, cell), GroupParameters()))
+    for i, (mouse, cell, delta) in enumerate([("A", "1", 2), ("A", "1", 4), ("A", "2", 10), ("B", "1", 20)]):
+        records.append(analyze_recording(numerical_session(delta=delta), metadata(mouse, cell, source=f"{mouse}_{cell}_infusion_{i}"), GroupParameters()))
     groups = build_groups(records)
     vm = next(g for g in groups if g["signal"] == "vm")
     lfp = next(g for g in groups if g["signal"] == "lfp")
     assert len(vm["units"]) == 3 and vm["mean_statistics"]["delta_mean"] == pytest.approx(11, abs=.01)
-    assert len(lfp["units"]) == 2 and lfp["unit_type"] == "mouse"
+    assert len(lfp["units"]) == 2 and lfp["unit_type"] == "trial"
+    assert lfp["mouse_count"] == 2
+    assert all(u["recordings"] == 1 for u in lfp["units"])
+    assert lfp["power_statistics"]["test"] == "descriptive"
+    assert np.isnan(lfp["power_statistics"]["p_value"])
     assert max(lfp["contributing_units"]) == 2
+    assert max(lfp["contributing_mice"]) == 2
     # Different dates are different patched cells even when raw numbers repeat.
     records[1]["metadata"]["recording_date"] = "2026-09-15"
     assert len(next(g for g in build_groups(records) if g["signal"] == "vm")["units"]) == 4
@@ -249,7 +254,9 @@ def test_group_psd_linear_average_and_variable_infusion_shading():
 def test_condition_and_cell_type_separation_does_not_restrict_lfp():
     one = analyze_recording(numerical_session(), metadata(), GroupParameters())
     two = deepcopy(one)
-    two["metadata"]["cell_type"] = "D2"
+    one["metadata"]["acquisition_start"] = "2026-09-14T10:00:00"
+    two["metadata"]["acquisition_start"] = "2026-09-14T11:00:00"
+    two["metadata"].update(cell_type="D2", raw_cell_id="2", session_id="recording2", source_recording_id="recording2")
     groups = build_groups([one, two])
     assert len([g for g in groups if g["signal"] == "vm"]) == 2
     assert len([g for g in groups if g["signal"] == "lfp"]) == 1
@@ -318,9 +325,11 @@ def synthetic_result():
 def test_figures_and_versioned_export(tmp_path):
     result = synthetic_result()
     choices = figure_choices(result)
-    assert len(choices) == 25
-    assert sum(c["kind"] == "moving" for c in choices) == 5
-    assert sum(c["kind"] == "individual_moving" for c in choices) == 5
+    assert len(choices) == 33
+    assert sum(c["kind"] == "moving" for c in choices) == 3
+    assert sum(c["kind"] == "individual_moving" for c in choices) == 3
+    assert sum(c["kind"] == "power_series" for c in choices) == 2
+    assert sum(c["kind"] == "individual_power_series" for c in choices) == 2
     for choice in choices:
         fig = make_figure(result, choice)
         assert fig.axes
@@ -331,7 +340,7 @@ def test_figures_and_versioned_export(tmp_path):
     assert (first / "complete.json").is_file()
     assert len(pd.read_csv(first / "recordings.csv")) == 2
     with h5py.File(first / "group_results.h5", "r") as handle:
-        assert handle.attrs["schema_version"] == "infusion_group_v8"
+        assert handle.attrs["schema_version"] == "infusion_group_v12"
     with pytest.raises(InterruptedError):
         save_group_results(result, tmp_path, cancel=lambda: True)
     assert not (first.parent / "run_003" / "complete.json").exists()
@@ -343,15 +352,15 @@ def test_group_gui_select_preview_and_invalidate(app, saved_dataset):
     try:
         window.show()
         window.catalog_ready(read_catalog([path]))
-        assert window.tabs.count() == 13 and window.table.rowCount() == 1
+        assert window.tabs.count() == 4 and window.table.rowCount() == 1
         window.analysis_ready(synthetic_result())
         app.processEvents()
-        assert window.selectors["vm"].count() == 6
-        assert window.individual_selectors["vm"].count() == 5
-        assert window.selectors["power"].count() == 6
-        assert window.individual_selectors["power"].count() == 2
+        assert window.selectors["vm"].count() == 4
+        assert window.individual_selectors["vm"].count() == 3
+        assert window.selectors["power"].count() == 8
+        assert window.individual_selectors["power"].count() == 8
         assert set(window.figures) == {"vm", "vm_individual", "vm_compare", "power", "power_individual",
-                                       "variability", "traces", "ramp_individual"}
+                                       "variability", "intervals", "intervals_individual"}
         window.table.item(0, 0).setCheckState(Qt.Unchecked)
         assert window.result is None and not window.save_button.isEnabled()
     finally:
@@ -371,14 +380,14 @@ def test_group_gui_background_load_analyze_and_save(app, saved_dataset, tmp_path
         assert window.table.rowCount() == 1 and not errors
         window.spins["pre_start_s"].setValue(-10)
         window.spins["post_end_s"].setValue(12)
-        window.analyze()
+        window.analyze(category="infusion")
         wait_until(app, lambda: window.worker is None)
         assert window.result is not None and not errors
         monkeypatch.setattr("sippylab_analysis.infusion_group_gui.QFileDialog.getExistingDirectory", lambda *args: str(tmp_path / "out"))
         window.save_figures.setChecked(False)
         window.save()
         wait_until(app, lambda: window.worker is None)
-        assert (tmp_path / "out/Infusion_Group/run_001/complete.json").is_file()
+        assert (tmp_path / "out/Infusion_Group/Infusion/run_001/complete.json").is_file()
         assert not errors
     finally:
         window.close()

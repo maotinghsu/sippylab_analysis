@@ -89,6 +89,8 @@ def test_ramp_current_at_first_ap_threshold_without_holding_subtraction(fs):
 def test_ramp_valid_count_threshold_edit_and_no_spikes():
     result = ramp_rheobase({"a": ramp(), "b": ramp(), "none": step()}, {"b": dict(accepted=False)})
     assert result["valid_count"] == 1 and result["expected_count"] == 3
+    many = ramp_rheobase({str(i): ramp() for i in range(5)})
+    assert many["valid_count"] == many["expected_count"] == 5
     assert not result["sweeps"]["none"]["accepted"]
     result = ramp_rheobase({"a": ramp()}, {"a": dict(dvdt_threshold_mV_ms=1000)})
     assert np.isnan(result["mean_pA"])

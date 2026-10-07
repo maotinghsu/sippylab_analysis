@@ -36,7 +36,7 @@ def test_native_centered_windows_baseline_rate_and_qc_exclusion():
     assert moving["spike_count"][index(0)] == 2  # [8, 12) includes peaks at 9 and 10.
     assert moving["firing_rate"][index(0)] == pytest.approx(.5)
     assert moving["mean_reason"][index(2)] == "Overlaps QC exclusion"
-    assert np.isnan(moving["power"][index(2)])
+    assert "power" not in moving
     assert np.isnan(moving["firing_rate"][index(2)])
     assert moving["mean_delta"][index(5)] == pytest.approx(10)
 
@@ -80,15 +80,16 @@ def test_step_controls_and_shared_periods_are_synchronized(app):
     try:
         pages = {key: layout.parentWidget() for key, layout in window.pages.items()}
         assert not pages["datasets"].findChildren(QDoubleSpinBox)
-        for key in ("moving_window_s", "moving_step_s", "min_coverage",
-                    "bin_power_low_hz", "bin_power_high_hz"):
+        for key in ("moving_window_s", "moving_step_s", "min_coverage", "lfp_low_hz", "lfp_high_hz"):
             assert pages["vm"].isAncestorOf(window.spins[key])
-        for key in ("spectral_window_s", "spectral_step_s", "lfp_low_hz", "lfp_high_hz",
+        for key in ("spectral_window_s", "spectral_step_s", "bin_power_low_hz", "bin_power_high_hz",
                     "vm_frequency_low_hz", "lfp_frequency_high_hz",
                     "comparison_power_low_hz"):
             assert pages["power"].isAncestorOf(window.spins[key])
-        assert pages["power"].isAncestorOf(window.filter_enabled)
-        assert pages["ramp"].isAncestorOf(window.ramp_require_three)
+        assert pages["vm"].isAncestorOf(window.filter_enabled)
+        assert "APs retained" in window.method_label.text()
+        assert "unfiltered LFP; no moving average" in window.method_label.text()
+        assert pages["ramp"].isAncestorOf(window.ramp_minimum)
         for key in ("pre_start_s", "pre_end_s", "post_start_s", "post_end_s"):
             assert pages["vm"].isAncestorOf(window.period_spins["vm"][key])
             assert pages["power"].isAncestorOf(window.period_spins["power"][key])
