@@ -188,6 +188,10 @@ The shared dataset selector is above four main tabs; click its heading to collap
 it after selecting recordings. Each analysis tab has its own **Run** and **Save
 this category** actions. Switching tabs retains results and selections.
 
+Panel areas now scroll vertically when they exceed the available window height.
+Use the scrollbar to reach lower controls, results and figure selectors. Movable
+panels, the Panels menu and saved layouts remain available.
+
 | Main tab | Pages |
 | --- | --- |
 | QC | Tracking / video, AP removal, Movement detection QC, Individual movement QC |
@@ -218,6 +222,47 @@ than three qualify. No AP threshold is recalculated. In **Individual**, choose
 **PRE / POST / Following → Mouse ID → Neuron ID**, load the cell's sweeps, then
 choose **Sweep ID**. Exactly one sweep is plotted; labels include date, recording
 and acceptance/rejection.
+
+The **Group** figure shows reviewed PRE/POST rheobase (or original PRE/Following)
+on its own. To compare changes between treatments such as Saline and Cocaine,
+open **Figure selection -> Compare changes**, select the first and second group,
+and click **Preview / Save figure**. The second list contains different
+treatments/doses with the same region, cell type and timepoint. Choose DS in both
+groups to compare pooled DMS + DLS cells.
+
+Each point is one eligible cell's **POST - PRE** change in pA. Repeated recordings
+are pooled within cells using the existing ramp rules; all exclusions and
+minimum-sweep requirements apply. Following groups compare the matching Following
+timepoint minus original PRE. Figures show individual cells and mean +/- SEM.
+For independent groups, the two-sided Mann-Whitney U p-value is unadjusted and
+requires at least two complete cells per group. Shared cells or insufficient
+counts display a reason instead of a p-value. Save this category includes all
+compatible comparisons, their figures, and ramp_comparisons/ramp_comparison_cells
+CSVs plus HDF5 data.
+
+**Ramp group exclusions:** before running analysis, check **Exclude PRE** and/or
+**Exclude POST** for an original recording, or **Exclude Following** for an
+individual later recording. Checked means excluded from ramp group analysis
+only, including DS. Missing periods and LFP-only recordings cannot be checked.
+The table identifies each mouse/date/neuron/recording and the original source
+for Following. All timepoints start included.
+
+An excluded POST leaves its original PRE available for Following comparisons.
+An excluded PRE removes that baseline from every comparison depending on it.
+Following 1 and Following 2 remain separately numbered even when one is excluded.
+Remaining repeats are pooled using only included sweeps, with the same minimum
+accepted count; group figures/statistics use complete pairs and equal cell weights.
+Saved values and acceptance decisions remain visible, and sweep previews remain
+available. The results table separates saved eligibility from group-record
+eligibility/reasons; pooled group eligibility/counts are exported at cell level.
+
+Changing a checkbox requires rerunning **Intrinsic property analysis**. Other
+analysis categories remain available. Existing mouse/cell exclusions still apply.
+**Clear ramp exclusions** clears only this panel. Choices survive adding files
+and clear with dataset selection; they are never application-wide defaults.
+Each saved category includes ramp_exclusions.json/CSV and matching HDF5
+configuration/audit, including original-source identities and dependent baseline
+exclusions. Older results/callers without this configuration use no exclusions.
 
 Saved follow-up links identify Following ramps automatically. For older unlinked
 recordings, use **Following ramps — group-only source assignment**: choose the
@@ -258,6 +303,26 @@ intermediates, not videos, raw acquisitions, characterization files or DLC.
    Vm, LFP, Ramp and Movement checkboxes; LFP-only rows cannot select Vm or ramps. Overlapping saved
    revisions start unchecked. Select ONE revision for each acquisition; choosing
    two blocks analysis instead of silently counting the recording twice.
+   If more than one revision is selected for a category, the GUI highlights the
+   conflicting rows and lists their source file paths before starting analysis.
+   Keep one copy and uncheck Vm, LFP, Ramp and Movement on the other copies.
+   Mouse/cell group exclusions retain individual recordings, so they do not
+   resolve a duplicate-version selection.
+   **Group exclusions** in the shared dataset selection area lets you check mice
+   or individual cells to omit from group results. Mouse exclusions affect every
+   group; cell exclusions affect Whole-cell and ramps only, using mouse/date/raw
+   cell identity. LFP and behavioral rates remain eligible for an excluded cell.
+   Individual results/previews remain available, and the table shows the scope.
+   Exclusion edits require rerunning the desired category; Clear exclusions
+   restores eligibility without changing the recording-selection checkboxes.
+   Exclusions survive adding files in the current window and clear with dataset
+   selection. Each saved run includes its configuration and recording/signal audit
+   in group_exclusions.json/CSV and HDF5.
+   Whole-cell group selectors also include **DS = DMS + DLS**, alongside DMS and
+   DLS, for Vm/rate, power/PSD/heatmaps, movement-aligned Vm and ramps. DS averages
+   repeats within cells, then equally weights eligible cells from both regions.
+   Treatment, dose, cell type and ramp timepoints remain separate. DS can use the
+   available region when only DMS or DLS is selected. LFP groups are unchanged.
    Analysis controls are in their corresponding tabs, not Datasets. PRE start/end
    are relative to the FIRST measured WS infusion ON and POST start/end to the
    FINAL measured WS infusion OFF; edit the synchronized Moving summaries or Power controls.
@@ -485,8 +550,21 @@ Every applicable group-analysis step offers **Preview / Save figure**. Figures
 open in separate windows. Select a panel, colorbar, title/caption or legend in the
 editor; use normalized position/size fields, or enable dragging. Drag a selected
 panel's lower-right corner to resize it. Set overall width/height in inches and
-export DPI separately from the preview window's size. Save as PNG, SVG or PDF;
+export DPI separately from the preview window's size. Save as PNG, SVG, PDF or
+**Adobe Illustrator (*.ai)**;
 the saved canvas retains the selected dimensions and layout.
+
+SVG labels remain editable text, with Arial as the default font for consistent
+Illustrator/Inkscape import. Explicit font choices are retained; custom fonts
+must be installed in the editor. Images are embedded and panels remain grouped.
+Use Illustrator's **File > Open** to edit the SVG or AI, then its Type tool to
+change individual labels. Re-export older outlined SVGs to get editable text.
+
+Native AI saving requires Adobe Illustrator installed on Windows. It uses
+Illustrator's own save command and verifies the resulting file before replacing
+the destination. Finish any open Illustrator dialogs before saving. For group or
+pupil-comparison batches, enable **Also save AI** beside **Save PNG + SVG figures**
+to produce matching AI copies. PNG/SVG/PDF saving works without Illustrator.
 
 Step controls/tables/summaries are dock panels: drag their title bars to move or
 float them, and drag borders to resize. **Panels** reopens hidden panels and
@@ -577,11 +655,65 @@ V4 adds same-cell no-pulse follow-up links, source -60..0 s baseline statistics,
 the original cam0 path, and HDF5 tracking readback verification. Use **Link
 accepted follow-up** under Save / reopen to combine already accepted sessions
 from one or two saved HDF5 revisions into a new numbered revision. The group
-analysis has a read-only tracking/video tab and a later follow-up window
+analysis preserves saved tracking/video and offers group-only pupil blink cleanup
+in that viewer (see below), plus a later follow-up window
 (default 0..60 s from that sweep's start). Its PRE/immediate POST/follow-up
 plots and exports retain one neuron in N. Cache cleanup after publication
 requires reachable matching original video and durable tracking; otherwise the
 cache remains for later verification.
+
+### Group pupil blink cleanup
+
+In **QC > Tracking / video**, open the saved recording and use **Pupil blink
+cleanup**. Enable it, adjust before/after padding (100/200 ms by default), and
+Preview the result. Cyan dashed segments identify interpolation; the optional
+gray trace shows the original pupil values. The interval table starts with saved
+blink marks. Select a row to inspect it, edit its start/end WS seconds, or enable
+the cyan trace selection and use Add selection for a missed blink. Uncheck Use
+to disable an interval. Padding also applies to manual intervals.
+
+**Apply** saves settings for this recording and source revision; **Reset** discards
+unapplied edits. Restore saved blink marks/default padding is a separate draft
+action. The maximum interpolation span defaults to 1 s, measured between the
+valid samples on either side. Longer blinks, missing anchors, camera gaps, QC
+exclusions and unavailable coverage remain gaps. Cleanup preserves original
+files, all sample timestamps and the saved pre-infusion normalization.
+
+**Movement-related analysis > Pupil dynamics** uses the same applied settings
+when reloaded. Preview/Save exports the cleaned figure; **Export pupil samples
+and blink settings** saves CSV plus JSON with original/cleaned values, flags,
+intervals, settings and source identity. Other analysis categories are unaffected.
+
+### Cocaine minus saline pupil size within each mouse
+
+Open **Movement-related analysis > Pupil dynamics > Cocaine − Saline**. Choose
+the cocaine and saline doses, then select one recording for each treatment in
+each mouse's row. Dates, session IDs and source files identify the recordings;
+multiple candidates require your selection. Uncheck Include to omit a pair.
+Both recordings must have their own measured infusion onset. No video or
+whisker/face QC approval is needed.
+
+Click **Run cocaine − saline pupil comparison** inside this tab. Shared Run and
+Save actions also use this comparison while its tab is selected. The default
+1-second bins are aligned to each recording's first infusion onset and include
+available PRE time. Each bin calculates cocaine's mean saved pupil z-score minus
+saline's mean saved pupil z-score. Applied blink settings are used; baseline
+normalization stays unchanged. Edit bin width or the default 80% minimum valid
+coverage as needed. Partial boundary bins and bins crossing camera/QC gaps stay
+unavailable; both treatments must be eligible for subtraction.
+
+**Mouse preview** shows cocaine and saline above their difference. **Group preview**
+shows mouse differences with the equally weighted mean ± SEM and contributing
+mouse count per bin. Positive means higher standardized pupil size under cocaine.
+Mouse group exclusions preserve individual results; cell/ramp exclusions do not
+affect this behavioral comparison. SEM requires at least two mice in the bin.
+
+Use **Export pupil comparison** to create a new numbered folder under
+`Infusion_Group/Pupil_Comparison`, containing mouse/group CSVs and pairing/settings
+JSON. The shared Save PNG + SVG figures checkbox controls batch figure export;
+each popup can also save its displayed figure. Changed pairs, bin settings, blink
+cleanup or relevant exclusions require rerunning this comparison. Source files
+are preserved.
 
 Neither missing PRE/POST ramps nor absent Vm in LFP-only sessions blocks this
 analysis. Cell metadata/regions must be available for selected signals. The new
@@ -796,6 +928,19 @@ DO3 CSV contains PC timestamps, not hardware Harp pulse timestamps; this is not
 an independent hardware Harp→WS calibration. Camera→PC residuals include PC jitter
 and transport latency. This uncertainty is stored and shown in QC.
 
+If `PiezoTrace.csv` or `CameraPulses_cam0.csv` contains exact repeated rows,
+the loader retains the first occurrence of each full row in memory and requires
+the remaining timestamps to be strictly increasing. This handles replayed Harp
+messages without modifying source CSVs, sorting samples or shifting clocks.
+Conflicting values at the same time, other out-of-order rows and clock resets
+still stop with the source filename and offending CSV lines. Video timestamp
+rows are never deduplicated. The log/QC warning reports skipped rows; timing QC
+records `source_count`, `count`, `removed_duplicate_count` and
+`duplicate_csv_line_ranges` mapping each skipped range to its retained original
+range. Repaired piezo samples carry `source_csv_line`. These additions are saved
+in the existing HDF5 `piezo/gap_QC` and `video/cam0/gap_QC` branches; no schema
+version change or reprocessing of previously saved intermediates is required.
+
 Video and piezo retain different sample counts. Their `ws_sample_position` is a
 floating-point correspondence, not resampled data. Samples outside WS coverage
 retain original/raw values but receive unavailable sample positions and z-scores.
@@ -821,7 +966,11 @@ it never overwrites native stored timestamps.
 Output: `<output>/Infusion_Intermediate/MTH146/run_001/MTH146_infusion.h5`.
 New datasets and reopened edits use `infusion_intermediate_v4`. V1 (no user
 exclusions) and v2 (patched sessions with exclusions) remain readable without
-changing their numerical values. A sibling `session_summary.csv` lists **all**
+changing their numerical values. V3 LFP-only and mixed patched/LFP datasets
+also load directly, including in group analysis; they do not require conversion
+or a new saved revision. Dataset and session validation accept LFP-only sessions
+in both v3 and v4, while v1/v2 remain patched-only.
+A sibling `session_summary.csv` lists **all**
 sessions, recording type, optional raw cell ID, treatment/dose, region and
 intrinsic status. `intrinsic_summary.csv` contains only patched-cell sessions;
 it has headers but no rows for an all-LFP dataset. `complete.json` is published last.

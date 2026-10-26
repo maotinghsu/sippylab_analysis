@@ -5,12 +5,15 @@ from pathlib import Path
 
 from PyQt5.QtCore import Qt, QSignalBlocker
 from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QTabWidget, QGroupBox,
-                            QLabel, QComboBox, QPushButton)
+                            QLabel, QComboBox, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView,
+                            QFileDialog)
 
 from .infusion_group import GroupParameters
 from .infusion_group_ramps import row_identity
+from .infusion_group_ramp_exclusions import RampGroupExclusions, ramp_period_identity
 from .infusion_group_traces import load_lfp_preview, load_ramp_preview
-from .infusion_group_pupil import load_pupil_dynamics, pupil_figure
+from .infusion_group_pupil import load_pupil_dynamics, pupil_figure, export_pupil
+from .infusion_pupil_comparison_gui import PupilComparisonPanel
 from .infusion_group_plots import make_figure
 
 
@@ -63,6 +66,7 @@ class CategoryWorkflow:
                 self.page_widgets[key] = page
                 self.page_categories[key] = category
                 self.pages[key] = QVBoxLayout(page)
+            navigation.currentChanged.connect(self.category_changed)
         self.tabs.currentChanged.connect(self.category_changed)
 
     def active_category(self):
@@ -81,10 +85,21 @@ class CategoryWorkflow:
     def result_for_page(self, key):
         return self.results.get(self.page_categories.get(key))
 
+    def pupil_comparison_active(self):
+        return (hasattr(self, 'pupil_comparison') and self.active_category() == 'movement'
+                and self.current_page() == 'pupil'
+                and self.pupil_tabs.currentWidget() is self.pupil_comparison)
+
     def category_changed(self, *_):
         category = self.active_category()
         self.result = self.results.get(category)
         if hasattr(self, "save_button"):
+            if self.pupil_comparison_active():
+                self.run_button.setEnabled(self.worker is None)
+                self.run_button.setText('Run cocaine − saline pupil comparison')
+                self.save_button.setText('Export pupil comparison...')
+                self.save_button.setEnabled(self.pupil_comparison.result is not None and self.worker is None)
+                return
             self.run_button.setEnabled(self.worker is None and category != "qc")
             self.run_button.setText("Run " + CATEGORIES[category][0] if category != "qc" else "Select an analysis tab to run")
             self.save_button.setText("Save this category’s results…")
@@ -110,20 +125,34 @@ class CategoryWorkflow:
                 self.edit_controls.append(qc)
             outer.insertLayout(0, actions)
             self.edit_controls.extend([run, save])
-        pupil = self.pages["pupil"]
-        pupil.addWidget(QLabel("Inspect saved pupil dynamics and measured infusion timing. "
-                              "No event detection, video file or movement approval is required."))
+        pupil_tabs = QTabWidget()
+        self.pupil_tabs = pupil_tabs
+        self.pages["pupil"].addWidget(pupil_tabs)
+        single_pupil = QWidget()
+        pupil_tabs.addTab(single_pupil, 'Single recording')
+        pupil = QVBoxLayout(single_pupil)
+        pupil_help = QLabel("Inspect pupil dynamics and measured infusion timing. Applied blink cleanup from "
+                            "QC > Tracking / video is shared with these figures and data exports. "
+                            "No video file or movement approval is required to load pupil dynamics.")
+        pupil_help.setWordWrap(True)
+        pupil.addWidget(pupil_help)
         self.pupil_record, self.pupil_mode = QComboBox(), QComboBox()
         self.pupil_mode.addItem("Native pupil diameter (pixels)", False)
         self.pupil_mode.addItem("Saved pupil z-score", True)
         pupil.addWidget(self.pupil_record)
         pupil.addWidget(self.pupil_mode)
+        self.pupil_export_button = QPushButton('Export pupil samples and blink settings (CSV + JSON)...')
+        self.pupil_export_button.clicked.connect(self.export_pupil_samples)
+        pupil.addWidget(self.pupil_export_button)
         self.pupil_record.currentIndexChanged.connect(lambda: self.clear_preview("pupil"))
         self.pupil_mode.currentIndexChanged.connect(lambda: self.clear_preview("pupil"))
         view = QVBoxLayout()
         pupil.addLayout(view)
         self.preview_layouts["pupil"] = view
-        self.edit_controls.extend([self.pupil_record, self.pupil_mode])
+        self.edit_controls.extend([self.pupil_record, self.pupil_mode, self.pupil_export_button])
+        self.pupil_comparison = PupilComparisonPanel(self)
+        pupil_tabs.addTab(self.pupil_comparison, 'Cocaine − Saline')
+        pupil_tabs.currentChanged.connect(self.category_changed)
         self.trace_view = QComboBox()
         self.trace_view.addItem("Recorded Vm / filtered LFP", "recorded")
         self.trace_view.addItem("LFP before / after filtering", "lfp_filter")
@@ -135,6 +164,7 @@ class CategoryWorkflow:
         self.trace_view.currentIndexChanged.connect(lambda: self.clear_preview("traces"))
         self.selectors["traces"].currentIndexChanged.connect(lambda: self.clear_preview("traces"))
         self.build_ramp_link_controls()
+        self.build_ramp_exclusion_controls()
         self.category_changed()
 
     def jump_to_qc(self, category):
@@ -156,6 +186,8 @@ class CategoryWorkflow:
 
     def refresh_native_previews(self):
         self.clear_preview("pupil")
+        self.pupil_comparison.set_catalog(self.rows)
+        self.pupil_comparison.set_excluded_mice(self._group_exclusions.excluded_mouse_ids)
         for selector in (self.pupil_record, self.selectors["traces"], self.ramp_link_record):
             previous = selector.currentData()
             selector.blockSignals(True)
@@ -169,6 +201,7 @@ class CategoryWorkflow:
             selector.blockSignals(False)
         self.ramp_link_record_changed()
         self.ramp_period_changed()
+        self.refresh_ramp_exclusion_controls()
 
     def native_row(self, selector):
         identity = selector.currentData()
@@ -179,11 +212,35 @@ class CategoryWorkflow:
         if row is None or self.worker is not None:
             return
         normalized = self.pupil_mode.currentData()
+        cleanup = self.settings.load_pupil_cleanup(row)
         def ready(data):
+            if asdict(cleanup) != asdict(self.settings.load_pupil_cleanup(row)):
+                self.clear_preview('pupil')
+                self.status.setText('Blink settings changed during loading. Reload the pupil preview.')
+                return
             self.show_figure("pupil", pupil_figure(data, normalized))
-            self.status.setText("Pupil dynamics loaded; gaps and saved exclusions retained.")
+            self.status.setText("Pupil dynamics loaded with applied blink settings; camera gaps and exclusions retained.")
         self._preview_requested.add("pupil")
-        self.task(lambda log, cancel: load_pupil_dynamics(row, cancel), ready)
+        self.task(lambda log, cancel: load_pupil_dynamics(row, cancel, cleanup), ready)
+
+    def pupil_cleanup_applied(self, row):
+        self.clear_preview('pupil')
+        self.pupil_comparison.cleanup_changed(row)
+        self.status.setText(f"Pupil blink cleanup saved for {row['session_id']}. Reload pupil dynamics to view the applied trace.")
+
+    def export_pupil_samples(self):
+        row = self.native_row(self.pupil_record)
+        if row is None or self.worker is not None:
+            return
+        path, _ = QFileDialog.getSaveFileName(self, 'Export pupil samples and blink settings',
+                                             'pupil_cleanup.csv', 'CSV (*.csv)')
+        if not path:
+            return
+        cleanup = self.settings.load_pupil_cleanup(row)
+        def save(log, cancel):
+            data = load_pupil_dynamics(row, cancel, cleanup)
+            return export_pupil(data, path)
+        self.task(save, lambda saved: self.status.setText(f'Saved pupil samples: {saved} and companion JSON'))
 
     def load_native_trace(self):
         row = self.native_row(self.selectors["traces"])
@@ -252,7 +309,96 @@ class CategoryWorkflow:
             row["ramp_reference"] = list(source)
         self.invalidate(categories={"intrinsic"})
         self.ramp_period_changed()
+        self.refresh_ramp_exclusion_controls()
         self.status.setText("Ramp source applied to this group selection; source datasets and infusion timing are unchanged.")
+
+    def build_ramp_exclusion_controls(self):
+        group = QGroupBox("Ramp group exclusions")
+        layout = QVBoxLayout(group)
+        layout.setSpacing(8)
+        note = QLabel("Check timepoints to exclude from ramp groups, including DS. Following uses original PRE; comparisons require both sides.\n"
+            "Mouse/cell exclusions still apply. Saved values and sweep previews remain available.")
+        note.setWordWrap(True)
+        note.setMinimumHeight(2 * note.fontMetrics().height())
+        layout.addWidget(note)
+        self.ramp_exclusion_table = QTableWidget(0, 7)
+        self.ramp_exclusion_table.setHorizontalHeaderLabels(["Mouse / date / neuron", "Recording", "Treatment / dose",
+            "Original source", "Exclude PRE", "Exclude POST", "Exclude Following"])
+        header = self.ramp_exclusion_table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.Stretch)
+        for column, width in ((0, 225), (1, 200), (2, 160)):
+            header.setSectionResizeMode(column, QHeaderView.Interactive)
+            self.ramp_exclusion_table.setColumnWidth(column, width)
+        self.ramp_exclusion_table.setMinimumHeight(140)
+        self.ramp_exclusion_table.setMaximumHeight(250)
+        self.ramp_exclusion_table.itemChanged.connect(self.ramp_exclusion_changed)
+        layout.addWidget(self.ramp_exclusion_table)
+        self.ramp_exclusion_summary = QLabel("Ramp exclusions: none.")
+        layout.addWidget(self.ramp_exclusion_summary)
+        clear = QPushButton("Clear ramp exclusions")
+        clear.clicked.connect(self.clear_ramp_exclusions)
+        layout.addWidget(clear)
+        self.pages["ramp"].insertWidget(2, group)
+        self.edit_controls.extend([self.ramp_exclusion_table, clear])
+
+    def refresh_ramp_exclusion_controls(self):
+        identities = {ramp_period_identity(row, period) for row in self.rows
+                      if row["raw_cell_id"] is not None for period in ("pre", "post")}
+        self._ramp_exclusions = RampGroupExclusions(tuple(identity for identity in self._ramp_exclusions.excluded_periods
+                                                       if identity in identities))
+        table = self.ramp_exclusion_table
+        with QSignalBlocker(table):
+            table.setRowCount(len(self.rows))
+            for index, row in enumerate(self.rows):
+                following = self.is_following_ramp(row)
+                reference = row.get("ramp_reference") or (
+                    (row["path"], row["raw_cell_id"], row.get("baseline_reference", {}).get("session_id")) if following else None)
+                source = next((candidate for candidate in self.rows if row_identity(candidate) == tuple(reference)), None) if reference else None
+                source_label = row_label(source) if source else "Source not selected" if following else "This recording"
+                values = [f"{row['mouse_id']} / {row['recording_date']} / {row['raw_cell_id'] or 'LFP only'}",
+                          row["session_id"], f"{row['treatment']} / {row['dose_mg_kg']} mg/kg", source_label]
+                for column, value in enumerate(values):
+                    item = QTableWidgetItem(value)
+                    item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                    item.setToolTip(value + "\n" + row["path"])
+                    table.setItem(index, column, item)
+                for column, period, applicable in ((4, "pre", not following), (5, "post", not following), (6, "post", following)):
+                    recorded = row["raw_cell_id"] is not None and row.get("ramp_" + period) == "recorded"
+                    item = QTableWidgetItem()
+                    if applicable and recorded:
+                        identity = ramp_period_identity(row, period)
+                        item.setData(Qt.UserRole, identity)
+                        item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable)
+                        item.setCheckState(Qt.Checked if identity in self._ramp_exclusions.excluded_periods else Qt.Unchecked)
+                        item.setToolTip("Checked: exclude this saved measurement from ramp groups.")
+                    else:
+                        item.setFlags(Qt.NoItemFlags)
+                        item.setText("Ignored" if following and period == "pre" else "Not recorded" if applicable else "—")
+                    table.setItem(index, column, item)
+        count = len(self._ramp_exclusions.excluded_periods)
+        self.ramp_exclusion_summary.setText(f"Ramp exclusions: {count} saved timepoints. Re-run Intrinsic property analysis after changes.")
+
+    def ramp_exclusion_changed(self, item):
+        identity = item.data(Qt.UserRole)
+        if identity is None:
+            return
+        excluded = set(self._ramp_exclusions.excluded_periods)
+        identity = tuple(identity)
+        if item.checkState() == Qt.Checked:
+            excluded.add(identity)
+        else:
+            excluded.discard(identity)
+        self._ramp_exclusions = RampGroupExclusions(tuple(excluded))
+        self.refresh_ramp_exclusion_controls()
+        self.invalidate(categories={"intrinsic"}, preserve_movement_qc=True)
+        self.status.setText("Ramp exclusions changed. Run Intrinsic property analysis again to refresh ramp groups.")
+
+    def clear_ramp_exclusions(self):
+        self._ramp_exclusions = RampGroupExclusions()
+        self.refresh_ramp_exclusion_controls()
+        self.invalidate(categories={"intrinsic"}, preserve_movement_qc=True)
+        self.status.setText("Ramp exclusions cleared. Run Intrinsic property analysis again to refresh ramp groups.")
 
     def ramp_candidate_rows(self):
         following = self.ramp_period.currentText() == "Following"

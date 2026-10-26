@@ -113,6 +113,9 @@ reader-specific fix.
   may be disabled or unused. Never fabricate Vm, cell IDs, types or intrinsics.
   Use LFP/TTL sample count for duration. Mix patched cells and independent
   `lfp_sessions` in v3 without resetting either; patched prerequisites remain.
+  Dataset-level and session-level validators must both accept LFP-only sessions
+  in v3 and v4. Gate this feature by supported feature schemas, not equality
+  with the current output version; v1/v2 cannot contain LFP-only sessions.
   No-patch QC shows only available signals, with LFP/all exclusion scopes and
   LFP as the default/selection plot. Use `infusion_signals`/`iter_sessions` helpers.
 - Characterization peak height (default -15 mV) controls F-I and AP-property
@@ -140,8 +143,12 @@ reader-specific fix.
   are backward-compatible; older present ramp results are recorded.
 - Infusion group analysis is a separate launcher mode (`--infusion-group`). Load
   saved infusion v1/v2/v3/v4 intermediates, resolve duplicate acquisition
-  revisions explicitly, and process one dataset at a time. Always consume
-  analysis_view. Power/PSD/heatmaps use recorded Vm with APs retained and recorded
+  revisions explicitly, and process one dataset at a time. Use the same
+  category selections in GUI preflight and backend validation. Detect
+  duplicate revisions before LFP ordering/loading; report all selected row numbers
+  and source paths and highlight them in the GUI. Keep the explicit one-version
+  rule; group-only exclusions retain individual recordings and cannot resolve it.
+  Always consume analysis_view. Power/PSD/heatmaps use recorded Vm with APs retained and recorded
   LFP without additional bandpass filtering. Keep QC exclusions and nonfinite gaps.
   Voltage/SD/movement use configurable infusion_group_ap within finite Vm runs.
   Never AP-clean LFP, bridge QC gaps or compress time. For voltage/SD/movement,
@@ -165,7 +172,8 @@ reader-specific fix.
   average within cells; retained first LFP trials receive equal weights and descriptive means/SEM across mice,
   with trial and distinct-mouse counts and no inferential p-values. Split conditions/doses/
   regions; Vm splits cell types, LFP does not. Only complete recording-level pairs
-  contribute to paired summaries. No between-condition or per-pixel tests.
+  contribute to paired summaries. Between-condition tests are limited to the
+  explicitly requested independent-cell ramp-change comparisons; no per-pixel tests.
   Native-rate editable Hann/step PSD defaults to 2 s/0.5 s (75% overlap), complete finite windows and constant
   detrending and absolute density retained in exports. Vm/LFP spectral ranges
   have frequency-wise PRE/POST PSD means and sample-SD/sqrt(N) SEM across Vm
@@ -195,6 +203,38 @@ reader-specific fix.
   Lazy native previews retain every Vm/LFP sample and gap/edge guard, including
   exports. Never downsample/envelope traces; disable their line-path simplification.
   Changing display range must not change filtering or numerical analysis.
+- Infusion group Whole-cell analyses add DS = DMS + DLS alongside original regions,
+  pooling repeats within cells before equal cell weighting. Include Vm/rate,
+  PSD/power/heatmaps, movement-aligned Vm and ramps; keep conditions, cell types
+  and ramp timepoints separate. LFP has no derived DS group. Group-only mouse
+  exclusions affect all signals; cell exclusions use mouse/date/raw-cell identity
+  and affect Vm/ramps only, preserving LFP and behavioral rates. Individual data
+  and source files remain available. Apply exclusions before all aggregation and
+  retain eligible-unit membership in follow-ups and movement-threshold regrouping.
+  Exclusions are window-local, cleared with dataset selection, and saved with
+  each output in HDF5 plus group_exclusions.json/CSV; never persist global IDs.
+- Ramp group exclusions are separately selected per saved recording and PRE/POST
+  period. A Following recording's saved POST is displayed as Following; its own
+  PRE is ignored. Apply these exclusions before ramp sweep pooling, deduplication
+  and minimum-count checks, preserving raw measurements and existing mouse/cell
+  exclusions. Original PRE exclusions affect all linked comparisons using that
+  baseline; POST exclusions leave PRE available for Following. Keep Following
+  indices stable, complete pairs only, and equal cell weighting including DS.
+  Clear with dataset selection, retain when adding files, never save global
+  defaults, and invalidate only intrinsic results. Additive v12 exports include
+  ramp_exclusions.json/CSV and HDF5 configuration/audit plus effective group
+  eligibility/counts/reasons separately from saved values. Absent exclusions
+  mean none; do not alter source HDF5s, saved sweep acceptance or thresholds.
+- Ramp group figures show paired rheobase only, with no adjacent change panel.
+  Compare changes uses eligible cell-level POST minus PRE (or matching Following
+  minus original PRE), matching region, cell type and timepoint across treatments/
+  doses. The user confirmed different cells: two-sided independent Mann–Whitney U,
+  unadjusted, minimum two complete cells per group. Shared cell identities block
+  the independent p-value. Show cells and mean/SEM; preserve all ramp/broad
+  exclusions, repeat pooling and equal cell weights. Save compatible comparisons,
+  cell changes and statistics in HDF5 and ramp_comparisons/ramp_comparison_cells CSVs.
+  All dock workspaces are inside resizable scroll areas so lower panels remain
+  reachable on small screens; preserve movable panels and saved layouts.
 - Group moving-summaries step 7 uses centered overlapping moving windows, editable width (default 10 s)
   and step (default 1 s), aligned to first measured infusion onset. Only complete
   windows within the recording are shown. Means use AP-removed Vm / processed LFP;
@@ -294,8 +334,26 @@ reader-specific fix.
   masks. Detect only whisker/face events from saved pre-infusion-reference
   displacement z-scores. Pupil is a separate dynamics preview (pixels or saved
   z-score) with measured infusion shading, closures and gaps, no event approvals
-  or automated infusion-success classification. Do not bridge camera gaps or
-  excluded periods. Editable threshold,
+  or automated infusion-success classification. Group QC additionally supports
+  explicitly applied, recording/revision-local pupil blink cleanup: saved closure
+  intervals plus manual edits, 100/200 ms default padding and a 1 s maximum
+  anchor-to-anchor span. Linear interpolation uses native WS timestamps and saved
+  z-scores; never recompute normalization, extrapolate, fill unrelated missing
+  samples, or bridge camera gaps, coverage boundaries or excluded periods.
+  Keep source HDF5/tracking untouched. Persist applied edits in hashed local
+  settings; share one cleaner with pupil dynamics and CSV/JSON exports, invalidate
+  only pupil previews/comparisons, and distinguish original, removed and interpolated samples.
+  Pupil dynamics also supports explicit same-mouse cocaine/saline recording pairs,
+  separated by treatment doses and aligned to each first measured infusion onset.
+  Subtract cocaine minus saline saved z-score means in editable onset-anchored
+  half-open bins (default 1 s, 80% capped native-frame exposure), then equally
+  average mouse differences with sample-SD/sqrt(N) SEM and per-bin mouse counts.
+  Require complete bins on both recordings; reject camera/QC-gap intersections.
+  Keep individual pairs when mice are excluded from groups; cell/ramp exclusions
+  do not affect pupil. No movement approval, renormalization or inferential tests.
+  Pair selection is window-local; exports are new Pupil_Comparison runs with
+  mouse/group CSVs, pairing/cleanup JSON, optional figures and completion last.
+  Editable threshold,
   quiet baseline, separation and epoch settings live in MovementParameters.
   Require per-recording/per-type QC approval tied to source revision and criteria;
   rejected types contribute no movement results. MovementGroupParameters sets a
@@ -321,6 +379,14 @@ reader-specific fix.
   with no tight-crop resizing. Match presets by figure family and structure, never
   by a recording title. Keep layouts in versioned QSettings keys and snapshot them
   in group results; layout edits must not invalidate numerical results or movement QC.
+  SVG saves use the shared saver with local `svg.fonttype='none'`, retaining live
+  text for individual Inkscape font edits. Include pupil-comparison batch exports;
+  preserve panel groups, canvas dimensions and other workflows' global settings.
+  Generic infusion labels default to Arial for Illustrator/Inkscape; retain explicit
+  font choices and embed SVG images. Native AI is optional, requires Windows
+  Illustrator, and uses its own save/reopen API through `infusion_illustrator`.
+  Never relabel a PDF as AI. Stage and verify before replacing an AI destination,
+  preserve existing Illustrator documents/preferences, and leave failed runs incomplete.
   Disconnect toolbar and popup Matplotlib callbacks before deleting Qt canvas /
   toolbar widgets; late motion events must not access a deleted QLabel.
   Route toolbar Save through an explicit popup callback: Qt layout insertion
@@ -359,7 +425,8 @@ reader-specific fix.
   Older saved revisions can be linked and saved anew without retracking.
 - Group follow-up windows are editable, default 0..60 s from the follow-up
   sweep start. PRE, immediate POST, and follow-up previews/exports use one
-  biological unit. The tracking/video tab opens saved tracking read-only and
+  biological unit. The tracking/video tab preserves saved tracking read-only,
+  with group-only pupil cleanup settings as described above, and
   requires a matching original video. Infusion normal tracking and QC read the
   original video. Stage into VideoCache only for requested refinement; after a
   successful HDF5 save, clean only caches whose source and published tracking
@@ -374,6 +441,12 @@ reader-specific fix.
   ordinals in memory, still verify decoded count, and never treat those ordinals
   as acquisition-continuity evidence. `CameraPulses_cam0.csv` may omit
   `pulse_index`; leave index-discontinuity counts unavailable, not zero.
+  Harp piezo/cam0-pulse CSVs may replay exact rows. Skip later full-row duplicates
+  only if the remaining clock is strictly increasing; preserve native values,
+  first-occurrence order and source CSVs. Save counts, duplicate-to-retained CSV
+  line ranges and retained piezo source lines in timing QC/HDF5; show a warning.
+  Conflicting values, unique out-of-order rows and clock resets still stop.
+  Never apply this exception to video timestamp rows or synthesize clock values.
   Camera-clock gap estimates are separate from host jitter
   and writer-reported drops. Pupil diameter and face/whisker displacement use
   finite pre-first-DO2 samples for baseline z-scores (`ddof=0`). Missing/constant
@@ -382,6 +455,10 @@ reader-specific fix.
 - Standalone video output is session-specific and run-versioned. Publish completion
   markers last; never reuse incomplete DLC output. Preserve raw model predictions,
   filtered predictions, ROI bounds, cleaned tracking, and model provenance.
+- Shared video/infusion folder parsing keeps MouseID_TreatmentDose_timestamp.
+  Exactly three or four integer dose digits encode hundredths of mg/kg (075 ->
+  0.75, 1000 -> 10). Other numeric suffixes remain literal mg/kg; undosed Saline
+  remains 0. Decode only folder inference, never manual entries or saved metadata.
 - Standalone server videos are copied and verified under `C:\DLC\VideoCache`
   before decoding/tracking/QC. Preserve original source identity separately from
   the local video path. Outputs use Treatment/dose/YYYY-MM-DD_MouseID[_N] and

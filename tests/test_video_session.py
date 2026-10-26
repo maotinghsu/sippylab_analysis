@@ -156,6 +156,104 @@ def test_nonmonotonic_timestamp_stops(recording):
         load_session(recording)
 
 
+@pytest.mark.parametrize("pulse_index", [False, True])
+def test_exact_harp_replays_preserve_native_data_and_audit(recording, tmp_path, pulse_index):
+    piezo_path = recording.parent / "PiezoTrace.csv"
+    pulse_path = recording.parent / "CameraPulses_cam0.csv"
+    native = pd.read_csv(piezo_path)
+    pulses = pd.read_csv(pulse_path)
+    if not pulse_index:
+        pulses = pulses.drop(columns="pulse_index")
+    # Reproduce a replay of the preceding 316 piezo samples and camera pulses.
+    replay = pd.concat([native.iloc[:1000], native.iloc[684:1000], native.iloc[1000:]], ignore_index=True)
+    replay.to_csv(piezo_path, index=False)
+    pd.concat([pulses.iloc[:20], pulses.iloc[17:20], pulses.iloc[20:]], ignore_index=True).to_csv(
+        pulse_path, index=False)
+    original_bytes = {path: path.read_bytes() for path in (piezo_path, pulse_path)}
+    log = []
+    session = load_session(recording, log.append)
+    pd.testing.assert_frame_equal(session.piezo[native.columns], pd.read_csv(piezo_path).iloc[
+        np.r_[np.arange(1000), np.arange(1316, len(replay))]].reset_index(drop=True))
+    np.testing.assert_allclose(session.piezo.harp_elapsed_s, native.harp_elapsed_s, rtol=0, atol=1e-15)
+    np.testing.assert_allclose(session.piezo.voltage_v, native.voltage_v, rtol=0, atol=1e-15)
+    audit = session.report["piezo"]
+    assert audit["source_count"] == len(native) + 316
+    assert audit["count"] == len(native)
+    assert audit["removed_duplicate_count"] == 316
+    assert audit["duplicate_csv_line_ranges"] == [dict(
+        first_csv_line=1002, last_csv_line=1317, retained_first_csv_line=686, retained_last_csv_line=1001)]
+    assert session.piezo.source_csv_line.iloc[1000] == 1318
+    pulse_audit = session.report["camera_pulses"]
+    assert pulse_audit["count"] == len(pulses)
+    assert pulse_audit["removed_duplicate_count"] == 3
+    assert pulse_audit["index_discontinuities"] == (0 if pulse_index else None)
+    assert sum("exact duplicate Harp rows" in message for message in log) == 2
+    assert sum("exact duplicate Harp rows" in message for message in session.report["warnings"]) == 2
+    result = analyze_session(session, predictions())
+    expected = native.loc[native.harp_elapsed_s < 2., "voltage_v"]
+    assert result.baseline["piezo"]["n"] == len(expected)
+    assert result.baseline["piezo"]["mean"] == pytest.approx(expected.mean())
+    assert result.baseline["piezo"]["std"] == pytest.approx(expected.std(ddof=0))
+    output = save_result(result, tmp_path / "repaired", tmp_path / "tracking.h5", {})
+    assert json.loads((output / "timing_qc.json").read_text())["piezo"] == audit
+    assert "source_csv_line" in pd.read_csv(output / "piezo.csv")
+    assert all(path.read_bytes() == content for path, content in original_bytes.items())
+
+
+@pytest.mark.parametrize("fault", ["conflicting_voltage", "out_of_order", "reset", "nonfinite", "extra_column"])
+def test_ambiguous_piezo_timestamps_still_stop(recording, fault):
+    path = recording.parent / "PiezoTrace.csv"
+    data = pd.read_csv(path)
+    if fault == "conflicting_voltage":
+        data.loc[10, "harp_elapsed_s"] = data.loc[9, "harp_elapsed_s"]
+        data.loc[10, "voltage_v"] = data.loc[9, "voltage_v"] + 1
+    elif fault == "out_of_order":
+        data.iloc[[9, 10]] = data.iloc[[10, 9]].to_numpy()
+    elif fault == "reset":
+        data.loc[10:, "harp_elapsed_s"] -= 10.
+    elif fault == "nonfinite":
+        data.loc[10, "harp_elapsed_s"] = np.nan
+    else:
+        data["sample_tag"] = np.arange(len(data))
+        data.loc[10, ["harp_elapsed_s", "voltage_v"]] = data.loc[9, ["harp_elapsed_s", "voltage_v"]].to_numpy()
+    # Even if a separate exact replay is recoverable, the unresolved fault stops.
+    data = pd.concat([data.iloc[:5], data.iloc[3:5], data.iloc[5:]], ignore_index=True)
+    data.to_csv(path, index=False)
+    with pytest.raises(ValueError, match="PiezoTrace.csv.*Only exact duplicate rows") as error:
+        load_session(recording)
+    if fault != "nonfinite":
+        assert "unresolved CSV lines 13 and 14" in str(error.value)
+
+
+def test_conflicting_camera_pulse_metadata_stops(recording):
+    path = recording.parent / "CameraPulses_cam0.csv"
+    data = pd.read_csv(path)
+    data.loc[10, "harp_elapsed_s"] = data.loc[9, "harp_elapsed_s"]
+    # A different recorded pulse_index prevents treating this as an exact replay.
+    data.to_csv(path, index=False)
+    with pytest.raises(ValueError, match="CameraPulses_cam0.csv.*strictly increasing"):
+        load_session(recording)
+
+
+def test_harp_replay_audit_reconstructs_multiple_source_blocks(recording):
+    from sippylab_analysis.video_session import _read_harp_csv
+    path = recording.parent / "PiezoTrace.csv"
+    data = pd.read_csv(path)
+    replay = pd.concat([data.iloc[:20], data.iloc[10:20], data.iloc[20:30], data.iloc[25:28],
+                        data.iloc[28:30], data.iloc[29:30], data.iloc[30:]], ignore_index=True)
+    replay.to_csv(path, index=False)
+    source = pd.read_csv(path)
+    samples, audit = _read_harp_csv(path, ["harp_elapsed_s", "voltage_v"], "Piezo clock")
+    reconstructed = samples.set_index("source_csv_line").reindex(np.arange(2, len(source) + 2))
+    for block in audit["duplicate_csv_line_ranges"]:
+        duplicate_lines = np.arange(block["first_csv_line"], block["last_csv_line"] + 1)
+        retained_lines = np.arange(block["retained_first_csv_line"], block["retained_last_csv_line"] + 1)
+        reconstructed.loc[duplicate_lines] = reconstructed.loc[retained_lines].to_numpy()
+    pd.testing.assert_frame_equal(reconstructed.reset_index(drop=True), source)
+    assert audit["removed_duplicate_count"] == 16
+    assert len(audit["duplicate_csv_line_ranges"]) == 3
+
+
 def test_baseline_uses_first_infusion_and_finite_samples(recording, tmp_path):
     session = load_session(recording)
     tracking = predictions()

@@ -226,7 +226,7 @@ def test_gui_bin_band_controls_and_all_metric_choices(app):
     try:
         window.analysis_ready(synthetic_result())
         choices = [window.selectors["vm"].itemData(i) for i in range(window.selectors["vm"].count())]
-        assert sum(c.get("metric") == "firing_rate" for c in choices) == 1
+        assert sum(c.get("metric") == "firing_rate" for c in choices) == 2  # DLS and DS.
         assert sum(window.individual_selectors["vm"].itemData(i).get("metric") == "firing_rate"
                    for i in range(window.individual_selectors["vm"].count())) == 1
         window.spins["bin_power_high_hz"].setValue(30)

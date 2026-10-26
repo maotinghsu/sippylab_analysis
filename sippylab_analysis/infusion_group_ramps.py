@@ -3,6 +3,8 @@ from collections import defaultdict
 import json
 import numpy as np
 from .infusion_dataset import session_ramp
+from .infusion_group_membership import GroupExclusions, group_regions
+from .infusion_group_ramp_exclusions import RampGroupExclusions, annotate_ramp_group
 
 
 def row_identity(row):
@@ -56,9 +58,11 @@ def summarize_ramps(session, parameters):
                 reason="; ".join(p.upper()+": "+d["reason"] for p, d in periods.items() if d["reason"]))
 
 
-def _pooled(records, period, minimum):
+def _pooled(records, period, minimum, ramp_exclusions=None):
     values, legacy, seen = {}, [], set()
     for record in records:
+        if ramp_exclusions is not None and ramp_exclusions.reason(record["metadata"], period):
+            continue
         info = record["ramp"]["periods"][period]
         if info["status"] != "recorded":
             continue
@@ -79,8 +83,10 @@ def _pooled(records, period, minimum):
     return (total/count if count >= minimum else np.nan), count
 
 
-def build_ramp_groups(records):
+def build_ramp_groups(records, group_exclusions=None, ramp_exclusions=None):
     from .infusion_group import paired_statistics
+    exclusions = GroupExclusions.from_value(group_exclusions)
+    ramp_exclusions = RampGroupExclusions.from_value(ramp_exclusions)
     records = [r for r in records if "ramp" in r]
     lookup = {row_identity(r["metadata"]): r for r in records}
     grouped = defaultdict(list)
@@ -95,6 +101,7 @@ def build_ramp_groups(records):
             if source is None:
                 record["ramp"].update(comparison="following", ignored_pre=True, pair=np.full(2, np.nan))
                 record["ramp"]["reason"] = "Select the original ramp reference for Following"
+                annotate_ramp_group(record, None, exclusions, ramp_exclusions)
                 continue
             fields = ("mouse_id", "recording_date", "raw_cell_id", "treatment", "dose_mg_kg", "vm_region", "cell_type")
             if any(meta.get(k) != source["metadata"].get(k) for k in fields):
@@ -112,7 +119,10 @@ def build_ramp_groups(records):
                 (("Original PRE", original_pre), ("Following", later_post)) if info["reason"])
             following[reference_id].append(record)
         else:
-            grouped[(meta["treatment"], meta["dose_mg_kg"], meta["vm_region"], meta["cell_type"], "post", 0)].append((record, record))
+            annotate_ramp_group(record, record, exclusions, ramp_exclusions)
+            if exclusions.includes(meta, "ramp"):
+                for region in group_regions(meta, "ramp"):
+                    grouped[(meta["treatment"], meta["dose_mg_kg"], region, meta["cell_type"], "post", 0)].append((record, record))
     for reference_id, later in following.items():
         source = lookup[reference_id]
         later.sort(key=lambda r: (float(r["metadata"].get("baseline_reference", {}).get("elapsed_from_infusion_s", 0)),
@@ -120,7 +130,10 @@ def build_ramp_groups(records):
         for ordinal, record in enumerate(later, 1):
             meta = source["metadata"]
             record["ramp"]["following_index"] = ordinal
-            grouped[(meta["treatment"], meta["dose_mg_kg"], meta["vm_region"], meta["cell_type"], "following", ordinal)].append((source, record))
+            annotate_ramp_group(record, source, exclusions, ramp_exclusions)
+            if exclusions.includes(meta, "ramp") and exclusions.includes(record["metadata"], "ramp"):
+                for region in group_regions(meta, "ramp"):
+                    grouped[(meta["treatment"], meta["dose_mg_kg"], region, meta["cell_type"], "following", ordinal)].append((source, record))
     groups = []
     for key, pairs in sorted(grouped.items()):
         cells = defaultdict(list)
@@ -130,11 +143,19 @@ def build_ramp_groups(records):
         units = []
         for cell, items in sorted(cells.items()):
             minimum = max(r["ramp"].get("minimum_sweeps", 1) for pair in items for r in pair)
-            pre, pre_count = _pooled([a for a, _ in items], "pre", minimum)
-            post, post_count = _pooled([b for _, b in items], "post", minimum)
+            pre, pre_count = _pooled([a for a, _ in items], "pre", minimum, ramp_exclusions)
+            post, post_count = _pooled([b for _, b in items], "post", minimum, ramp_exclusions)
+            reasons = sorted({r["ramp"]["group_periods"][period]["reason"] for _, r in items
+                              for period in ("pre", "post") if r["ramp"]["group_periods"][period]["excluded"]})
+            for label, value, count in (("PRE", pre, pre_count), ("Following" if key[4] == "following" else "POST", post, post_count)):
+                if not np.isfinite(value):
+                    reasons.append(f"{label}: {count} included accepted sweeps; requires at least {minimum}")
+            included_pairs = sum(not ramp_exclusions.reason(a["metadata"], "pre")
+                                 and not ramp_exclusions.reason(b["metadata"], "post") for a, b in items)
             units.append(dict(unit=list(cell), mouse_id=cell[0], recordings=len(items),
                 rheobase_pair=np.array([pre, post]), accepted_counts=[pre_count, post_count],
-                required_count=minimum, paired_recordings=dict(rheobase=len(items) if np.isfinite([pre, post]).all() else 0),
+                required_count=minimum, eligibility_reasons=reasons,
+                paired_recordings=dict(rheobase=included_pairs if np.isfinite([pre, post]).all() else 0),
                 source_sessions=[a["metadata"]["session_id"] for a, _ in items],
                 comparison_sessions=[b["metadata"]["session_id"] for _, b in items]))
         groups.append(dict(signal="ramp", treatment=key[0], dose_mg_kg=key[1], region=key[2], cell_type=key[3],

@@ -31,7 +31,7 @@ def test_vm_no_zscores_and_absolute_unsmoothed_power():
     np.testing.assert_allclose(series["power"][series["end_s"] <= -10], .02, atol=1e-10)
     choices = [c for c in figure_choices(result) if c.get("metric") == "power" and
                c.get("signal") == "vm"]
-    assert len(choices) == 2
+    assert len(choices) == 3  # DLS and DS groups plus the individual recording.
     for choice in choices:
         fig = make_figure(result, choice)
         values = next(line.get_ydata() for line in fig.axes[0].lines if line.get_label().startswith(("Recording", "Group mean")))

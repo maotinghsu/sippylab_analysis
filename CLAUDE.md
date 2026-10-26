@@ -3,6 +3,269 @@
 Context and hard-won lessons for working on this package. Read this before
 touching the ingestion / behavior-alignment / DLC kinematics flow.
 
+## Infusion folder dose codes (2026-10-13)
+
+Full folder names retain `MouseID_TreatmentDose_YYYY-MM-DDTHH-MM-SS`.
+The shared `video_storage.parse_recording_info` interprets exactly three or four
+integer dose digits as hundredths of mg/kg: `cocaine075` -> 0.75, `Cocaine150` ->
+1.5, `Cocaine1000` -> 10, and `Cocaine1500` -> 15. Decimal arithmetic preserves
+exact values; `RecordingInfo` keeps its normalized mg/kg string representation.
+Other numeric formats retain their literal values, including older `Cocaine10`
+and `Cocaine7.50`; undosed `Saline` remains 0. Treatment spelling, mouse ID and
+recording date retain existing behavior.
+
+Both infusion pairing and standalone recording details use this parser, so
+their editable dose fields and new output paths receive physical mg/kg values.
+Manual entries and stored metadata are already in mg/kg and are never decoded.
+Existing saved results and output folders are not migrated or renamed.
+
+Validation: all 20 focused dose/parser/dialog checks passed, including output
+paths and manual overrides. The broader storage/infusion-batch run passed 89
+tests; one unrelated fresh-DEEPLABCUT import check failed in py-cpuinfo CPU
+detection. Package import and compilation passed in ephys_behavior_analysis.
+
+## Illustrator-compatible infusion exports (2026-10-12)
+
+The user selected Arial as the default infusion font. Shared figure preparation
+and saving apply it to generic sans-serif text, retaining explicit font choices
+and global Matplotlib settings. This removes the long default font stack that
+Illustrator 2026 imported with inconsistent substitutions. SVG keeps live text,
+embedded PNG images, panel groups, exact dimensions and native trace geometry.
+Custom fonts still need to be installed in the editing application.
+
+Popup/toolbar Save offers **Adobe Illustrator (*.ai)**. Group and paired-pupil
+batch saving have an optional **Also save AI** checkbox (off by default, dependent
+on Save PNG + SVG figures). Both save APIs accept an additive `save_ai=False`
+keyword. Normal exports never launch Illustrator or require its installation.
+
+`infusion_illustrator` uses Windows PowerShell COM and Illustrator's native
+`IllustratorSaveOptions` with PDF compatibility and embedded linked files. It
+opens only its temporary SVG/AI documents, checks dimensions/editable label count,
+saves and reopens the AI to check text preservation, closes its own documents,
+and restores the prior active document and interaction level. Only then does it
+replace the requested destination. Missing installation, busy Illustrator,
+timeouts or failed checks raise actionable errors; existing destinations survive
+and batch completion remains unpublished. There are no new Python dependencies.
+See [Adobe's AI save options](https://helpx.adobe.com/illustrator/using/saving-artwork.html).
+
+Validation: **108 focused tests passed**, including optional AI routing, failed
+save isolation, embedded SVG images, font defaults/explicit choices, toolbar
+suffix handling, batch completion and existing figure previews. Actual Illustrator
+30.8.2 opened the SVG with 40 live labels and the intended Arial/Times New Roman
+fonts; a separate font/size edit survived native AI save/reopen. Synthetic trace,
+heatmap and group/individual pupil AI exports passed native text/page-size checks.
+Artifacts are under `C:\CodexWorkspace\test\infusion_illustrator_20261012`.
+
+## Editable infusion SVG text (2026-10-12)
+
+`infusion_figure_layout.save_exact_figure` saves SVG labels as live text using
+an export-local `svg.fonttype='none'`, matching the Go/NoGo workflow. Titles,
+axis/tick/colorbar labels, legends and annotations retain their fonts and positions
+and can be edited independently in Inkscape. Existing panel groups and exact
+canvas dimensions remain; no tight cropping or global font-setting changes.
+Popup/toolbar and group batch exports already share this saver; paired-pupil
+batch exports now use it too, retaining their 150 DPI. Existing saved figures
+must be re-exported to gain editable text. No analysis or schema changes.
+
+Validation: **39 focused tests passed** for figure layouts, popup/toolbar saves,
+group batch exports and pupil comparison. Regression checks include multiline
+text, Unicode/scientific labels, retained fonts, dimensions and restoration of
+global settings after successful/failed saves. Inkscape command-line editing
+verified an independent label font/size/position change and panel movement;
+rendered trace, heatmap/colorbar and pupil examples were visually inspected.
+Synthetic artifacts are under `C:\CodexWorkspace\test\infusion_svg_editable_20261012`.
+
+## Within-mouse cocaine minus saline pupil comparison (2026-10-09)
+
+**Movement-related analysis > Pupil dynamics > Cocaine − Saline** has an
+independent Run and Export workflow. Select treatment doses, then one cocaine
+and one saline recording per mouse; unique candidates are selected automatically,
+while ambiguous recordings/revisions require explicit selection. Pair choices
+reset when the dataset catalog changes and are never saved as global defaults.
+The metadata catalog exposes measured-infusion availability without loading
+video/traces. Follow-ups without their own measured onset are unavailable.
+
+Each selected recording uses the shared blink cleanup and its saved pupil
+z-score baseline. Align time zero to each first measured infusion onset, calculate
+mean finite z-score within non-overlapping onset-anchored bins (default 1 s), then
+subtract **cocaine minus saline within mouse**. Require complete timestamp spans
+and default 80% valid coverage for both recordings. Coverage uses frame-centred
+exposure capped at median spacing, as in movement analysis. Any bin intersecting
+a camera gap or pupil-affecting QC exclusion, including an exclusion between
+samples, is unavailable. Do not fill or extrapolate these gaps or renormalize.
+
+Group summaries equally weight eligible mouse differences in each bin, report
+N per bin and sample-SD/sqrt(N) SEM (NaN for N < 2), and perform no significance
+test. Mouse exclusions affect the group only; individual curves remain available.
+Cell/ramp exclusions and neuronal regions/types do not affect pupil grouping.
+Individual figures show the two treatment curves and their difference; group
+figures show mouse differences, mean/SEM and N. Positive difference denotes a
+higher standardized pupil value under cocaine, not a pixel-diameter difference.
+
+Pairs, bin settings, relevant mouse exclusions, source revision changes and
+applied blink edits invalidate paired-pupil results. Whisker/face approvals and
+Vm/LFP/ramp results remain independent. The shared revision validator is reused
+without requiring neuronal region metadata. Source checks protect popup saves
+and exports. Output is `Infusion_Group/Pupil_Comparison/run_NNN`: mouse/group
+bin CSVs, pairing/configuration JSON with cleanup provenance and outcome reasons,
+optional PNG/SVG figures, and a completion marker written last. Source datasets
+and the existing intermediate schema are unchanged.
+
+Shared Run/Save actions route to the paired-pupil workflow while its tab is
+selected, so movement-event approval cannot accidentally gate this comparison.
+Validation: **456 infusion tests passed**, including 24 paired-pupil tests, with
+the existing WaveSurfer-version warning. After the final shared-action routing
+change, **66 focused tests passed**. Synthetic 1300x800 pairing/scrolling screens,
+individual treatment/difference figures and group mean/SEM/count figures were
+visually checked under `C:\CodexWorkspace\test\pupil_pair_visual_20261009`.
+Experimental sources and analysis outputs were not modified.
+
+## Editable group pupil blink cleanup (2026-10-09)
+
+Group QC > Tracking / video now has a scrollable **Pupil blink cleanup** panel.
+Cleanup starts disabled for each recording. Saved eye-closed intervals seed an
+editable table; users may select/add intervals on the pupil trace, edit bounds,
+disable intervals, and inspect an original-trace overlay. Default padding is
+100 ms before / 200 ms after, with a 1 s maximum anchor-to-anchor span. Preview
+is temporary, Apply persists per source revision, and Reset restores applied
+settings. A separate restore action reinstates saved blink marks/default padding.
+
+`infusion_pupil_cleanup.clean_pupil` is shared by the synchronized viewer and
+pupil dynamics. It linearly interpolates native WS samples only inside selected
+blink intervals with finite bounding anchors. Camera gaps, all-signal exclusions
+(including between-frame exclusions), coverage boundaries, unrelated NaNs,
+recording edges and overlong spans remain unfilled. Manual intervals explicitly
+mark their core as blink-related; padding alone cannot convert unrelated missing
+data into blinks. Pixels and saved z-scores use identical bounds, preserving the
+original baseline. Source HDF5/tracking, other signals and group results stay
+unchanged. Applied edits invalidate pupil figure previews and dependent paired
+pupil comparisons.
+
+Pupil dynamics figures use the applied configuration, visibly identify filled
+segments, and retain native points without line simplification. Its CSV export
+includes original/cleaned pixels and z-scores, timestamps, removal/fill masks and
+gap/connections flags; the companion JSON contains source identity, settings,
+intervals and fill outcomes. These per-recording exports use the user-selected
+destination and no statistical aggregation. Group settings use hashed revision
+identities; no intermediate schema migration is needed. These rules supersede
+the historical group-pupil no-interpolation description below; legacy pupil
+analysis and saved closures remain unchanged.
+
+Validation: **432 infusion tests passed**, including 23 blink-cleanup checks,
+with the existing WaveSurfer-version warning. Offscreen synthetic QC, scrolling
+at 1300x780, pixel/z-score switching, playback, and exported pupil figures were
+checked. Artifacts are under `C:\CodexWorkspace\test\pupil_blink_visual_20261009`.
+No experimental analysis pipeline or source-recording edits were performed.
+
+## Scrolling panels and independent ramp-change comparisons (2026-10-08)
+
+Dock workspaces now sit inside resizable scroll areas. The Panels menu, docking
+and saved layouts remain available while lower sections can be reached by
+vertical scrolling in smaller windows, including the ramp exclusion controls.
+
+Single-group ramp figures now contain only paired reviewed rheobase values.
+The Ramp rheobase page adds Compare changes with two group selectors. The second
+selector requires the same region, cell type and PRE/POST or Following timepoint
+and a different treatment/dose. Each included point is one cell's comparison
+minus PRE after existing ramp/broad exclusions and sweep/repeat pooling.
+
+The user confirmed independent cells across treatment groups. Comparisons show
+cell points and mean +/- SEM and use a two-sided Mann-Whitney U test with SciPy's
+auto method. P-values are explicitly unadjusted; require at least two complete
+cell pairs in each group and no shared mouse/date/raw-cell identities. Otherwise
+show descriptive data and a test-unavailable reason. Following comparisons use
+the same Following index and original PRE, never mixing timepoints or regions.
+
+Additive v12 results include ramp_comparisons and ramp_comparison_cells CSVs,
+HDF5 comparison data, and batch figures for every compatible pair; previews and
+exports share the calculations. Old result dictionaries derive comparisons from
+their saved groups. This is the requested exception to the earlier prohibition
+on between-condition tests; other analysis tests remain unchanged.
+
+Validation: all **409 infusion tests** passed, including 12 new comparison and
+scrolling cases, with the existing WaveSurfer-version warning. A synthetic
+1300 x 780 window scrolled to its bottom controls; the single-group rheobase
+and independent-group change figures were rendered and visually inspected.
+Artifacts are under `C:\CodexWorkspace\test\ramp_compare_visual_20261008`.
+
+## Separate ramp timepoint exclusions (2026-10-08)
+
+Ramp rheobase has a pre-analysis Ramp group exclusions panel. Check Exclude PRE
+or Exclude POST on an original recording, or Exclude Following on each later
+recording. Keys use the saved dataset path/raw-cell/session plus physical
+pre/post period, so an excluded POST follows that measurement when its role
+changes to Following. Missing periods and LFP-only rows have disabled controls.
+Original-source information is shown alongside recording identities.
+
+Exclusions apply before sweep pooling/deduplication/minimum counts. PRE excludes
+its own baseline contribution and dependent Following comparisons; POST leaves
+PRE available for Following. Later timepoints keep their original numbering.
+Existing broad mouse/cell exclusions still apply. Saved values/counts, individual
+sweep previews and other signal analyses remain available. Complete pairs and
+equal cell weighting remain unchanged, including DMS/DLS/DS groups.
+
+The controls start empty, survive adding files, clear with dataset selection,
+and invalidate only Intrinsic property analysis. Clear ramp exclusions leaves
+the broad exclusions intact. Additive v12 exports save ramp_exclusions.json/CSV,
+HDF5 configuration/audit and separate group eligibility/counts/reasons. The audit
+includes direct exclusions and dependent Following baselines with source IDs.
+Existing callers/results without the optional ramp_exclusions field default to
+no ramp exclusions; no intermediate migration or source-data changes are needed.
+
+Validation: all **397 infusion tests** passed in ephys_behavior_analysis, including
+19 new ramp-exclusion cases, with one existing WaveSurfer-version warning.
+After final panel spacing/layout changes, **80 focused tests** passed. The panel
+was rendered and visually checked offscreen using synthetic recording metadata;
+previews are under `C:\CodexWorkspace\test\ramp_exclusions_visual_20261008`.
+Ramp dock layout uses a new key because inserting a panel changes old positional
+dock identities; other saved workspace layouts retain their existing keys.
+
+## Actionable saved-version conflicts (2026-10-07)
+
+Group analysis validates the effective category selection in the GUI before
+starting a worker or asking for movement QC. Multiple selected saved versions
+still require an explicit choice: the dialog lists every conflicting table row,
+recording and source HDF5 path; those rows are highlighted and scrolled into view.
+Uncheck all signal selections on the unwanted copies. Group-only mouse/cell
+exclusions preserve individual recordings and therefore cannot resolve duplicate
+saved versions. Backend callers receive the same conflict before LFP ordering
+or data loading. Category filtering is shared to keep both validation paths equal.
+
+Validation: all **370 infusion tests** passed, including six new checks for
+pre-worker conflicts in each category, row/path reporting, conflict clearing,
+explicit revision choice and backend ordering. The warning was rendered and
+visually checked offscreen. Sources and saved outputs were unchanged.
+
+## DS groups and group-only exclusions (2026-10-07)
+
+Whole-cell infusion groups now add DS (DMS + DLS) alongside the recorded regions.
+Eligible repeats average within mouse/date/raw cell, then cells receive equal
+weights across regions. Vm/rate, moving/fixed summaries, PSD/power/heatmaps,
+movement-aligned Vm and ramps share this membership rule. Conditions, cell types
+and ramp comparison timepoints remain separate. LFP regions are unchanged.
+
+The shared dataset area has mouse/cell group-exclusion checklists and a status
+column. Mouse exclusions affect all group signals; cell exclusions use the full
+mouse/date/raw-cell identity and affect Vm and ramps only. Individual analyses,
+native previews and source metadata remain available. Follow-ups cannot restore
+excluded units; changing the movement-event minimum retains exclusions.
+Changes invalidate results and require rerunning the desired category.
+
+Exclusions start empty, survive adding files within a window, and clear with
+dataset selection. They are not application-wide defaults. Additive v12 exports
+include group_exclusions.json, group_exclusions.csv (recording/signal/reason),
+and HDF5 group_exclusions/group_exclusion_audit. Empty group cohorts are valid
+and can still save individual results. No source-intermediate migration is needed.
+
+Validation: all **364 infusion tests** passed in ephys_behavior_analysis with
+offscreen Qt/Agg and one existing WaveSurfer-version warning. Nineteen new cases
+cover cell weighting, metric eligibility, independent signal scopes, linked
+membership, movement regrouping, GUI invalidation and JSON/CSV/HDF5 provenance.
+The exclusion checklists and DS PSD/heatmap/paired figures were rendered and
+visually inspected; PNG/SVG previews are outside the package under
+`C:\CodexWorkspace\test\ds_exclusions_20261007\visual`. No experimental analysis
+was rerun and no source data were changed.
+
 ## First-trial LFP groups and PSD uncertainty (2026-10-06)
 
 The latest user rule supersedes historical all-trial LFP averaging below. Every
@@ -239,6 +502,16 @@ signals, cyan selection on LFP and LFP-only (default)/all-signal exclusion scope
 
 V3 retains patched `cells/<raw_cell_id>/sessions` and adds independent root
 `lfp_sessions/<session_id>` without fake numerical cells or intrinsic values.
+Schema compatibility fix (2026-10-08): both dataset and session validators use
+`LFP_ONLY_SCHEMAS` (v3/v4). The dataset validator previously compared against
+the current v4 output version, incorrectly rejecting saved v3 LFP-only/mixed
+files with "LFP-only sessions require infusion_intermediate_v3". Existing v3
+files load directly for group analysis and remain v3 when saved without edits;
+v1/v2 still reject nonempty LFP-only session containers.
+Validation: 130 LFP-only, save/reopen, linked-session, group/category and revision
+selection tests passed, plus package import/compile and diff checks. Regression
+coverage includes direct group analysis of saved v3/v4 LFP-only and mixed files,
+unchanged source hashes and numerical LFP means, and continued v1/v2 rejection.
 `iter_sessions`/`get_session` traverse both types, including whole-mouse revised
 saves. `session_summary.csv` contains all sessions with recording type/intrinsic
 status; `intrinsic_summary.csv` is patched-only (header-only when none). Adding
@@ -721,6 +994,26 @@ establish acquisition continuity. Without `pulse_index`, the camera-pulse
 index-discontinuity audit is unavailable rather than zero. Recorded clock
 columns remain required and are never synthesized.
 Do not apply the WaveSurfer frame/FPS conversion rules to this standalone branch.
+
+Harp replay handling (2026-10-08): read-only inspection of
+`MTH158_Saline_2026-10-07T16-23-17` found 316 identical piezo rows replayed at
+101.069394–101.384370 s and 63 identical cam0 pulse rows over the same interval.
+`video_session._read_harp_csv` now skips only later exact full-row matches, and
+then requires the retained clock to be strictly increasing. It never sorts,
+shifts clocks or changes source files; conflicting values, unique out-of-order
+samples and unresolved resets remain errors with file/CSV-line diagnostics.
+Video timestamp rows retain their strict original count/order rules. Harp QC
+stores original/retained counts and duplicate-to-retained CSV line ranges;
+repaired piezo data also carry `source_csv_line`. Warnings and audit metadata
+survive standalone output and infusion alignment/HDF5. All unique native sample
+values remain unchanged and replayed rows cannot double-weight baseline statistics.
+Validation: 184 video/infusion alignment, trimming, linked-session, queue and
+optional-DLC tests passed, plus package import/compile and offscreen infusion QC.
+Read-only checks of all six MTH158 October 7 recordings confirmed only the
+reported replay rows were skipped; all 12 piezo/cam0-pulse source hashes were
+unchanged. The full experimental pipeline was not rerun. Restart the GUI to
+load this fix; save accepted work first, since unfinished queue drafts are
+memory-only and saved HDF5 reopening is for inspection, not queue resumption.
 
 `video_gui.py` has three top panels (pupil/whisker/face), two bottom panels
 (piezo/video), explicit synchronized time ranges, timestamp-driven playback,

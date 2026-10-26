@@ -156,7 +156,7 @@ def test_group_tracking_tab_opens_saved_video_without_tracking(app, acquisition,
         assert window.tracking_preview.result.tracking.shape[0] == len(acquisition["frames"])
         preview = window.tracking_preview
         assert preview.isWindow() and preview.isVisible()
-        assert len(preview.workspace.docks) == len(preview.plots)+1
+        assert len(preview.workspace.docks) == len(preview.plots)+2  # Video and pupil blink editor.
         preview.seek(20)
         assert preview.frame == preview.slider.value() == 20
         assert all(line.value() == pytest.approx(preview.times[20]) for line in preview.playheads.values())

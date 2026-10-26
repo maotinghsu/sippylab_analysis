@@ -4,12 +4,15 @@ from dataclasses import asdict
 from pathlib import Path
 
 from PyQt5.QtCore import Qt, QSignalBlocker
+from PyQt5.QtGui import QColor, QBrush
 from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QTabWidget,
     QLabel, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QFileDialog,
-    QMessageBox, QDoubleSpinBox, QComboBox, QPlainTextEdit, QCheckBox, QGroupBox, QSpinBox)
+    QMessageBox, QDoubleSpinBox, QComboBox, QPlainTextEdit, QCheckBox, QGroupBox, QSpinBox,
+    QListWidget, QListWidgetItem)
 
 from .video_gui import Task
-from .infusion_group import GroupParameters, read_catalog, discover_datasets, analyze_datasets, validate_selection
+from .infusion_group import (GroupParameters, read_catalog, discover_datasets, analyze_datasets,
+                             validate_selection, category_selection_rows, RevisionSelectionError)
 from .infusion_group_plots import (figure_choices, make_figure, save_group_results, HeatmapDisplay,
     movement_review_figure, movement_detail_figure, choice_level)
 from .infusion_group_traces import load_lfp_preview, load_ap_preview, load_ramp_preview, check_source
@@ -22,6 +25,9 @@ from .infusion_dataset import load_dataset, get_session
 from .infusion_group_tracking_gui import GroupTrackingPreview
 from .infusion_figure_gui import FigurePopup, dockify
 from .infusion_group_identity import trial_fields
+from .infusion_group_membership import GroupExclusions, cell_identity
+from .infusion_group_ramp_exclusions import RampGroupExclusions
+from .infusion_group_ramp_comparison import compatible_ramp_groups
 from .video_storage import video_identity
 from .infusion_group_categories_gui import CategoryWorkflow, CATEGORIES
 
@@ -34,6 +40,8 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         self.rows, self.paths, self.result = [], [], None
         self.worker = None
         self._rendering = False
+        self._group_exclusions = GroupExclusions()
+        self._ramp_exclusions = RampGroupExclusions()
         self.figures = {}
         self.popups = {}
         self._preview_requested = set()
@@ -63,12 +71,13 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
             button.clicked.connect(action)
             buttons.addWidget(button)
             self.edit_controls.append(button)
-        self.table = QTableWidget(0, 15)
-        self.table.setHorizontalHeaderLabels(["Vm", "LFP", "Ramp", "Movement", "Mouse", "Date", "Cell", "Type", "Treatment / dose", "Vm / LFP region", "PRE ramp", "POST ramp", "Recording trial", "Version conflict", "Source file"])
+        self.table = QTableWidget(0, 16)
+        self.table.setHorizontalHeaderLabels(["Vm", "LFP", "Ramp", "Movement", "Mouse", "Date", "Cell", "Type", "Treatment / dose", "Vm / LFP region", "PRE ramp", "POST ramp", "Recording trial", "Version conflict", "Source file", "Group exclusion"])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.itemChanged.connect(self.invalidate)
         datasets.addWidget(self.table, 1)
+        self.build_group_exclusion_controls(datasets)
         tracking = self.pages["tracking"]
         tracking.addWidget(QLabel("Read-only synchronized video, saved DLC points, Vm/LFP and movement traces. "
                                   "The original cam0 video must be available; no tracking runs here."))
@@ -211,8 +220,8 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                 minimum.addWidget(self.ramp_minimum)
                 layout.addLayout(minimum)
                 self.edit_controls.append(self.ramp_minimum)
-                self.ramp_table = QTableWidget(0, 8)
-                self.ramp_table.setHorizontalHeaderLabels(["Mouse / cell", "Session / comparison", "PRE (pA)", "PRE accepted", "POST / Following (pA)", "POST / Following accepted", "Paired eligible", "Reason"])
+                self.ramp_table = QTableWidget(0, 10)
+                self.ramp_table.setHorizontalHeaderLabels(["Mouse / cell", "Session / comparison", "PRE (pA)", "PRE accepted", "POST / Following (pA)", "POST / Following accepted", "Saved pair eligible", "Saved reason", "Group record pair eligible", "Group reason"])
                 self.ramp_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
                 self.ramp_table.horizontalHeader().setStretchLastSection(True)
                 layout.addWidget(self.ramp_table)
@@ -300,6 +309,30 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                     view = QVBoxLayout()
                     section.addLayout(view, 1)
                     self.preview_layouts["vm_compare"] = view
+                if key == "ramp":
+                    page = QWidget()
+                    sections.addTab(page, "Compare changes")
+                    section = QVBoxLayout(page)
+                    self.ramp_compare_note = QLabel("Compare two treatments/doses using each cell's POST − PRE change. "
+                        "Region, cell type and ramp timepoint must match. Points: cells; mean ± SEM; "
+                        "two-sided Mann–Whitney U for independent groups.")
+                    self.ramp_compare_note.setWordWrap(True)
+                    section.addWidget(self.ramp_compare_note)
+                    self.ramp_compare_first, self.ramp_compare_second = QComboBox(), QComboBox()
+                    for label, selector in (("First group", self.ramp_compare_first), ("Second group", self.ramp_compare_second)):
+                        section.addWidget(QLabel(label))
+                        selector.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+                        selector.setMinimumContentsLength(35)
+                        section.addWidget(selector)
+                        self.edit_controls.append(selector)
+                    self.ramp_compare_first.currentIndexChanged.connect(self.populate_ramp_second)
+                    self.ramp_compare_second.currentIndexChanged.connect(self.preview_ramp_compare)
+                    self.ramp_compare_status = QLabel("Run Intrinsic property analysis to build ramp groups.")
+                    self.ramp_compare_status.setWordWrap(True)
+                    section.addWidget(self.ramp_compare_status)
+                    view = QVBoxLayout()
+                    section.addLayout(view, 1)
+                    self.preview_layouts["ramp_compare"] = view
             else:
                 selector = QComboBox()
                 selector.setMinimumContentsLength(50)
@@ -370,6 +403,10 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         self.save_figures = QCheckBox("Save PNG + SVG figures")
         self.save_figures.setChecked(True)
         controls.addWidget(self.save_figures)
+        self.save_ai = QCheckBox("Also save AI")
+        self.save_ai.setToolTip("Save native editable .ai copies using Adobe Illustrator installed on Windows.")
+        self.save_figures.toggled.connect(self.save_ai.setEnabled)
+        controls.addWidget(self.save_ai)
         self.save_button = QPushButton("Save new group-analysis run…")
         self.save_button.clicked.connect(self.save)
         self.save_button.setEnabled(False)
@@ -386,7 +423,9 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
             button.clicked.connect(lambda checked=False, name=key: self.open_preview(name))
             layout.addWidget(button)
             self.preview_buttons[key] = button
-        self.dock_workspaces = [dockify(layout, self.settings, key, tuple(self.preview_layouts.values()))
+        # The added ramp panel changes positional dock identities in old saved layouts.
+        self.dock_workspaces = [dockify(layout, self.settings, "ramp_v2" if key == "ramp" else key,
+                                      tuple(self.preview_layouts.values()))
                                 for key, layout in self.pages.items() if key not in {"intrinsic", "optopatch"}]
         self.dock_workspaces.extend(p.workspace for p in self.saved_test_previews.values())
 
@@ -504,9 +543,10 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
             return
         result["movement_group_parameters"] = asdict(parameters)
         result["movement_groups"] = build_movement_groups(
-            [r for r in result["records"] if not r.get("linked_followup")], parameters)
+            [r for r in result["records"] if not r.get("linked_followup")], parameters,
+            result.get("group_exclusions"))
         attach_followup_movement_groups(result["movement_groups"], result["records"],
-                                        parameters.min_events_per_unit_period)
+                                        parameters.min_events_per_unit_period, result.get("group_exclusions"))
         self.populate_movement_results()
         self.save_button.setEnabled(self.worker is None and self._display_valid)
         self.status.setText(f"Movement groups recalculated with at least {parameters.min_events_per_unit_period} events per unit and period.")
@@ -1111,6 +1151,8 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
     def invalidate(self, *args, preserve_movement_qc=False, categories=None):
         if self._rendering or self._restoring:
             return
+        if self.sender() is self.table and args:
+            self.highlight_revision_conflicts(())
         if categories is None:
             sender = self.sender()
             name = next((key for key, spin in self.spins.items() if spin is sender), "")
@@ -1142,6 +1184,11 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                     self.clear_preview(key+"_individual")
             if "intrinsic" in categories:
                 self.ramp_table.setRowCount(0)
+                with QSignalBlocker(self.ramp_compare_first), QSignalBlocker(self.ramp_compare_second):
+                    self.ramp_compare_first.clear()
+                    self.ramp_compare_second.clear()
+                self.ramp_compare_status.setText("Run Intrinsic property analysis to refresh ramp comparisons.")
+                self.clear_preview("ramp_compare")
             if "infusion" in categories:
                 self.moving_compare_first.clear()
                 self.moving_compare_second.clear()
@@ -1198,7 +1245,9 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         fig = self.figures[key]
         if key not in self.popups:
             self.popups[key] = FigurePopup(self.settings, self.figure_layout_changed, self)
-        if hasattr(fig, "_preview_source"):
+        if hasattr(fig, "_preview_sources"):
+            sources = fig._preview_sources
+        elif hasattr(fig, "_preview_source"):
             sources = [fig._preview_source]
         elif key == "ap_traces":
             sources = [self.selectors["ap_traces"].currentData()]
@@ -1212,6 +1261,8 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         def validate():
             for row in sources:
                 check_source(row)
+            if hasattr(fig, '_preview_validator'):
+                fig._preview_validator()
         title = getattr(fig, "_preview_title", None) or (fig._suptitle.get_text().splitlines()[0]
                  if fig._suptitle else key.replace("_", " ").title())
         self.popups[key].set_figure(fig, getattr(fig, "_layout_family", key), title, validate)
@@ -1250,6 +1301,117 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         if "Cancelled" not in text:
             QMessageBox.warning(self, "Group analysis needs attention", text)
 
+    def highlight_revision_conflicts(self, row_indices):
+        previous = self._rendering
+        self._rendering = True
+        try:
+            for index in getattr(self, "_revision_conflict_rows", ()):
+                for column in range(self.table.columnCount()):
+                    item = self.table.item(index, column)
+                    if item is not None:
+                        item.setBackground(QBrush())
+            self._revision_conflict_rows = tuple(row_indices)
+            for index in row_indices:
+                for column in range(self.table.columnCount()):
+                    item = self.table.item(index, column)
+                    if item is not None:
+                        item.setBackground(QColor("#fff0c2"))
+        finally:
+            self._rendering = previous
+        if row_indices:
+            self.datasets_box.setChecked(True)
+            self.table.setCurrentCell(row_indices[0], 0)
+            self.table.scrollToItem(self.table.item(row_indices[0], 0))
+
+    def build_group_exclusion_controls(self, layout):
+        self.exclusion_summary = QLabel("Group exclusions: none. DS pools eligible DMS and DLS whole-cell data.")
+        self.exclusion_summary.setWordWrap(True)
+        layout.addWidget(self.exclusion_summary)
+        self.exclusions_box = QGroupBox("Group exclusions — click to expand / collapse")
+        self.exclusions_box.setCheckable(True)
+        self.exclusions_box.setChecked(False)
+        outer = QVBoxLayout(self.exclusions_box)
+        content = QWidget()
+        outer.addWidget(content)
+        controls = QVBoxLayout(content)
+        note = QLabel("Checked mice are excluded from all groups. Checked cells are excluded from Vm and ramp groups, "
+                      "including DS. Individual results and previews remain available.")
+        note.setWordWrap(True)
+        controls.addWidget(note)
+        columns = QHBoxLayout()
+        controls.addLayout(columns)
+        self.excluded_mice, self.excluded_cells = QListWidget(), QListWidget()
+        for title, widget in (("Exclude mice", self.excluded_mice),
+                              ("Exclude cells (mouse / date / raw cell)", self.excluded_cells)):
+            column = QVBoxLayout()
+            columns.addLayout(column)
+            column.addWidget(QLabel(title))
+            widget.setMaximumHeight(120)
+            column.addWidget(widget)
+            widget.itemChanged.connect(self.group_exclusions_changed)
+        clear = QPushButton("Clear exclusions")
+        clear.clicked.connect(self.clear_group_exclusions)
+        controls.addWidget(clear)
+        content.setVisible(False)
+        self.exclusions_box.toggled.connect(content.setVisible)
+        layout.addWidget(self.exclusions_box)
+        self.edit_controls.extend([self.exclusions_box, self.excluded_mice, self.excluded_cells, clear])
+
+    def refresh_group_exclusion_controls(self):
+        exclusions = self._group_exclusions
+        mice = sorted({str(row["mouse_id"]) for row in self.rows})
+        cells = sorted({cell_identity(row) for row in self.rows if row["raw_cell_id"] is not None})
+        self._group_exclusions = GroupExclusions(
+            tuple(mouse for mouse in mice if mouse in exclusions.excluded_mouse_ids),
+            tuple(cell for cell in cells if cell in exclusions.excluded_cells))
+        for widget, identities, checked in ((self.excluded_mice, mice, self._group_exclusions.excluded_mouse_ids),
+                                           (self.excluded_cells, cells, self._group_exclusions.excluded_cells)):
+            with QSignalBlocker(widget):
+                widget.clear()
+                for identity in identities:
+                    item = QListWidgetItem(" / ".join(identity) if isinstance(identity, tuple) else identity)
+                    item.setData(Qt.UserRole, identity)
+                    item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable)
+                    item.setCheckState(Qt.Checked if identity in checked else Qt.Unchecked)
+                    widget.addItem(item)
+        self.update_group_exclusion_status()
+
+    def update_group_exclusion_status(self):
+        exclusions = self._group_exclusions
+        previous = self._rendering
+        self._rendering = True
+        try:
+            for index, row in enumerate(self.rows):
+                text = ("All groups: mouse" if exclusions.reason(row, "rate") else
+                        "Whole-cell groups: cell" if exclusions.reason(row, "vm") else "Included")
+                item = QTableWidgetItem(text)
+                item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                item.setToolTip(text + "; individual results remain available")
+                self.table.setItem(index, 15, item)
+        finally:
+            self._rendering = previous
+        self.exclusion_summary.setText(
+            f"Group exclusions: {len(exclusions.excluded_mouse_ids)} mice, {len(exclusions.excluded_cells)} cells. "
+            "DS pools eligible DMS and DLS whole-cell data.")
+
+    def group_exclusions_changed(self, *_):
+        if self._rendering:
+            return
+        self._group_exclusions = GroupExclusions(
+            tuple(self.excluded_mice.item(i).data(Qt.UserRole) for i in range(self.excluded_mice.count())
+                  if self.excluded_mice.item(i).checkState() == Qt.Checked),
+            tuple(self.excluded_cells.item(i).data(Qt.UserRole) for i in range(self.excluded_cells.count())
+                  if self.excluded_cells.item(i).checkState() == Qt.Checked))
+        self.update_group_exclusion_status()
+        self.pupil_comparison.set_excluded_mice(self._group_exclusions.excluded_mouse_ids)
+        self.invalidate(preserve_movement_qc=True, categories={"infusion", "movement", "intrinsic"})
+        self.status.setText("Group exclusions changed. Run the desired category again to refresh its results.")
+
+    def clear_group_exclusions(self):
+        self._group_exclusions = GroupExclusions()
+        self.refresh_group_exclusion_controls()
+        self.group_exclusions_changed()
+
     def add_files(self):
         paths, _ = QFileDialog.getOpenFileNames(self, "Select infusion intermediate datasets", "", "HDF5 (*.h5)")
         if paths:
@@ -1281,6 +1443,7 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                 if prior and prior.get("ramp_reference"):
                     row["ramp_reference"] = deepcopy(prior["ramp_reference"])
         self.rows = rows
+        self._revision_conflict_rows = ()
         self.clear_tracking_preview()
         self.tracking_selector.clear()
         for row in rows:
@@ -1305,6 +1468,7 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                 item.setToolTip(str(value))
                 self.table.setItem(index, col, item)
         self._rendering = False
+        self.refresh_group_exclusion_controls()
         self.refresh_ap_records()
         self.refresh_movement_records()
         self.status.setText(f"Loaded {len(rows)} recordings from {len(self.paths)} files. Review Vm/LFP/ramp/movement selections.")
@@ -1353,7 +1517,8 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
             self.clear_tracking_preview()
             try:
                 self.tracking_preview = GroupTrackingPreview(session, self.settings, self, video,
-                                                            validator=lambda: check_source(row))
+                                                            validator=lambda: check_source(row), row=row)
+                self.tracking_preview.pupil_cleanup_changed.connect(lambda parameters: self.pupil_cleanup_applied(row))
                 self.tracking_preview.show()
                 self.status.setText(f"Saved video/tracking preview: {row['session_id']}")
             except Exception as error:
@@ -1362,6 +1527,9 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
 
     def analyze(self, checked=False, category=None):
         category = category or self.active_category()
+        if category == 'movement' and self.pupil_comparison_active():
+            self.pupil_comparison.run()
+            return
         if category == "qc" or self.worker is not None:
             return
         try:
@@ -1376,9 +1544,13 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                 if not self._display_valid:
                     raise ValueError("Correct the heatmap display controls before infusion analysis")
             rows = deepcopy(self.rows)
+            exclusions = self._group_exclusions
+            ramp_exclusions = self._ramp_exclusions
             for index, row in enumerate(rows):
                 for col, signal in enumerate(("vm", "lfp", "ramp", "movement")):
                     row["include_"+signal] = self.table.item(index, col).checkState() == Qt.Checked
+            validate_selection(category_selection_rows(rows, category))
+            for row in rows:
                 if category == "movement" and row["include_movement"]:
                     row["movement_reviews"] = self.settings.load_movement_reviews(row, movement_parameters)
                     signature = review_signature(row, movement_parameters)
@@ -1386,13 +1558,18 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                     if pending:
                         self.show_page("movement_qc")
                         raise ValueError(f"Movement QC pending for {row['session_id']}: {', '.join(pending)}")
+        except RevisionSelectionError as error:
+            self.highlight_revision_conflicts(error.row_indices)
+            self.show_error(str(error))
+            return
         except ValueError as error:
             self.show_error(str(error))
             return
         self.invalidate(categories={category}, preserve_movement_qc=True)
         self.status.setText("Running " + CATEGORIES[category][0] + " from saved data.")
         self.task(lambda log, cancel: analyze_datasets(rows, parameters, log, cancel, movement_parameters,
-            movement_group_parameters, analysis_category=category), self.analysis_ready)
+            movement_group_parameters, analysis_category=category, group_exclusions=exclusions,
+            ramp_exclusions=ramp_exclusions), self.analysis_ready)
 
     def analysis_ready(self, result):
         category = result.get("analysis_category", "all")
@@ -1429,10 +1606,11 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                 continue
             meta, ramp = record["metadata"], record["ramp"]
             pre, post = ramp["periods"]["pre"], ramp["periods"]["post"]
-            values = [f"{meta['mouse_id']} / {meta['raw_cell_id']}", meta["session_id"] + (" / Following" if ramp.get("ignored_pre") else ""),
+            values = [f"{meta['mouse_id']} / {meta['raw_cell_id']}", meta["session_id"] + (f" / Following {ramp.get('following_index', 1)}" if ramp.get("ignored_pre") else ""),
                       "Ignored" if ramp.get("ignored_pre") else f"{pre['mean_pA']:.3g}", f"{pre['valid_count']}/{pre['expected_count']}",
                       f"{post['mean_pA']:.3g}", f"{post['valid_count']}/{post['expected_count']}",
-                      "Yes" if not ramp["reason"] else "No", ramp["reason"]]
+                      "Yes" if not ramp["reason"] else "No", ramp["reason"],
+                      "Yes" if ramp.get("group_paired_eligible", not ramp["reason"]) else "No", ramp.get("group_reason", "")]
             index = self.ramp_table.rowCount()
             self.ramp_table.insertRow(index)
             for col, value in enumerate(values):
@@ -1447,12 +1625,19 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                     selector.clear()
         for choice in figure_choices(result):
             tab = choice["tab"]
-            if tab in {"ap_traces", "movement_results", "traces"} or choice["kind"] == "ramp_trace":
+            if tab in {"ap_traces", "movement_results", "traces"} or choice["kind"] in {"ramp_trace", "ramp_compare"}:
                 continue
             selectors = (self.individual_selectors if tab in self.split_tabs
                          and choice_level(choice) == "individual" else self.selectors)
             selectors[tab].addItem(choice["title"], choice)
         self._rendering = False
+        if category == "intrinsic":
+            with QSignalBlocker(self.ramp_compare_first):
+                self.ramp_compare_first.clear()
+                for choice in figure_choices(result):
+                    if choice["kind"] == "rheobase":
+                        self.ramp_compare_first.addItem(choice["title"], choice["index"])
+            self.populate_ramp_second()
         if category == "infusion":
             self.moving_compare_first.blockSignals(True)
             self.moving_compare_first.clear()
@@ -1480,6 +1665,38 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
             self.show_page(self._return_tab)
             self._return_tab = None
         self.category_changed()
+
+    def populate_ramp_second(self, *_):
+        result = self.results.get("intrinsic")
+        first_index = self.ramp_compare_first.currentData()
+        second = self.ramp_compare_second
+        previous = second.currentData()
+        with QSignalBlocker(second):
+            second.clear()
+            if result is not None and first_index is not None:
+                first = result["groups"][first_index]
+                for choice in figure_choices(result):
+                    if choice["kind"] == "rheobase" and compatible_ramp_groups(first, result["groups"][choice["index"]]):
+                        second.addItem(choice["title"], choice["index"])
+                if previous is not None and second.findData(previous) >= 0:
+                    second.setCurrentIndex(second.findData(previous))
+        self.preview_ramp_compare()
+
+    def preview_ramp_compare(self, *_):
+        result = self.results.get("intrinsic")
+        first, second = self.ramp_compare_first.currentData(), self.ramp_compare_second.currentData()
+        self.clear_preview("ramp_compare")
+        if result is None or first is None or second is None:
+            self.ramp_compare_status.setText("Select two different treatments/doses with the same region, cell type and timepoint. "
+                                            "Only matching groups appear in the second list.")
+            return
+        choice = dict(kind="ramp_compare", index=first, second_index=second)
+        try:
+            self.show_figure("ramp_compare", make_figure(result, choice))
+            self.ramp_compare_status.setText("Uses complete cell-level pairs after exclusions. "
+                "Each compatible group comparison is also included when saving this category.")
+        except ValueError as error:
+            self.ramp_compare_status.setText(str(error))
 
     def populate_moving_second(self, *_):
         result = self.results.get("infusion")
@@ -1561,13 +1778,17 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         self.draw_native_ramp()
 
     def save(self):
+        if self.pupil_comparison_active():
+            self.pupil_comparison.export()
+            return
         if self.result is None or (self.active_category() == "infusion" and not self._display_valid) or (self.active_category() == "movement" and self._movement_group_dirty):
             return
         folder = QFileDialog.getExistingDirectory(self, "Choose group-analysis output root")
         if folder:
             self.figure_layout_changed()
             result, figures = deepcopy(self.result), self.save_figures.isChecked()
-            self.task(lambda log, cancel: save_group_results(result, folder, figures, cancel, log),
+            ai = figures and self.save_ai.isChecked()
+            self.task(lambda log, cancel: save_group_results(result, folder, figures, cancel, log, save_ai=ai),
                       lambda path: self.status.setText(f"Saved new group-analysis run: {path}"))
 
     def stop(self):

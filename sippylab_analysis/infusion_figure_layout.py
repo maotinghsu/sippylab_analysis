@@ -6,6 +6,7 @@ import hashlib
 import numpy as np
 from matplotlib import rc_context
 from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.text import Text
 
 from .analysis_helpers import _wrap_figure_titles
 
@@ -22,6 +23,13 @@ def layout_key(fig, family):
 
 def figure_legends(fig):
     return [ax.get_legend() for ax in fig.axes if ax.get_legend() is not None]+list(fig.legends)
+
+
+def set_default_figure_font(fig):
+    """Use one desktop font for generic labels; keep explicitly chosen fonts."""
+    for text in fig.findobj(match=Text):
+        if text.get_fontfamily() == ["sans-serif"]:
+            text.set_fontfamily("Arial")
 
 
 def capture_layout(fig, dpi=300):
@@ -85,6 +93,7 @@ def apply_layout(fig, config):
 
 
 def prepare_figure(fig, family, presets=None):
+    set_default_figure_font(fig)
     _wrap_figure_titles(fig)
     fig._layout_family = family
     fig._layout_key = layout_key(fig, family)
@@ -96,10 +105,16 @@ def prepare_figure(fig, family, presets=None):
 
 
 def save_exact_figure(fig, path, dpi=None):
-    """Preserve physical page dimensions; never crop the edited canvas."""
+    """Preserve the edited canvas and keep SVG labels as editable text."""
     path = Path(path)
-    if path.suffix.lower() not in {".png", ".svg", ".pdf"}:
-        raise ValueError("Choose PNG, SVG, or PDF")
-    with rc_context({"savefig.bbox": None}):
+    if path.suffix.lower() not in {".png", ".svg", ".pdf", ".ai"}:
+        raise ValueError("Choose PNG, SVG, PDF, or Adobe Illustrator (AI)")
+    if path.suffix.lower() == ".ai":
+        from .infusion_illustrator import save_ai_figure
+        return save_ai_figure(fig, path, dpi)
+    set_default_figure_font(fig)
+    # Match Go/NoGo exports: retain each label's font and position as live text
+    # for Inkscape, regardless of earlier plotting code's global SVG settings.
+    with rc_context({"savefig.bbox": None, "svg.fonttype": "none", "svg.image_inline": True}):
         fig.savefig(str(path), dpi=dpi or getattr(fig, "_export_dpi", 300), bbox_inches=None,
                     facecolor="white", transparent=False)

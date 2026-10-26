@@ -258,10 +258,11 @@ def test_condition_and_cell_type_separation_does_not_restrict_lfp():
     two["metadata"]["acquisition_start"] = "2026-09-14T11:00:00"
     two["metadata"].update(cell_type="D2", raw_cell_id="2", session_id="recording2", source_recording_id="recording2")
     groups = build_groups([one, two])
-    assert len([g for g in groups if g["signal"] == "vm"]) == 2
+    assert {(g["region"], g["cell_type"]) for g in groups if g["signal"] == "vm"} == {
+        ("DLS", "D1"), ("DLS", "D2"), ("DS", "D1"), ("DS", "D2")}
     assert len([g for g in groups if g["signal"] == "lfp"]) == 1
     two["metadata"]["dose_mg_kg"] = "15"
-    assert len(build_groups([one, two])) == 4
+    assert len(build_groups([one, two])) == 6
 
 
 def test_paired_statistics_and_incomplete_pairs():
@@ -325,10 +326,10 @@ def synthetic_result():
 def test_figures_and_versioned_export(tmp_path):
     result = synthetic_result()
     choices = figure_choices(result)
-    assert len(choices) == 33
-    assert sum(c["kind"] == "moving" for c in choices) == 3
+    assert len(choices) == 43
+    assert sum(c["kind"] == "moving" for c in choices) == 5
     assert sum(c["kind"] == "individual_moving" for c in choices) == 3
-    assert sum(c["kind"] == "power_series" for c in choices) == 2
+    assert sum(c["kind"] == "power_series" for c in choices) == 3
     assert sum(c["kind"] == "individual_power_series" for c in choices) == 2
     for choice in choices:
         fig = make_figure(result, choice)
@@ -355,9 +356,9 @@ def test_group_gui_select_preview_and_invalidate(app, saved_dataset):
         assert window.tabs.count() == 4 and window.table.rowCount() == 1
         window.analysis_ready(synthetic_result())
         app.processEvents()
-        assert window.selectors["vm"].count() == 4
+        assert window.selectors["vm"].count() == 7
         assert window.individual_selectors["vm"].count() == 3
-        assert window.selectors["power"].count() == 8
+        assert window.selectors["power"].count() == 12
         assert window.individual_selectors["power"].count() == 8
         assert set(window.figures) == {"vm", "vm_individual", "vm_compare", "power", "power_individual",
                                        "variability", "intervals", "intervals_individual"}

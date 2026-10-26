@@ -111,7 +111,7 @@ def test_raw_power_plots_and_exports_match_analysis(tmp_path):
     choices = figure_choices(result)
     assert not any(c.get("metric") == "power" and c["tab"] == "vm" for c in choices)
     curves = [c for c in choices if c["kind"] in {"power_series", "individual_power_series"}]
-    assert len(curves) == 4
+    assert len(curves) == 5  # Vm DLS/DS, LFP RSC, and two individual curves.
     for choice in curves:
         figure = make_figure(result, choice)
         line = next(line for line in figure.axes[0].lines if line.get_label() in {"Recording", "Group mean"})

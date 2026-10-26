@@ -190,7 +190,9 @@ def build_aligned_session(video_session, tracking, wavesurfer, do3_csv, metadata
                     baseline_statistics={n: baseline[n] for n in ("pupil", "whisker", "face")},
                     pupil_settings=result.pupil_settings, gap_QC=video_session.report)),
                 piezo=dict(source="Harp PiezoTrace.csv", samples=piezo,
-                           baseline_statistics=baseline["piezo"], gap_QC=interval_report(piezo.harp_elapsed_s)),
+                           baseline_statistics=baseline["piezo"],
+                           gap_QC=deepcopy(video_session.report.get("piezo")
+                                           or interval_report(piezo.harp_elapsed_s))),
                 infusions=dict(measured_WS=measured, original_DO2_CSV_events=video_session.infusions))
 
 

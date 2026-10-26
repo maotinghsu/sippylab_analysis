@@ -13,7 +13,8 @@ from PyQt5.QtWidgets import QDialog, QMessageBox
 from sippylab_analysis import infusion_gui as gui
 from sippylab_analysis.infusion_alignment import build_aligned_session
 from sippylab_analysis.infusion_dataset import (SCHEMA_VERSION, new_dataset, add_lfp_session,
-    save_dataset, load_dataset, iter_sessions, get_session, dataset_with_edited_session, validate_dataset)
+    save_dataset, load_dataset, iter_sessions, get_session, dataset_with_edited_session, validate_dataset,
+    validate_session)
 from sippylab_analysis.infusion_intrinsic import read_recording, behavior_channels
 from sippylab_analysis.infusion_saved_qc import SavedInfusionQC
 from sippylab_analysis.infusion_signals import available_signals, waveform_sample_count
@@ -233,15 +234,18 @@ def test_lfp_publication_guards(lfp_session, change, message):
         add_lfp_session(new_dataset("MTH146"), "LFP_0001", lfp_session)
 
 
-def test_lfp_storage_empty_cells_and_header_only_intrinsics(lfp_session, tmp_path):
+@pytest.mark.parametrize("version", ["infusion_intermediate_v3", SCHEMA_VERSION])
+def test_lfp_storage_empty_cells_and_header_only_intrinsics(lfp_session, tmp_path, version):
     dataset = new_dataset("MTH146")
     add_lfp_session(dataset, "LFP_0001", lfp_session)
+    dataset["metadata"]["schema_version"] = version
     destination = save_dataset(dataset, tmp_path)
     restored = load_dataset(destination)
+    assert restored["metadata"]["schema_version"] == version
     assert not restored["cells"]
     assert list(restored["lfp_sessions"]) == ["LFP_0001"]
     with h5py.File(destination) as handle:
-        assert handle.attrs["schema_version"] == SCHEMA_VERSION
+        assert handle.attrs["schema_version"] == version
         group = handle["lfp_sessions/LFP_0001"]
         assert "vm_mV" not in group["wavesurfer"]
         assert "ramps" not in group and "intrinsic_properties" not in group
@@ -252,6 +256,52 @@ def test_lfp_storage_empty_cells_and_header_only_intrinsics(lfp_session, tmp_pat
     assert summary.intrinsic_status.tolist() == ["not_applicable_no_patch"]
     with pytest.raises(ValueError, match="already exists"):
         add_lfp_session(dataset, "LFP_0001", lfp_session)
+
+
+@pytest.mark.parametrize("version", ["infusion_intermediate_v3", SCHEMA_VERSION])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_saved_lfp_schemas_load_directly_into_group_analysis(lfp_session, acquisition, tmp_path, version, mixed):
+    from sippylab_analysis.infusion_group import read_catalog, analyze_datasets, GroupParameters
+    lfp_session["metadata"]["recording_date"] = "2026-09-14"
+    dataset = dataset_for(aligned_session(acquisition)) if mixed else new_dataset("MTH146")
+    add_lfp_session(dataset, "LFP_0001", lfp_session)
+    destination = save_dataset(dataset, tmp_path)
+    # Represent a file written before the current schema was introduced.
+    # Both schema markers must agree, exactly as in a real saved v3 file.
+    with h5py.File(destination, "r+") as handle:
+        handle.attrs["schema_version"] = version
+        handle["metadata/schema_version"][()] = version
+    digest = hashlib.sha256(destination.read_bytes()).hexdigest()
+    restored = load_dataset(destination)
+    assert restored["metadata"]["schema_version"] == version
+    assert len(restored["cells"]) == int(mixed)
+    rows = [row for row in read_catalog([destination]) if row["recording_mode"] == "lfp_only"]
+    assert len(rows) == 1 and rows[0]["schema"] == version
+    result = analyze_datasets(rows, GroupParameters(pre_start_s=-10., post_end_s=12.,
+                             lfp_filter_enabled=False), analysis_category="infusion")
+    assert len(result["records"]) == 1 and not result["skipped"]
+    assert set(result["records"][0]["signals"]) == {"lfp"}
+    assert len(result["groups"]) == 1 and result["groups"][0]["signal"] == "lfp"
+    assert result["groups"][0]["region"] == "DLS"
+    assert len(result["groups"][0]["units"]) == 1
+    pre = result["records"][0]["signals"]["lfp"]["windows"]["pre"]
+    fs = lfp_session["wavesurfer"]["sampling_rate_hz"]
+    values = lfp_session["wavesurfer"]["lfp_uV"]
+    times = np.arange(len(values)) / fs
+    onset = lfp_session["infusions"]["measured_WS"]["onset_s"][0]
+    assert pre["mean"] == pytest.approx(values[(times >= onset - 10.) & (times < onset)].mean())
+    assert hashlib.sha256(destination.read_bytes()).hexdigest() == digest
+
+
+@pytest.mark.parametrize("version", ["infusion_intermediate_v1", "infusion_intermediate_v2"])
+def test_older_schemas_cannot_contain_lfp_only_sessions(lfp_session, version):
+    dataset = new_dataset("MTH146")
+    add_lfp_session(dataset, "LFP_0001", lfp_session)
+    dataset["metadata"]["schema_version"] = version
+    with pytest.raises(ValueError, match="LFP-only sessions require infusion_intermediate_v3"):
+        validate_dataset(dataset)
+    with pytest.raises(ValueError, match="LFP-only sessions require infusion_intermediate_v3"):
+        validate_session(lfp_session, version)
 
 
 def test_mixed_dataset_versioned_edit_preserves_both_recording_types(lfp_session, acquisition, tmp_path):

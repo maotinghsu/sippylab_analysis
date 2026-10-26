@@ -25,6 +25,9 @@ from .infusion_group_power import power_series, build_power_groups
 from .infusion_group_identity import (group_unit, unit_type, trial_fields,
                                      resolve_lfp_regions, contributing_mice, select_lfp_trials, lfp_group_records)
 from .infusion_linked import session_start
+from .infusion_group_membership import GroupExclusions, group_regions, matches_group, exclusion_audit
+from .infusion_group_ramp_exclusions import RampGroupExclusions, ramp_exclusion_audit
+from .infusion_group_ramp_comparison import build_ramp_comparisons
 from .infusion_group_movement import (MOVEMENT_TYPES, MovementParameters, MovementGroupParameters,
     analyze_movement, build_movement_groups, attach_followup_movement_groups, review_signature)
 
@@ -167,6 +170,9 @@ def read_catalog(paths, log=lambda message: None, cancel=lambda: False):
                         vm_region=str(region.get("whole_cell") or ""),
                         lfp_region=str(info.get("lfp_region") or region.get("lfp") or ""),
                         baseline_reference=info.get("baseline_reference", {}))
+                    onsets = session.get("infusions/measured_WS/onset_s")
+                    row["has_measured_infusion"] = bool(onsets is not None and
+                        np.isfinite(np.asarray(_read_node(onsets), float)).any())
                     for name in ("vm_region", "lfp_region"):
                         if row[name].upper() == "RSP":
                             row[name] = "RSC"
@@ -196,17 +202,60 @@ def read_catalog(paths, log=lambda message: None, cancel=lambda: False):
     return rows
 
 
+def category_selection_rows(rows, category):
+    """Apply the category's signal selections without changing catalog rows."""
+    if category not in {"all", "movement", "infusion", "intrinsic"}:
+        raise ValueError("Unknown analysis category")
+    effective = []
+    for source in rows:
+        row = dict(source, _analysis_category=category)
+        if category == "infusion":
+            row.update(include_ramp=False, include_movement=False)
+        elif category == "intrinsic":
+            row.update(include_vm=False, include_lfp=False, include_movement=False)
+        elif category == "movement":
+            row["include_ramp"] = False
+            if not row.get("include_movement"):
+                row.update(include_vm=False, include_lfp=False)
+        effective.append(row)
+    return effective
+
+
+class RevisionSelectionError(ValueError):
+    """Expose all conflicting table rows for an explicit revision choice."""
+    def __init__(self, conflicts):
+        self.row_indices = tuple(index for copies in conflicts.values() for index, _ in copies)
+        lines = []
+        for (mouse, date, source), copies in conflicts.items():
+            lines.append(f"Select only one saved version of {mouse} / {source} ({date}).")
+            for index, row in copies:
+                signals = ", ".join(signal.upper() for signal in ("vm", "lfp", "ramp", "movement")
+                                    if row.get("include_" + signal))
+                lines.append(f"Row {index + 1}: {row['path']}\n  Recording: {row['session_id']} | Selected: {signals}")
+        lines.append("In the highlighted rows, keep the copy you want to use and uncheck Vm, LFP, Ramp and Movement "
+                     "on the other copies. Then run the analysis again. Group exclusions keep individual recordings "
+                     "selected, so they do not resolve duplicate saved versions.")
+        super().__init__("\n\n".join(lines))
+
+
+def validate_source_revisions(rows):
+    """Shared acquisition-revision check, independent of analysis signal gates."""
+    revisions = defaultdict(list)
+    for index, row in enumerate(rows):
+        if any(row.get("include_"+signal) for signal in ("vm", "lfp", "ramp", "movement")):
+            revisions[recording_key(row)].append((index, row))
+    conflicts = {key: copies for key, copies in revisions.items() if len(copies) > 1}
+    if conflicts:
+        raise RevisionSelectionError(conflicts)
+
+
 def validate_selection(rows):
+    validate_source_revisions(rows)
     selected = [dict(r) for r in rows if any(r.get("include_"+s) for s in ("vm", "lfp", "ramp", "movement"))]
     if not selected:
         raise ValueError("Select at least one recording/signal")
     resolve_lfp_regions(selected)
-    seen = set()
     for row in selected:
-        key = recording_key(row)
-        if key in seen:
-            raise ValueError(f"Select only one saved version of {row['mouse_id']} / {row['source_recording_id']}")
-        seen.add(key)
         if not row["recording_date"]:
             raise ValueError(f"Missing acquisition date for {row['session_id']}; update the source metadata before grouping cells")
         for signal in ("vm", "lfp"):
@@ -829,20 +878,24 @@ def build_moving_groups(units, signal):
                 window_s=width, step_s=step, units=results, metrics=summary)
 
 
-def build_groups(records):
+def build_groups(records, group_exclusions=None):
     """Weight Vm cells equally; retain one first LFP trial per mouse/condition."""
-    lfp_members = {id(r) for r in lfp_group_records(records)}
+    exclusions = GroupExclusions.from_value(group_exclusions)
+    lfp_members = {id(r) for r in lfp_group_records(records, exclusions)}
     grouped = defaultdict(list)
     for record in records:
         if record.get("linked_followup"):
             continue
         meta = record["metadata"]
         for signal in record["signals"]:
+            if not exclusions.includes(meta, signal):
+                continue
             if signal == "lfp" and id(record) not in lfp_members:
                 continue
-            group_key = (signal, meta["treatment"], meta["dose_mg_kg"], meta[signal+"_region"],
-                         meta["cell_type"] if signal == "vm" else "")
-            grouped[group_key].append(record)
+            for region in group_regions(meta, signal):
+                group_key = (signal, meta["treatment"], meta["dose_mg_kg"], region,
+                             meta["cell_type"] if signal == "vm" else "")
+                grouped[group_key].append(record)
     groups = []
     for key, members in sorted(grouped.items()):
         signal = key[0]
@@ -943,6 +996,7 @@ def build_groups(records):
                 meta = later["metadata"]
                 link = meta.get("baseline_reference", {})
                 if (later.get("linked_followup") and "vm" in later["signals"] and
+                    exclusions.includes(meta, "vm") and matches_group(meta, group) and
                     (meta["path"], meta["raw_cell_id"], link.get("session_id")) in identities):
                     interval_units[group_unit(meta, "vm")].append(later)
             group["bins"] = build_bin_groups(interval_units, "vm")
@@ -950,8 +1004,9 @@ def build_groups(records):
 
 
 
-def attach_followup_groups(groups, records):
+def attach_followup_groups(groups, records, group_exclusions=None):
     """Add a third observation while retaining one row per biological unit."""
+    exclusions = GroupExclusions.from_value(group_exclusions)
     sources = {(r["metadata"]["path"], r["metadata"]["raw_cell_id"], r["metadata"]["session_id"]): r
                for r in records if not r.get("linked_followup")}
     for group in groups:
@@ -963,16 +1018,15 @@ def attach_followup_groups(groups, records):
             if not later.get("linked_followup") or signal not in later["signals"]:
                 continue
             meta = later["metadata"]
-            if (meta["treatment"], meta["dose_mg_kg"], meta[signal+"_region"],
-                    meta["cell_type"] if signal == "vm" else "") != (
-                    group["treatment"], group["dose_mg_kg"], group["region"], group["cell_type"]):
+            if not exclusions.includes(meta, signal) or not matches_group(meta, group):
                 continue
             link = meta["baseline_reference"]
             source = sources.get((meta["path"], meta["raw_cell_id"], link["session_id"]))
             if source is None or signal not in source["signals"]:
                 continue
             unit = group_unit(source["metadata"], signal)
-            if signal == "lfp" and list(unit) not in [u["unit"] for u in group["units"]]:
+            if (not exclusions.includes(source["metadata"], signal)
+                    or list(unit) not in [u["unit"] for u in group["units"]]):
                 continue
             grouped[unit].append((source["signals"][signal], later["signals"][signal],
                                   link["elapsed_from_infusion_s"], meta["session_id"]))
@@ -1011,7 +1065,8 @@ def attach_followup_groups(groups, records):
 
 
 def analyze_datasets(rows, parameters=None, log=lambda message: None, cancel=lambda: False,
-                     movement_parameters=None, movement_group_parameters=None, analysis_category="all"):
+                     movement_parameters=None, movement_group_parameters=None, analysis_category="all",
+                     group_exclusions=None, ramp_exclusions=None):
     if analysis_category not in {"all", "movement", "infusion", "intrinsic"}:
         raise ValueError("Unknown analysis category")
     parameters = parameters or GroupParameters()
@@ -1032,22 +1087,13 @@ def analyze_datasets(rows, parameters=None, log=lambda message: None, cancel=lam
     if analysis_category in {"all", "movement"}:
         movement_parameters.validate()
         movement_group_parameters.validate()
-    effective_rows = []
-    lfp_selection = select_lfp_trials(rows) if analysis_category != "intrinsic" else []
+    exclusions = GroupExclusions.from_value(group_exclusions)
+    selected = validate_selection(category_selection_rows(rows, analysis_category))
+    ramp_exclusions = RampGroupExclusions.from_value(ramp_exclusions)
+    lfp_selection = select_lfp_trials(rows, exclusions) if analysis_category != "intrinsic" else []
     selected_lfp_ids = {item["trial_id"] for item in lfp_selection if item["included"]}
-    for source_row in rows:
-        row = dict(source_row, _analysis_category=analysis_category)
+    for row in selected:
         row["lfp_group_selected"] = trial_fields(row)["trial_id"] in selected_lfp_ids
-        if analysis_category == "infusion":
-            row.update(include_ramp=False, include_movement=False)
-        elif analysis_category == "intrinsic":
-            row.update(include_vm=False, include_lfp=False, include_movement=False)
-        elif analysis_category == "movement":
-            row["include_ramp"] = False
-            if not row.get("include_movement"):
-                row.update(include_vm=False, include_lfp=False)
-        effective_rows.append(row)
-    selected = validate_selection(effective_rows)
     for row in selected:
         if row.get("include_movement"):
             signature = review_signature(row, movement_parameters)
@@ -1109,18 +1155,28 @@ def analyze_datasets(rows, parameters=None, log=lambda message: None, cancel=lam
                 skipped.append(dict(metadata=dict(row), signal="continuous", reason=str(error)))
         del dataset
     check_cancel(cancel)
-    groups = build_groups(records)+build_ramp_groups(records)
-    attach_followup_groups(groups, records)
-    movement_groups = build_movement_groups([r for r in records if not r.get("linked_followup")], movement_group_parameters)
-    attach_followup_movement_groups(movement_groups, records, movement_group_parameters.min_events_per_unit_period)
+    groups = build_groups(records, exclusions)+build_ramp_groups(records, exclusions, ramp_exclusions)
+    attach_followup_groups(groups, records, exclusions)
+    movement_groups = build_movement_groups([r for r in records if not r.get("linked_followup")],
+                                           movement_group_parameters, exclusions)
+    attach_followup_movement_groups(movement_groups, records, movement_group_parameters.min_events_per_unit_period,
+                                   exclusions)
     from .infusion_group_movement import build_movement_bin_groups
     return dict(analysis_category=analysis_category, parameters=asdict(parameters), movement_parameters=asdict(movement_parameters),
                 movement_group_parameters=asdict(movement_group_parameters),
                 selection=rows, records=records, skipped=skipped, lfp_trial_selection=lfp_selection,
+                group_exclusions=asdict(exclusions), group_exclusion_audit=exclusion_audit(selected, exclusions),
+                ramp_exclusions=asdict(ramp_exclusions),
+                ramp_exclusion_audit=ramp_exclusion_audit(records, exclusions, ramp_exclusions),
                 groups=groups,
+                ramp_comparisons=build_ramp_comparisons(groups),
                 movement_groups=movement_groups,
-                movement_bin_groups=build_movement_bin_groups(records),
-                methods=dict(lfp_grouping="Earliest selected infusion trial per mouse/treatment/dose; no replacement for missing metrics; equal mouse means/SEM; descriptive statistics only",
+                movement_bin_groups=build_movement_bin_groups(records, exclusions),
+                methods=dict(ds_grouping="DMS and DLS whole-cell records pooled within cells, then equal cell weights; original regional groups retained",
+                    group_exclusions="Group-only: mice affect all signals; mouse/date/raw-cell exclusions affect Vm and ramps; individual records retained",
+                    ramp_exclusions="Recording-period exclusions applied before pooling; Following uses its source PRE and saved later POST; complete pairs only",
+                    ramp_comparison="Independent cell changes; matching region/type/timepoint; two-sided Mann–Whitney U, unadjusted; complete pairs only",
+                    lfp_grouping="Earliest selected infusion trial per mouse/treatment/dose; no replacement for missing metrics; equal mouse means/SEM; descriptive statistics only",
                     sd="Within-window population SD, ddof=0; Vm repeats averaged within cells, LFP uses first trials",
                     movement="Reviewed pre-infusion-reference onset z-score; valid-camera-time event rates; complete, baseline-subtracted event-aligned epochs",
                     power_normalization="Absolute PSD and power in mV²/Hz, mV² (Vm) and µV²/Hz, µV² (LFP); recorded Vm with APs retained and unfiltered LFP; no temporal smoothing.",

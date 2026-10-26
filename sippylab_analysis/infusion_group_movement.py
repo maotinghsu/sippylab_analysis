@@ -9,6 +9,7 @@ import numpy as np
 from .infusion_dataset import get_session, load_dataset
 from .infusion_group_traces import check_source, lfp_preview
 from .infusion_group_identity import group_unit, unit_type, trial_fields, contributing_mice, lfp_group_records
+from .infusion_group_membership import GroupExclusions, group_regions, matches_group
 from .infusion_trimming import analysis_view
 from .video_storage import check_cancel
 
@@ -244,13 +245,16 @@ def analyze_movement(session, row, parameters, group_parameters, processed, appr
                 group_trace_hz=GROUP_TRACE_HZ)
 
 
-def build_movement_bin_groups(records):
+def build_movement_bin_groups(records, group_exclusions=None):
     """Counts/exposure within each mouse, then equal mouse means per interval."""
     from .infusion_group import mean_finite
+    exclusions = GroupExclusions.from_value(group_exclusions)
     grouped = defaultdict(list)
     seen = set()
     for record in records:
         meta = record["metadata"]
+        if not exclusions.includes(meta, "rate"):
+            continue
         identity = (meta["mouse_id"], meta["recording_date"], meta.get("source_recording_id") or meta["session_id"])
         for name, info in record.get("movement", {}).get("types", {}).items():
             if info.get("review") != "approved" or not info.get("bins") or (identity, name) in seen:
@@ -290,29 +294,35 @@ def build_movement_bin_groups(records):
     return groups
 
 
-def build_movement_groups(records, parameters=None):
+def build_movement_groups(records, parameters=None, group_exclusions=None):
     """Pool events within Vm cells/LFP trials and exposure within mice."""
     from .infusion_group import mean_finite, paired_statistics
     parameters = parameters or MovementGroupParameters()
     parameters.validate()
     minimum = parameters.min_events_per_unit_period
+    exclusions = GroupExclusions.from_value(group_exclusions)
     grouped = defaultdict(list)
-    lfp_members = {id(r) for r in lfp_group_records(records)}
+    lfp_members = {id(r) for r in lfp_group_records(records, exclusions)}
     for record in records:
         movement = record.get("movement")
         if not movement:
             continue
         meta = record["metadata"]
+        if not exclusions.includes(meta, "rate"):
+            continue
         for name, info in movement["types"].items():
             if info["review"] != "approved":
                 continue
             grouped[("rate", name, meta["treatment"], meta["dose_mg_kg"], "", "")].append(record)
             for signal in ("vm", "lfp"):
+                if not exclusions.includes(meta, signal):
+                    continue
                 if signal == "lfp" and id(record) not in lfp_members:
                     continue
                 if any(signal in p["traces"] for p in info["periods"].values()):
-                    grouped[(signal, name, meta["treatment"], meta["dose_mg_kg"],
-                             meta[signal+"_region"], meta["cell_type"] if signal == "vm" else "")].append(record)
+                    for region in group_regions(meta, signal):
+                        grouped[(signal, name, meta["treatment"], meta["dose_mg_kg"],
+                                 region, meta["cell_type"] if signal == "vm" else "")].append(record)
     result = []
     for key, members in sorted(grouped.items()):
         signal, name, treatment, dose, region, cell_type = key
@@ -384,9 +394,10 @@ def build_movement_groups(records, parameters=None):
     return result
 
 
-def attach_followup_movement_groups(groups, records, minimum):
+def attach_followup_movement_groups(groups, records, minimum, group_exclusions=None):
     """Attach later events to existing biological units without incrementing N."""
     from .infusion_group import mean_finite, paired_statistics
+    exclusions = GroupExclusions.from_value(group_exclusions)
     references = {(r["metadata"]["path"], r["metadata"]["raw_cell_id"], r["metadata"]["session_id"]): r["metadata"]
                   for r in records if not r.get("linked_followup")}
     for group in groups:
@@ -396,9 +407,7 @@ def attach_followup_movement_groups(groups, records, minimum):
             if not record.get("linked_followup") or not record.get("movement"):
                 continue
             meta = record["metadata"]
-            if (meta["treatment"], meta["dose_mg_kg"]) != (group["treatment"], group["dose_mg_kg"]):
-                continue
-            if signal != "rate" and (meta[signal+"_region"], meta["cell_type"] if signal == "vm" else "") != (group["region"], group["cell_type"]):
+            if not exclusions.includes(meta, signal) or not matches_group(meta, group):
                 continue
             info = record["movement"]["types"][name]
             if info["review"] != "approved":
@@ -407,6 +416,8 @@ def attach_followup_movement_groups(groups, records, minimum):
             if signal == "lfp" and reference is None:
                 continue
             unit = group_unit(reference if signal == "lfp" else meta, signal)
+            if reference is not None and not exclusions.includes(reference, signal):
+                continue
             later_by_unit[unit].append(info["periods"]["followup"])
         if not later_by_unit:
             continue

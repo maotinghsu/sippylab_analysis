@@ -4,6 +4,7 @@ import re
 from pathlib import Path
 
 import numpy as np
+from .infusion_group_membership import GroupExclusions
 
 
 def trial_key(row):
@@ -38,12 +39,14 @@ def unit_type(signal):
     return "trial" if signal == "lfp" else "cell" if signal == "vm" else "mouse"
 
 
-def select_lfp_trials(rows):
+def select_lfp_trials(rows, group_exclusions=None):
     """Choose the earliest selected source trial, before any metric/QC gates."""
     from collections import defaultdict
     grouped = defaultdict(dict)
+    exclusions = GroupExclusions.from_value(group_exclusions)
     for row in rows:
-        if not row.get("include_lfp", True) or row.get("baseline_reference", {}).get("role") == "followup":
+        if (not exclusions.includes(row, "lfp") or not row.get("include_lfp", True)
+                or row.get("baseline_reference", {}).get("role") == "followup"):
             continue
         key = (str(row["mouse_id"]), str(row["treatment"]), format(float(row["dose_mg_kg"]), "g"))
         grouped[key].setdefault(trial_fields(row)["trial_id"], row)
@@ -84,9 +87,10 @@ def select_lfp_trials(rows):
     return audit
 
 
-def lfp_group_records(records):
+def lfp_group_records(records, group_exclusions=None):
     """Retain the fixed first-trial cohort; direct callers use the same policy."""
-    originals = [r for r in records if not r.get("linked_followup")]
+    exclusions = GroupExclusions.from_value(group_exclusions)
+    originals = [r for r in records if not r.get("linked_followup") and exclusions.includes(r["metadata"], "lfp")]
     if all("lfp_group_selected" in r["metadata"] for r in originals):
         return [r for r in originals if r["metadata"]["lfp_group_selected"]]
     candidates = [r["metadata"] for r in originals if r["metadata"].get("include_lfp", True)]

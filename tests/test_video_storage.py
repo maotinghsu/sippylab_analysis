@@ -37,14 +37,27 @@ def save_test_labels(folder, name="CollectedData_MTH.h5", frames=(0,)):
 
 
 @pytest.mark.parametrize("name,treatment,dose", [
+    ("MTH144_Cocaine3_2026-09-10T10-56-55", "Cocaine", "3"),
+    ("MTH144_Cocaine10_2026-09-10T10-56-55", "Cocaine", "10"),
     ("MTH144_Cocaine15_2026-09-10T10-56-55", "Cocaine", "15"),
     ("MTH144_Ketamine25_2026-09-10T10-56-55", "Ketamine", "25"),
     ("MTH144_Saline_2026-09-10T10-56-55", "Saline", "0"),
     ("MTH144_Cocaine7.50_2026-09-10T10-56-55", "Cocaine", "7.5"),
+    ("MTH144_Cocaine100.0_2026-09-10T10-56-55", "Cocaine", "100"),
+    ("MTH144_Cocaine10000_2026-09-10T10-56-55", "Cocaine", "10000"),
+    ("MTH144_Cocaine001_2026-09-10T10-56-55", "Cocaine", "0.01"),
+    ("MTH144_cocaine075_2026-09-10T10-56-55", "cocaine", "0.75"),
+    ("MTH144_Cocaine100_2026-09-10T10-56-55", "Cocaine", "1"),
+    ("MTH144_Cocaine150_2026-09-10T10-56-55", "Cocaine", "1.5"),
+    ("MTH144_Cocaine1000_2026-09-10T10-56-55", "Cocaine", "10"),
+    ("MTH144_Cocaine1500_2026-09-10T10-56-55", "Cocaine", "15"),
+    ("MTH144_Ketamine2500_2026-09-10T10-56-55", "Ketamine", "25"),
+    ("MTH144_Saline000_2026-09-10T10-56-55", "Saline", "0"),
 ])
 def test_parse_treatment_and_dose(name, treatment, dose):
     info = parse_recording_info(name)
     assert info.treatment == treatment and info.dose_mg_kg == dose
+    assert info.mouse_id == "MTH144" and info.recording_date == "2026-09-10"
     assert str(info.relative_folder).replace("\\", "/") == f"{treatment}/{dose}mg_kg/2026-09-10_MTH144"
 
 

@@ -3,12 +3,13 @@ from copy import deepcopy
 from dataclasses import asdict
 from types import SimpleNamespace
 import sys
+import xml.etree.ElementTree as ET
 
 import h5py
 import numpy as np
 import pytest
 from PIL import Image
-from matplotlib import rc_context
+from matplotlib import rc_context, rcParams
 from matplotlib.figure import Figure
 from PyQt5.QtCore import Qt, QSettings, QCoreApplication, QEvent
 
@@ -151,6 +152,58 @@ def sample_figure():
     return fig
 
 
+def test_svg_keeps_individual_labels_fonts_and_panel_groups(tmp_path):
+    fig = sample_figure()
+    fig.suptitle("Editable infusion\nSecond title line", fontsize=16, fontweight="bold")
+    fig.axes[1].set_xlabel("Time (s)")
+    fig.axes[1].set_ylabel("Vm (mV)")
+    fig.axes[2].set_ylabel("PSD (µV²/Hz)")
+    label = fig.axes[1].text(.2, .8, "Infusion Δ", transform=fig.axes[1].transAxes,
+                             fontfamily="DejaVu Serif", fontsize=13, fontstyle="italic")
+    fig.axes[1].text(.7, .2, r"$10^{-3}$", transform=fig.axes[1].transAxes)
+    prepare_figure(fig, "editable_svg")
+    positions = [ax.get_position().bounds for ax in fig.axes]
+    output = tmp_path/"editable.svg"
+    with rc_context({"svg.fonttype": "path", "savefig.bbox": "tight"}):
+        save_exact_figure(fig, output)
+        assert rcParams["svg.fonttype"] == "path"
+        assert rcParams["savefig.bbox"] == "tight"
+    root = ET.parse(output).getroot()
+    ns = {"svg": "http://www.w3.org/2000/svg"}
+    texts = root.findall(".//svg:text", ns)
+    content = ["".join(text.itertext()).strip() for text in texts]
+    for expected in ("Editable infusion", "Second title line", "Time (s)", "Vm (mV)",
+                     "PSD (µV²/Hz)", "Infusion Δ", "Trace"):
+        assert content.count(expected) == 1
+    annotation = texts[content.index("Infusion Δ")]
+    assert "DejaVu Serif" in annotation.attrib["style"]
+    assert "italic" in annotation.attrib["style"] and "13px" in annotation.attrib["style"]
+    assert root.findall(".//svg:tspan", ns)  # Scientific notation remains text too.
+    groups = root.findall(".//svg:g", ns)
+    text_groups = [group for group in groups if group.get("id", "").startswith("text_")]
+    assert text_groups
+    assert all(group.findall(".//svg:text", ns) for group in text_groups)
+    assert all(not group.findall(".//svg:use", ns) for group in text_groups)
+    assert len([g for g in groups if g.get("id", "").startswith("axes_")]) == 3
+    assert root.attrib["viewBox"] == "0 0 576 432"
+    assert (root.attrib["width"], root.attrib["height"]) == ("576pt", "432pt")
+    np.testing.assert_allclose([ax.get_position().bounds for ax in fig.axes], positions)
+    assert label.get_fontfamily() == ["DejaVu Serif"]
+    fig.clear()
+
+
+def test_failed_export_restores_global_settings(tmp_path, monkeypatch):
+    fig = Figure()
+    def fail(*args, **kwargs):
+        raise OSError("Export unavailable")
+    monkeypatch.setattr(fig, "savefig", fail)
+    with rc_context({"svg.fonttype": "path", "savefig.bbox": "tight"}):
+        with pytest.raises(OSError, match="Export unavailable"):
+            save_exact_figure(fig, tmp_path/"failed.svg")
+        assert rcParams["svg.fonttype"] == "path"
+        assert rcParams["savefig.bbox"] == "tight"
+
+
 def test_popup_edits_persist_and_export_exact_dimensions(app, tmp_path, monkeypatch):
     settings = GroupSettings(QSettings(str(tmp_path/"layouts.ini"), QSettings.IniFormat))
     popup = FigurePopup(settings)
@@ -232,7 +285,7 @@ def test_toolbar_save_after_layout_reparenting(app, tmp_path, monkeypatch, exten
         popup.height.setValue(7.)
         popup.dpi.setValue(100)
         before = len(validations)
-        with rc_context({"savefig.bbox": "tight"}):
+        with rc_context({"savefig.bbox": "tight", "svg.fonttype": "path"}):
             popup.toolbar._actions["save_figure"].trigger()
         assert not errors
         assert len(validations) == before + 2  # Source checked before and after the dialog.
@@ -241,7 +294,9 @@ def test_toolbar_save_after_layout_reparenting(app, tmp_path, monkeypatch, exten
             with Image.open(output) as image:
                 assert image.size == (900, 700)
         elif extension == "svg":
-            assert '<svg ' in output.read_text(encoding="utf-8")
+            root = ET.parse(output).getroot()
+            assert root.findall(".//{http://www.w3.org/2000/svg}text")
+            assert root.attrib["viewBox"] == "0 0 648 504"
         else:
             assert output.read_bytes().startswith(b"%PDF-")
     finally:
@@ -272,10 +327,13 @@ def test_batch_export_reuses_popup_preset_and_saves_it_in_hdf5(app, tmp_path, mo
     config.update(width=8., height=7.)
     result["display_settings"] = dict(figure_layouts={fig._layout_key: config})
     monkeypatch.setattr(plots, "figure_choices", lambda _: [choice])
-    folder = plots.save_group_results(result, tmp_path, save_figures=True)
+    with rc_context({"svg.fonttype": "path"}):
+        folder = plots.save_group_results(result, tmp_path, save_figures=True)
     with Image.open(next(folder.rglob("*.png"))) as image:
         assert image.size == (800, 700)
-    assert list(folder.rglob("*.svg"))
+    root = ET.parse(next(folder.rglob("*.svg"))).getroot()
+    assert root.findall(".//{http://www.w3.org/2000/svg}text")
+    assert root.attrib["viewBox"] == "0 0 576 504"
     with h5py.File(folder/"group_results.h5") as handle:
         restored = _read_node(handle["display_settings"])
         assert restored["figure_layouts"][fig._layout_key]["width"] == 8.

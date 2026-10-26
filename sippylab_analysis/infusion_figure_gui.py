@@ -96,7 +96,13 @@ def dockify(layout, settings, key, fixed_layouts=()):
         host.add_panel(title, widget)
     for dock in host.docks:
         menu.addAction(dock.toggleViewAction())
-    layout.addWidget(host, 1)
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+    scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+    scroll.setWidget(host)
+    host.scroll_area = scroll
+    layout.addWidget(scroll, 1)
     host.finish()
     return host
 
@@ -398,13 +404,13 @@ class FigurePopup(QMainWindow):
         if not self.validate_source():
             return
         try:
-            path, selected = QFileDialog.getSaveFileName(self, "Save figure", "figure.png", "PNG (*.png);;SVG (*.svg);;PDF (*.pdf)")
+            path, selected = QFileDialog.getSaveFileName(self, "Save figure", "figure.png", "PNG (*.png);;SVG (*.svg);;PDF (*.pdf);;Adobe Illustrator (*.ai)")
             if not path:
                 return
             if not self.validate_source():
                 return
             if not Path(path).suffix:
-                path += ".svg" if selected.startswith("SVG") else ".pdf" if selected.startswith("PDF") else ".png"
+                path += ".ai" if selected.startswith("Adobe Illustrator") else ".svg" if selected.startswith("SVG") else ".pdf" if selected.startswith("PDF") else ".png"
             save_exact_figure(self.figure, path, self.dpi.value())
         except (ValueError, OSError) as error:
             QMessageBox.warning(self, "Figure export", str(error))

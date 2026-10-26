@@ -111,7 +111,8 @@ def test_following_ramps_ignore_own_pre_and_keep_timepoints_separate():
     first = ramp_record("later1", [], [30]*4, original)
     second = ramp_record("later2", [999]*4, [40]*4, original)
     groups = build_ramp_groups([original, first, second])
-    assert len(groups) == 3
+    assert {(g["region"], g["period_labels"][1]) for g in groups} == {
+        (region, label) for region in ("DLS", "DS") for label in ("POST", "Following 1", "Following 2")}
     by_label = {g["period_labels"][1]: g for g in groups}
     for label, value in (("POST", 20), ("Following 1", 30), ("Following 2", 40)):
         np.testing.assert_equal(by_label[label]["units"][0]["rheobase_pair"], [10, value])
@@ -166,7 +167,7 @@ def test_saved_following_link_and_invalid_override():
     original = ramp_record("original", [10]*3, [20]*3)
     later = ramp_record("later", [900]*3, [30]*3)
     later["metadata"]["baseline_reference"] = dict(role="followup", session_id="original", elapsed_from_infusion_s=200)
-    assert len(build_ramp_groups([original, later])) == 2
+    assert len(build_ramp_groups([original, later])) == 4
     bad = deepcopy(later)
     bad["metadata"]["mouse_id"] = "different"
     with pytest.raises(ValueError, match="same mouse"):
@@ -184,7 +185,8 @@ def test_categories_only_calculate_their_own_results(monkeypatch):
     monkeypatch.setattr(analysis, "get_session", lambda dataset, cell, name: dataset)
     invalid_elsewhere = GroupParameters(pre_start_s=1, pre_end_s=0, spectral_step_s=100)
     intrinsic = analysis.analyze_datasets([row], invalid_elsewhere, analysis_category="intrinsic")
-    assert len(intrinsic["groups"]) == 1 and intrinsic["groups"][0]["signal"] == "ramp"
+    assert {g["signal"] for g in intrinsic["groups"]} == {"ramp"}
+    assert {g["region"] for g in intrinsic["groups"]} == {"DLS", "DS"}
     infusion = analysis.analyze_datasets([row], GroupParameters(lfp_filter_enabled=False), analysis_category="infusion")
     assert {g["signal"] for g in infusion["groups"]} == {"vm", "lfp"}
     assert all("ramp" not in r and "movement" not in r for r in infusion["records"])

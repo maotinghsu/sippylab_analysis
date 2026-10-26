@@ -5,6 +5,7 @@ from PyQt5.QtCore import QSettings
 from .infusion_group import GroupParameters
 from .infusion_group_plots import HeatmapDisplay
 from .infusion_group_ap import APRemovalParameters, recording_key
+from .infusion_pupil_cleanup import PupilCleanupParameters
 from .infusion_group_movement import (MovementParameters, MovementGroupParameters,
     review_signature, MOVEMENT_TYPES)
 
@@ -108,6 +109,18 @@ class GroupSettings:
             return result
         except (TypeError, ValueError):
             return default
+
+    def load_pupil_cleanup(self, row):
+        try:
+            saved = json.loads(self.store.value("pupil_cleanup_v1/"+recording_key(row), "{}"))
+            return PupilCleanupParameters(**saved).validate()
+        except (KeyError, TypeError, ValueError):
+            return PupilCleanupParameters()
+
+    def save_pupil_cleanup(self, row, parameters):
+        parameters.validate()
+        self.store.setValue("pupil_cleanup_v1/"+recording_key(row), json.dumps(asdict(parameters)))
+        self.store.sync()
 
     def save_ap(self, row, parameters):
         parameters.validate()

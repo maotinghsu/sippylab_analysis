@@ -263,6 +263,26 @@ def test_hdf5_roundtrip_versioning_and_raw_cell(acquisition, tmp_path):
         add_session(dataset, "4", "2026-09-14T15-03-20", session, {}, {})
 
 
+def test_harp_replay_audit_and_native_samples_survive_alignment_and_hdf5(acquisition, tmp_path):
+    original = aligned_session(acquisition)
+    path = acquisition["video"].parent / "PiezoTrace.csv"
+    data = pd.read_csv(path)
+    pd.concat([data.iloc[:1000], data.iloc[684:1000], data.iloc[1000:]], ignore_index=True).to_csv(path, index=False)
+    source_bytes = path.read_bytes()
+    session = aligned_session(acquisition)
+    samples = session["piezo"]["samples"]
+    pd.testing.assert_frame_equal(samples.drop(columns="source_csv_line"), original["piezo"]["samples"])
+    assert session["piezo"]["baseline_statistics"] == original["piezo"]["baseline_statistics"]
+    audit = session["piezo"]["gap_QC"]
+    assert audit["removed_duplicate_count"] == 316
+    assert audit == session["video"]["cam0"]["gap_QC"]["piezo"]
+    output = save_dataset(dataset_for(session), tmp_path / "replayed")
+    saved = load_dataset(output)["cells"]["4"]["sessions"]["2026-09-14T15-03-20"]
+    pd.testing.assert_frame_equal(saved["piezo"]["samples"], samples)
+    assert saved["piezo"]["gap_QC"] == audit
+    assert path.read_bytes() == source_bytes
+
+
 def test_unaccepted_do2_cannot_publish(acquisition):
     dataset = dataset_for(aligned_session(acquisition))
     session = next(iter(dataset["cells"]["4"]["sessions"].values()))

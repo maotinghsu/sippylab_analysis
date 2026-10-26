@@ -457,6 +457,53 @@ def test_lfp_validation_belongs_to_pairing_not_characterization(app, tmp_path, m
     dialog.deleteLater()
 
 
+@pytest.mark.parametrize("treatment_dose,dose", [("cocaine075", "0.75"), ("Cocaine1000", "10")])
+def test_recording_dialogs_decode_folder_dose_and_keep_manual_units(app, tmp_path, monkeypatch,
+                                                                  treatment_dose, dose):
+    from sippylab_analysis.video_gui import RecordingInfoDialog
+
+    folder = tmp_path / f"MTH146_{treatment_dose}_2026-09-14T15-03-20"
+    folder.mkdir()
+    files(folder, folder.name + "_cam0.avi")
+    ws, = files(tmp_path, "MTH146_4_0042.h5")
+    standalone = RecordingInfoDialog(folder.name)
+    pairing = gui.PairingDialog(["4"], "MTH146")
+    messages = []
+    monkeypatch.setattr(gui.QMessageBox, "warning", lambda parent, title, message: messages.append(message))
+    try:
+        assert standalone.fields["dose_mg_kg"].text() == dose
+        assert standalone.read_info().dose_mg_kg == dose
+        assert f"/{dose}mg_kg/" in standalone.folder_preview.text().replace("\\", "/")
+        pairing.video.setText(str(folder))
+        pairing.video.editingFinished.emit()
+        assert pairing.dose.text() == dose
+        assert pairing.treatment.text() == standalone.read_info().treatment
+        assert pairing.date.text() == "2026-09-14"
+        assert pairing.session_id.text() == "2026-09-14T15-03-20"
+        pairing.ws.setText(ws)
+        pairing.lfp.setText("DLS")
+        for choice in pairing.ramp_choices.values():
+            choice.setCurrentIndex(1)
+        pairing.confirmed.setChecked(True)
+        pairing.confirm()
+        assert not messages and pairing.result() == QDialog.Accepted
+        assert pairing.pair["recording_info"]["dose_mg_kg"] == dose
+
+        # Explicit entries are already mg/kg, even when they contain 3/4 digits.
+        standalone.fields["dose_mg_kg"].setText("1000")
+        standalone.confirm()
+        assert standalone.info.dose_mg_kg == "1000"
+        pairing.dose.setText("1000")
+        pairing.confirm()
+        assert not messages and pairing.pair["recording_info"]["dose_mg_kg"] == "1000"
+    finally:
+        for dialog in (standalone, pairing):
+            dialog.close()
+            dialog.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        app.processEvents()
+
+
 def test_pairing_checks_raw_identity_and_explicit_pre_post_roles(app, acquisition, tmp_path, monkeypatch):
     messages = []
     monkeypatch.setattr(gui.QMessageBox, "warning", lambda parent, title, message: messages.append(message))

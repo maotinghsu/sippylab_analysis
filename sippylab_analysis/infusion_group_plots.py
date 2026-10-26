@@ -14,6 +14,10 @@ from matplotlib.ticker import ScalarFormatter
 
 from .infusion_figure_layout import prepare_figure, save_exact_figure
 from .infusion_group_identity import group_unit, trial_fields, contributing_mice, select_lfp_trials
+from .infusion_group_membership import GroupExclusions, matches_group, exclusion_audit
+from .infusion_group_ramp_exclusions import RampGroupExclusions, ramp_exclusion_audit
+from .infusion_group_ramp_comparison import (build_ramp_comparisons, compare_ramp_groups,
+    comparison_title, ramp_comparison_figure, export_ramp_comparisons)
 from .infusion_dataset import _write_node
 from .infusion_group import GroupParameters
 from .infusion_group_spectral import binned_heatmap, finite_mean
@@ -63,8 +67,8 @@ def heatmap_settings(result, signal):
     return settings
 
 
-def save_figure_multi(fig, save_dir, save_name_base):
-    for extension in ("png", "svg"):
+def save_figure_multi(fig, save_dir, save_name_base, *, save_ai=False):
+    for extension in (("png", "svg", "ai") if save_ai else ("png", "svg")):
         save_exact_figure(fig, Path(save_dir) / (save_name_base+"."+extension))
 
 
@@ -77,6 +81,9 @@ def group_title(group):
 def figure_choices(result):
     """Stable figure descriptors shared by GUI previews and batch saving."""
     choices = []
+    for comparison in result.get("ramp_comparisons", build_ramp_comparisons(result["groups"])):
+        choices.append(dict(tab="ramp", kind="ramp_compare", index=comparison["index"],
+            second_index=comparison["second_index"], title=comparison_title(comparison)))
     references = {(r["metadata"]["path"], r["metadata"]["raw_cell_id"], r["metadata"]["session_id"]): i
                   for i, r in enumerate(result["records"]) if not r.get("linked_followup")}
     for index, group in enumerate(result["groups"]):
@@ -375,8 +382,12 @@ def movement_individual_figure(result, choice):
 
 
 def _paired_figure(group, metric):
-    fig = Figure(figsize=(10, 6), constrained_layout=True)
-    ax, delta_ax = fig.subplots(1, 2)
+    ramp_only = metric == "rheobase"
+    fig = Figure(figsize=(8, 6) if ramp_only else (10, 6), constrained_layout=True)
+    if ramp_only:
+        ax, delta_ax = fig.subplots(), None
+    else:
+        ax, delta_ax = fig.subplots(1, 2)
     pairs = np.asarray([u[metric + "_pair"] for u in group["units"]])
     valid = np.isfinite(pairs).all(axis=1)
     pairs = pairs[valid]
@@ -387,10 +398,11 @@ def _paired_figure(group, metric):
     if len(pairs):
         ax.errorbar([0, 1], stats["mean"], yerr=stats["sem"] if len(pairs) > 1 else None,
                     fmt="ko-", capsize=4, label="Mean ± SEM" if len(pairs) > 1 else "Mean (N=1)")
-        delta = pairs[:, 1]-pairs[:, 0]
-        delta_ax.scatter(np.zeros(len(delta)), delta, c="0.55")
-        delta_ax.errorbar([.2], [stats["delta_mean"]], yerr=[stats["delta_sem"]] if len(pairs) > 1 else None,
-                          fmt="ko", capsize=4)
+        if delta_ax is not None:
+            delta = pairs[:, 1]-pairs[:, 0]
+            delta_ax.scatter(np.zeros(len(delta)), delta, c="0.55")
+            delta_ax.errorbar([.2], [stats["delta_mean"]], yerr=[stats["delta_sem"]] if len(pairs) > 1 else None,
+                              fmt="ko", capsize=4)
         ax.legend()
     unit = "pA" if metric == "rheobase" else "mV" if group["signal"] == "vm" else "µV"
     if metric == "comparison_power":
@@ -400,8 +412,9 @@ def _paired_figure(group, metric):
                  sd="Within-window SD (ddof=0)", rheobase="Reviewed ramp rheobase")[metric]
     labels = group.get("period_labels", ["PRE", "POST"])
     ax.set(xticks=[0, 1], xticklabels=labels, ylabel=label + f" ({unit})")
-    delta_ax.axhline(0, color="0.5", linestyle="--", linewidth=.7)
-    delta_ax.set(xticks=[0], xticklabels=[labels[1]+" − "+labels[0]], ylabel=f"Change ({unit})", xlim=(-.4, .6))
+    if delta_ax is not None:
+        delta_ax.axhline(0, color="0.5", linestyle="--", linewidth=.7)
+        delta_ax.set(xticks=[0], xticklabels=[labels[1]+" − "+labels[0]], ylabel=f"Change ({unit})", xlim=(-.4, .6))
     mouse_count = len({u["mouse_id"] for u, accepted in zip(group["units"], valid) if accepted})
     p = f"p={stats['p_value']:.4g}" if np.isfinite(stats["p_value"]) else stats["test_status"]
     inference = "Descriptive; first trial per mouse; SEM across mice" if group["signal"] == "lfp" else f"Wilcoxon: {p}"
@@ -720,6 +733,9 @@ def trace_figure(preview, title, view="signals"):
 
 def method_caption(result, choice):
     p = GroupParameters(**result["parameters"])
+    if choice["kind"] == "ramp_compare":
+        return ("One change per eligible cell; complete PRE/comparison pairs after ramp and mouse/cell exclusions. "
+                "Points: cells; black: mean ± SEM. Independent groups; two-sided Mann–Whitney U (unadjusted).")
     if choice["kind"] == "moving_compare":
         return (f"Centered {p.moving_window_s:g}-s moving windows every {p.moving_step_s:g} s; "
                 f"coverage ≥ {p.min_coverage:.0%}; each curve subtracts its recording PRE baseline "
@@ -810,7 +826,7 @@ def method_caption(result, choice):
 
 def make_figure(result, choice, trace_data=None):
     fig = _make_figure(result, choice, trace_data)
-    fig._preview_title = choice.get("title", "Moving summaries comparison")
+    fig._preview_title = choice.get("title", "Ramp change comparison" if choice["kind"] == "ramp_compare" else "Moving summaries comparison")
     original = fig._suptitle.get_text() if fig._suptitle else ""
     fig.suptitle((original + "\n" if original else "") + method_caption(result, choice), fontsize=11)
     signal = choice.get("signal", "")
@@ -861,6 +877,9 @@ def _make_figure(result, choice, trace_data=None):
         return fig
     if choice["kind"] == "moving_compare":
         return moving_compare_figure(result, choice["first"], choice["second"])
+    if choice["kind"] == "ramp_compare":
+        return ramp_comparison_figure(compare_ramp_groups(result["groups"][choice["index"]],
+                                                       result["groups"][choice["second_index"]]))
     if choice["kind"] in {"moving", "individual_moving"}:
         return moving_figure(result, choice)
     if choice["kind"] in {"power_series", "individual_power_series"}:
@@ -898,13 +917,14 @@ def group_heatmap(result, group, display):
     signal, times = group["signal"], group["time_s"]
     last = None
     included = {tuple(unit["unit"]) for unit in group["units"]}
+    exclusions = GroupExclusions.from_value(result.get("group_exclusions"))
     for record in result["records"]:
         if record.get("linked_followup"):
             continue
         meta = record["metadata"]
         if signal not in record["signals"] or any(meta[k] != group[k] for k in ("treatment", "dose_mg_kg")):
             continue
-        if meta[signal+"_region"] != group["region"] or (signal == "vm" and meta["cell_type"] != group["cell_type"]):
+        if not exclusions.includes(meta, signal) or not matches_group(meta, group):
             continue
         if group_unit(meta, signal) not in included:
             continue
@@ -997,10 +1017,17 @@ def export_tables(result):
                 comparison=record["ramp"].get("comparison", "post"), ignored_pre=record["ramp"].get("ignored_pre", False),
                 following_index=record["ramp"].get("following_index", 0),
                 paired_eligible=bool(np.isfinite(record["ramp"]["pair"]).all()), reason=record["ramp"]["reason"])
+            row.update(group_paired_eligible=record["ramp"].get("group_paired_eligible", row["paired_eligible"]),
+                       group_reason=record["ramp"].get("group_reason", ""))
             for period, data in record["ramp"]["periods"].items():
                 label = "following" if period == "post" and record["ramp"].get("ignored_pre") else period
                 if period != "pre" or not record["ramp"].get("ignored_pre"):
                     row.update({label+"_"+k: v for k, v in data.items() if k != "sweep_values"})
+            for period, status in record["ramp"].get("group_periods", {}).items():
+                label = "original_pre" if period == "pre" and record["ramp"].get("ignored_pre") else (
+                    "following" if period == "post" and record["ramp"].get("ignored_pre") else period)
+                row.update({label+"_group_"+key: status[key] for key in
+                            ("included_accepted_count", "excluded", "eligible", "reason")})
             ramps.append(row)
     for group in result["groups"]:
         identity = {k: group[k] for k in ("signal", "treatment", "dose_mg_kg", "region", "cell_type", "unit_type")}
@@ -1036,6 +1063,7 @@ def export_tables(result):
                            required_count=unit.get("required_count", 1),
                            source_sessions=json.dumps(unit.get("source_sessions", [])),
                            comparison_sessions=json.dumps(unit.get("comparison_sessions", [])))
+                row["eligibility_reasons"] = json.dumps(unit.get("eligibility_reasons", []))
                 if group.get("comparison") == "following":
                     row["following_rheobase"] = row.pop("post_rheobase")
         for metric in metrics:
@@ -1065,9 +1093,15 @@ def export_tables(result):
     skipped = [dict(path=r["metadata"]["path"], session_id=r["metadata"]["session_id"], signal=r.get("signal", ""), reason=r["reason"]) for r in result["skipped"]]
     selection = result.get("lfp_trial_selection")
     if selection is None:
-        selection = select_lfp_trials([r["metadata"] for r in result["records"] if not r.get("linked_followup")])
+        selection = select_lfp_trials([r["metadata"] for r in result["records"] if not r.get("linked_followup")],
+                                     result.get("group_exclusions"))
     return dict(recordings=recordings, ramps=ramps, units=units, statistics=statistics, skipped=skipped,
                 psd_groups=spectra, lfp_trial_selection=selection,
+                group_exclusions=result.get("group_exclusion_audit", exclusion_audit(
+                    result.get("selection", []), result.get("group_exclusions"))),
+                ramp_exclusions=result.get("ramp_exclusion_audit", ramp_exclusion_audit(
+                    result["records"], result.get("group_exclusions"), result.get("ramp_exclusions"))),
+                **export_ramp_comparisons(result.get("ramp_comparisons", build_ramp_comparisons(result["groups"]))),
                 **export_moving_tables(result), **export_movement_tables(result), **export_bin_tables(result),
                 **export_movement_bin_tables(result), **export_power_tables(result))
 
@@ -1271,13 +1305,25 @@ def export_movement_bin_tables(result):
     return dict(movement_bins_recordings=recordings, movement_bins_units=units, movement_bins_groups=groups)
 
 
-def save_group_results(result, output_root, save_figures=True, cancel=lambda: False, log=lambda message: None):
+def save_group_results(result, output_root, save_figures=True, cancel=lambda: False, log=lambda message: None, *, save_ai=False):
     """Publish completion last; cancelled/failed exports never replace old runs."""
+    if save_figures and save_ai:
+        from .infusion_illustrator import require_illustrator
+        require_illustrator()
     settings = {signal: asdict(heatmap_settings(result, signal)) for signal in ("vm", "lfp")}
     result = dict(result, display_settings=dict(result.get("display_settings", {}), heatmaps=settings))
+    result["group_exclusions"] = asdict(GroupExclusions.from_value(result.get("group_exclusions")))
+    result["ramp_exclusions"] = asdict(RampGroupExclusions.from_value(result.get("ramp_exclusions")))
+    result["ramp_comparisons"] = result.get("ramp_comparisons", build_ramp_comparisons(result["groups"]))
+    if "ramp_exclusion_audit" not in result:
+        result["ramp_exclusion_audit"] = ramp_exclusion_audit(
+            result["records"], result["group_exclusions"], result["ramp_exclusions"])
+    if "group_exclusion_audit" not in result:
+        result["group_exclusion_audit"] = exclusion_audit(result.get("selection", []), result["group_exclusions"])
     if "lfp_trial_selection" not in result:
         result["lfp_trial_selection"] = select_lfp_trials(
-            [record["metadata"] for record in result["records"] if not record.get("linked_followup")])
+            [record["metadata"] for record in result["records"] if not record.get("linked_followup")],
+            result["group_exclusions"])
     result["heatmaps"] = dict(recordings={str(i): {s: binned_heatmap(d["spectrum"], settings[s]["frequency_bin_hz"], s)
         for s,d in r["signals"].items()} for i,r in enumerate(result["records"])},
         groups={str(i): group_heatmap(result, g, HeatmapDisplay(**settings[g["signal"]]))
@@ -1288,6 +1334,8 @@ def save_group_results(result, output_root, save_figures=True, cancel=lambda: Fa
     check_cancel(cancel)
     atomic_json(folder / "parameters.json", result["parameters"])
     atomic_json(folder / "selection.json", result["selection"])
+    atomic_json(folder / "group_exclusions.json", result["group_exclusions"])
+    atomic_json(folder / "ramp_exclusions.json", result["ramp_exclusions"])
     atomic_json(folder / "display_settings.json", result["display_settings"])
     with h5py.File(folder / "group_results.h5", "x") as handle:
         handle.attrs["schema_version"] = GROUP_SCHEMA
@@ -1295,11 +1343,13 @@ def save_group_results(result, output_root, save_figures=True, cancel=lambda: Fa
             check_cancel(cancel)
             _write_node(handle, key, value)
     for name, rows in export_tables(result).items():
-        if category == "movement" and not (name.startswith("movement") or name in {"skipped", "lfp_trial_selection"}):
+        if name in {"group_exclusions", "ramp_exclusions"}:
+            pass
+        elif category == "movement" and not (name.startswith("movement") or name in {"skipped", "lfp_trial_selection"}):
             continue
-        if category == "intrinsic" and name not in {"ramps", "units", "statistics", "skipped"}:
+        elif category == "intrinsic" and name not in {"ramps", "units", "statistics", "skipped", "ramp_comparisons", "ramp_comparison_cells"}:
             continue
-        if category == "infusion" and (name.startswith("movement") or name == "ramps"):
+        elif category == "infusion" and (name.startswith("movement") or name.startswith("ramp")):
             continue
         columns = list(dict.fromkeys(key for row in rows for key in row)) if rows else ["status"]
         with (folder / (name + ".csv")).open("x", newline="", encoding="utf-8-sig") as stream:
@@ -1337,8 +1387,10 @@ def save_group_results(result, output_root, save_figures=True, cancel=lambda: Fa
                 signal, region = group["signal"], group["region"]
                 figure_folder = folder / ("LFP" if signal == "lfp" else "Whole_cell") / safe_component(region, "Brain region")
             figure_folder.mkdir(parents=True, exist_ok=True)
-            save_figure_multi(fig, str(figure_folder), f"Fig{index+1:03d}_{choice['kind']}")
-            fig.clear()
+            try:
+                save_figure_multi(fig, str(figure_folder), f"Fig{index+1:03d}_{choice['kind']}", save_ai=save_ai)
+            finally:
+                fig.clear()
             if choice["kind"] == "ramp_trace":
                 for period, ramp in trace_data.items():
                     following = result["records"][choice["index"]].get("ramp", {}).get("ignored_pre")
@@ -1348,8 +1400,10 @@ def save_group_results(result, output_root, save_figures=True, cancel=lambda: Fa
                     for sweep_index, sweep in enumerate(ramp.get("sweeps", {})):
                         check_cancel(cancel)
                         fig = make_figure(result, dict(choice, period=period, sweep=sweep), trace_data)
-                        save_figure_multi(fig, str(figure_folder), f"Fig{index+1:03d}_ramp_{period}_{sweep_index+1:03d}")
-                        fig.clear()
+                        try:
+                            save_figure_multi(fig, str(figure_folder), f"Fig{index+1:03d}_ramp_{period}_{sweep_index+1:03d}", save_ai=save_ai)
+                        finally:
+                            fig.clear()
     check_cancel(cancel)
     atomic_json(folder / "complete.json", dict(schema=GROUP_SCHEMA, dataset="group_results.h5"))
     return folder

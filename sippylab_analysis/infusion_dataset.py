@@ -23,6 +23,7 @@ from .infusion_signals import recording_mode, waveform_sample_count
 
 SCHEMA_VERSION = "infusion_intermediate_v4"
 SUPPORTED_SCHEMAS = {"infusion_intermediate_v1", "infusion_intermediate_v2", "infusion_intermediate_v3", SCHEMA_VERSION}
+LFP_ONLY_SCHEMAS = {"infusion_intermediate_v3", "infusion_intermediate_v4"}
 INTRINSIC_COLUMNS = ["mouse_id", "raw_cell_id", "cell_type", "session_id", "treatment", "dose_mg_kg",
     "membrane_resistance_MOhm", "resistance_valid_levels", "resistance_expected_levels", "step_Rheobase_pA",
     "ramp_pre_rheobase_pA", "ramp_pre_valid_count", "ramp_pre_expected_count",
@@ -240,8 +241,8 @@ def validate_dataset(dataset):
     if version not in SUPPORTED_SCHEMAS:
         raise ValueError("Not a supported infusion intermediate dataset; legacy files are separate")
     safe_component(dataset["metadata"]["mouse_information"]["mouse_id"], "Mouse ID")
-    if dataset.get("lfp_sessions") and version != SCHEMA_VERSION:
-        raise ValueError("LFP-only sessions require infusion_intermediate_v3")
+    if dataset.get("lfp_sessions") and version not in LFP_ONLY_SCHEMAS:
+        raise ValueError("LFP-only sessions require infusion_intermediate_v3 or v4")
     for cell_id, cell in dataset["cells"].items():
         if str(cell["metadata"]["raw_cell_id"]) != cell_id:
             raise ValueError("Stored cell key differs from raw cell ID")
@@ -274,8 +275,8 @@ def validate_session(session, version):
     mode = recording_mode(session)
     waveform_sample_count(session["wavesurfer"], mode)
     if mode == "lfp_only":
-        if version not in {"infusion_intermediate_v3", SCHEMA_VERSION}:
-            raise ValueError("LFP-only sessions require infusion_intermediate_v3")
+        if version not in LFP_ONLY_SCHEMAS:
+            raise ValueError("LFP-only sessions require infusion_intermediate_v3 or v4")
         region = session["metadata"].get("lfp_region")
         if not isinstance(region, str) or not region.strip():
             raise ValueError("LFP-only session requires an LFP region")

@@ -78,6 +78,57 @@ def interval_report(values, gap_factor=1.5):
                 max_interval_s=float(delta.max()), gaps=gaps)
 
 
+def _read_harp_csv(path, columns, label):
+    """Remove only exact replayed rows, retaining native values and source lines.
+
+    Harp serial logs can repeat a block of already recorded messages. Every
+    column must match an earlier row, and the remaining clock must be strictly
+    increasing. Conflicting samples, unique out-of-order samples and clock
+    resets are errors; never sort rows or infer replacement timestamps.
+    """
+    source = _read_csv(path, columns)
+    if not len(source):
+        return source, None
+    duplicate = source.duplicated(keep="first").to_numpy()
+    samples = source.loc[~duplicate].copy()
+    times = samples.harp_elapsed_s.to_numpy()
+    source_lines = np.flatnonzero(~duplicate) + 2  # CSV header is line 1.
+    try:
+        _ordered(times, label)
+    except ValueError as error:
+        bad = np.flatnonzero(np.diff(times) <= 0)
+        detail = ""
+        if len(bad):
+            i = bad[0]
+            detail = (f" First unresolved CSV lines {source_lines[i]} and {source_lines[i + 1]}: "
+                      f"{times[i]:.9g} -> {times[i + 1]:.9g} s.")
+        raise ValueError(f"{path}: {error}{detail} "
+                         "Only exact duplicate rows can be skipped automatically; "
+                         "review the source recording for conflicting samples or a clock reset.") from error
+    audit = interval_report(times)
+    audit.update(source_count=len(source), removed_duplicate_count=int(duplicate.sum()),
+                 duplicate_csv_line_ranges=[])
+    if duplicate.any():
+        # Record both copies' original CSV lines so every omitted row can be
+        # recovered from its retained identical row without embedding a raw copy.
+        duplicate_lines = np.flatnonzero(duplicate) + 2
+        retained_lines = source_lines[pd.Index(times).get_indexer(source.loc[duplicate, "harp_elapsed_s"])]
+        starts = np.r_[0, np.flatnonzero((np.diff(duplicate_lines) != 1)
+                                        | (np.diff(retained_lines) != 1)) + 1]
+        stops = np.r_[starts[1:], len(duplicate_lines)]
+        audit["duplicate_csv_line_ranges"] = [
+            dict(first_csv_line=int(duplicate_lines[start]), last_csv_line=int(duplicate_lines[stop - 1]),
+                 retained_first_csv_line=int(retained_lines[start]),
+                 retained_last_csv_line=int(retained_lines[stop - 1]))
+            for start, stop in zip(starts, stops)]
+        samples["source_csv_line"] = source_lines
+        audit.update(source_path=str(path), duplicate_policy="Exact full-row match; first occurrence retained",
+                     duplicate_warning=(f"{Path(path).name}: skipped {int(duplicate.sum()):,} exact duplicate Harp rows "
+                                        "in memory; retained first occurrences and recorded the source CSV lines. "
+                                        "Source file and recorded timestamps are unchanged."))
+    return samples.reset_index(drop=True), audit
+
+
 def load_session(video, log=lambda message: None, cancel=lambda: False,
                  source_identity=None, cache_dir=None, recording_info=None):
     """Decode local video using local sidecars, retaining original source identity."""
@@ -117,12 +168,9 @@ def load_session(video, log=lambda message: None, cancel=lambda: False,
                    host_end_s=float(frames.host_elapsed_s.iloc[i + 1]))
     check_cancel(cancel)
     piezo_path = folder / "PiezoTrace.csv"
-    piezo = (_read_csv(piezo_path, ["harp_elapsed_s", "voltage_v"])
-             if piezo_path.exists() else pd.DataFrame(columns=["harp_elapsed_s", "voltage_v"]))
-    piezo_audit = None
-    if len(piezo):
-        _ordered(piezo.harp_elapsed_s, "Piezo clock")
-        piezo_audit = interval_report(piezo.harp_elapsed_s)
+    piezo, piezo_audit = (_read_harp_csv(piezo_path, ["harp_elapsed_s", "voltage_v"], "Piezo clock")
+                         if piezo_path.exists() else
+                         (pd.DataFrame(columns=["harp_elapsed_s", "voltage_v"]), None))
     pulse_path = folder / "DO2Pulses.csv"
     infusions = (_read_csv(pulse_path, [RISE, FALL]) if pulse_path.exists()
                  else pd.DataFrame(columns=[RISE, FALL]))
@@ -135,16 +183,18 @@ def load_session(video, log=lambda message: None, cancel=lambda: False,
     pulse_audit = None
     camera_pulses = folder / "CameraPulses_cam0.csv"
     if camera_pulses.exists():
-        pulses = _read_csv(camera_pulses, ["harp_elapsed_s"])
+        pulses, pulse_audit = _read_harp_csv(camera_pulses, ["harp_elapsed_s"], "Camera pulse clock")
         if len(pulses):
-            _ordered(pulses.harp_elapsed_s, "Camera pulse clock")
-            pulse_audit = interval_report(pulses.harp_elapsed_s)
             if "pulse_index" in pulses:
                 pulses["pulse_index"] = pd.to_numeric(pulses.pulse_index, errors="raise")
                 pulse_audit["index_discontinuities"] = int(np.sum(np.diff(pulses.pulse_index) != 1))
             else:
                 # A missing index cannot establish whether pulses were skipped.
                 pulse_audit["index_discontinuities"] = None
+    replay_warnings = [audit["duplicate_warning"] for audit in (piezo_audit, pulse_audit)
+                       if audit and audit.get("removed_duplicate_count")]
+    for warning in replay_warnings:
+        log(warning)
     log("Decoding every cam0 frame to verify video/timestamp correspondence...")
     cap = cv2.VideoCapture(str(video))
     if not cap.isOpened():
@@ -169,7 +219,7 @@ def load_session(video, log=lambda message: None, cancel=lambda: False,
                          f"AVI header {header_count:,}. Analysis stopped; no truncation applied.")
     if video_identity(video) != identity:
         raise ValueError("The source video changed during validation. Stop acquisition before analyzing.")
-    warnings = []
+    warnings = list(replay_warnings)
     missing = sum(g["estimated_missing"] for g in camera["gaps"])
     if missing:
         warnings.append(f"Camera clock: {len(camera['gaps'])} gaps consistent with {missing} "
@@ -199,7 +249,8 @@ def load_session(video, log=lambda message: None, cancel=lambda: False,
                   timebase="Recorded session elapsed seconds; piezo shares session zero.")
     log(f"Verified {decoded:,} frames. Estimated missing acquisition frames: {missing}.")
     for warning in warnings:
-        log(warning)
+        if warning not in replay_warnings:
+            log(warning)
     original_identity = source_identity or identity
     return VideoSession(video, frames, piezo, infusions, report, original_identity,
                         source_video=Path(original_identity["path"]), cache_dir=cache_dir,

@@ -98,7 +98,12 @@ class RecordingInfo:
 
 
 def parse_recording_info(folder_name):
-    """Parse MTH144_Cocaine15_2026-09-10T10-56-55; undosed Saline is 0 mg/kg."""
+    """Parse mouse/treatment-dose/timestamp folders into physical mg/kg metadata.
+
+    Three- or four-digit integer dose codes encode hundredths of mg/kg:
+    Cocaine075 is 0.75 and Cocaine1000 is 10. Other numeric formats retain
+    their literal mg/kg value; undosed Saline is 0 mg/kg.
+    """
     match = re.fullmatch(r"([^_]+)_(.+)_(\d{4}-\d{2}-\d{2})T\d{2}-\d{2}-\d{2}", folder_name)
     if not match:
         raise ValueError("Enter treatment, dose, recording date, and mouse ID for this folder.")
@@ -110,6 +115,8 @@ def parse_recording_info(folder_name):
         if not treatment_match:
             raise ValueError("The treatment/dosage could not be parsed. Enter them explicitly.")
         treatment, dose = treatment_match.groups()
+        if re.fullmatch(r"\d{3,4}", dose):
+            dose = str(Decimal(dose) / Decimal(100))
     return RecordingInfo(treatment, dose, recording_date, mouse_id)
 
 

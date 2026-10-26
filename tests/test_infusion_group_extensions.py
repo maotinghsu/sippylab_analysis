@@ -333,7 +333,7 @@ def test_gui_editable_parameters_ramp_counts_and_background_trace(app, saved_dat
         window.table.item(0, 1).setCheckState(Qt.Unchecked)
         window.analyze(category="intrinsic")
         wait_until(app, lambda: window.worker is None)
-        assert not errors and window.selectors["ramp"].count() == 1
+        assert not errors and window.selectors["ramp"].count() == 2  # DLS and DS.
         assert window.ramp_mouse.count() == 1 and window.ramp_neuron.count() == 1
         assert window.selectors["power"].count() == 0
     finally:
