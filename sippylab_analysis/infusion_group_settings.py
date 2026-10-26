@@ -91,6 +91,7 @@ class GroupSettings:
         self.store.sync()
 
     def reset(self):
+        self.store.remove("resistance_parameters_v1")
         self.store.remove("setup_v1")
         self.store.remove("setup_v2")
         self.store.remove("setup_v3")

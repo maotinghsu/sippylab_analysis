@@ -140,7 +140,7 @@ def test_backend_and_exports_keep_saved_pairs_and_audit_baseline_dependencies(mo
     assert json.loads((folder/"ramp_exclusions.json").read_text())["excluded_periods"] == [list(ex.excluded_periods[0])]
     assert set(pd.read_csv(folder/"ramp_exclusions.csv")["display_period"]) == {"PRE", "Original PRE"}
     with h5py.File(folder/"group_results.h5") as handle:
-        assert handle.attrs["schema_version"] == "infusion_group_v12"
+        assert handle.attrs["schema_version"] == "infusion_group_v13"
         assert RampGroupExclusions.from_value(_read_node(handle["ramp_exclusions"])) == ex
         assert len(_read_node(handle["ramp_exclusion_audit"])) == 2
         saved = _read_node(handle["records"])

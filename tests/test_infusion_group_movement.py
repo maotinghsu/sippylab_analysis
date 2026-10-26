@@ -175,7 +175,7 @@ class InfusionMovementTests(unittest.TestCase):
         with TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as temp:
             folder = save_group_results(result, temp, save_figures=False)
             with h5py.File(folder / "group_results.h5", "r") as handle:
-                self.assertEqual(handle.attrs["schema_version"], "infusion_group_v12")
+                self.assertEqual(handle.attrs["schema_version"], "infusion_group_v13")
                 self.assertIn("movement", handle["records"]["item_000000"])
             self.assertTrue((folder / "movement_events.csv").is_file())
             self.assertTrue((folder / "movement_groups.csv").is_file())

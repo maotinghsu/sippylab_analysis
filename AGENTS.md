@@ -96,7 +96,37 @@ reader-specific fix.
 
 ## Non-Negotiable Invariants
 
-- New infusion workflow only: MSN-family resistance is the equal-weight mean of
+- New infusion protocol resistance (`infusion_resistance`, method `resistance_v1`):
+  baseline is the preceding 500 ms; series uses Vm at injection onset +1 ms;
+  total uses mean Vm on [onset+200 ms, onset+500 ms); membrane = total - series.
+  Both voltage changes divide by the nominal assigned current, with x1000 for
+  mV/pA -> MOhm. Use native fs, interpolate the 1 ms sample only between finite
+  neighbors, never include the injection-offset sample or shorten incomplete
+  windows. Preserve missing/rejected reasons and negative-value QC warnings.
+  MSN family keeps equal within-level/then across-level weights, -200..-25 pA;
+  non-MSN uses the first accepted selected-step sweep per recording (with the
+  established -200 pA fallback). Keep all three metrics on the same accepted sweeps.
+  Save `intrinsic_properties/resistance_analysis` with method/parameters, signal
+  digests, QC, sweep/recording/level summaries and explicit recording assignments.
+  Existing `membrane_resistance` and its old CSV column remain legacy full-step
+  estimates, never a substitute for protocol membrane resistance.
+- Intrinsic property analysis > Resistance analysis is independent of ramps,
+  Vm/LFP selections and movement QC. Load characterization metadata once per
+  dataset/cell; assign condition/date/period explicitly when ambiguous. Separate
+  characterization recordings supply PRE/POST/follow-up pairs; do not infer
+  treatment timing from filename order or session repetitions. Calculate missing
+  results from stored native Vm/current; reuse only compatible complete results;
+  explicit Reanalyze honors timing edits and saved sweep QC. Missing raw data
+  yields unavailable results and reasons. Preserve source files; save enriched
+  intermediates only as new runs, with completion last.
+  Resistance groups pool repeats within mouse/date/raw cell, then weight cells
+  equally, including DS alongside DMS/DLS. Apply group mouse/cell exclusions;
+  individual data remain available. Select comparisons explicitly: two-sided
+  independent Mann-Whitney U (no shared cells) or complete-pair Wilcoxon, minimum
+  two cells/side or two pairs, unadjusted p-values labelled. Export counts, means,
+  SEM, individual/pair data and assignments in v13 HDF5/CSV/JSON; figures share
+  the existing popup/layout/PNG/SVG/optional AI saver. LFP-only has no resistance.
+- Legacy full-step estimate in the new infusion workflow: MSN-family resistance is the equal-weight mean of
   within-level means for -200 through -25 pA at 25 pA steps. Use full 500 ms
   injection and preceding 500 ms baseline; report available levels, not a pooled
   sweep average. Non-MSN/resting Vm/sag retain selected-step conventions.
@@ -173,7 +203,7 @@ reader-specific fix.
   with trial and distinct-mouse counts and no inferential p-values. Split conditions/doses/
   regions; Vm splits cell types, LFP does not. Only complete recording-level pairs
   contribute to paired summaries. Between-condition tests are limited to the
-  explicitly requested independent-cell ramp-change comparisons; no per-pixel tests.
+  explicitly requested independent-cell ramp-change and resistance comparisons; no per-pixel tests.
   Native-rate editable Hann/step PSD defaults to 2 s/0.5 s (75% overlap), complete finite windows and constant
   detrending and absolute density retained in exports. Vm/LFP spectral ranges
   have frequency-wise PRE/POST PSD means and sample-SD/sqrt(N) SEM across Vm
@@ -263,7 +293,7 @@ reader-specific fix.
   to 1 Hz, cannot be finer than native spacing, and averages absolute density.
   Label native frequency spacing separately from display-bin width, including a
   shorter final display bin. Band comparison power is independent of display bins.
-  Group schema v12 records first-trial selection provenance, PSD SEM/counts,
+  Group schema v13 additionally supports resistance; it retains first-trial selection provenance, PSD SEM/counts,
   psd_groups/lfp_trial_selection CSVs, raw power inputs and unsmoothed power_series,
   with power_recordings/power_units/power_groups CSVs. No power in current moving
   or Vm/rate fixed-interval outputs. The interval helper retains optional legacy
@@ -549,6 +579,12 @@ reader-specific fix.
 
 Run the relevant committed tests in `tests/`; scale verification to the change
 and use synthetic data for regression coverage.
+
+`tests/test_infusion_resistance.py` covers native protocol timing/interpolation,
+saved-QC compatibility, missing-result calculation/reuse, repeat pooling,
+selected paired/independent statistics, new intermediate revisions and GUI/export
+routing. Keep infusion QC's recording boundaries consistent with saved analysis,
+especially the first accepted selected-step convention for non-MSN recordings.
 
 Keep the package root clean after testing. Root-level `.pytest*`, `.validation*`
 and misspelled `.validaation*` items are generated test/preview artifacts, not project inputs;

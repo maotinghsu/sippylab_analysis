@@ -843,7 +843,93 @@ Implementation: `infusion_intrinsic.characterization`, `classify_optopatch`,
 `confirm_optopatch`. GUI queues/input helpers are in `infusion_batch.py`;
 human-facing metadata/overview/type dialogs are in `infusion_reviews.py`.
 
-### MSN membrane resistance
+### Protocol series, total and membrane resistance (2026-10-26)
+
+Use **Intrinsic property analysis > Resistance analysis** in the group GUI.
+In the infusion workflow, these measurements are calculated during the existing
+characterization resistance QC and saved with accepted cells.
+
+The recorded examples inject current for 500 ms, beginning at sweep time 0.5 s.
+All new measurement timing is relative to injection onset:
+
+| Measurement | Definition |
+|---|---|
+| Baseline voltage | Mean over the 500 ms immediately before injection |
+| Series resistance, Rs | 1000 × (Vm at +1 ms − baseline Vm) / nominal step pA |
+| Total resistance, Rt | 1000 × (mean Vm from +200 to +500 ms − baseline Vm) / nominal step pA |
+| Membrane resistance, Rm | Rt − Rs |
+
+All resistances are MOhm. The +500 ms endpoint is excluded, so the current-off
+sample is never averaged. At the example timing, the total window is sweep time
+0.7–1.0 s. The 1 ms value uses the native sample or linear interpolation between
+its two finite neighboring samples. Missing current, invalid windows and rejected
+sweeps yield NaN with a reason. Negative values remain visible with a QC warning.
+Do not substitute the historical full-step estimate for the new membrane result.
+
+MSN-family aggregation retains the nominal -200..-25 pA levels: average accepted
+repeats within each level, then equally average available levels. Non-MSN uses
+the first accepted selected-step sweep per recording and the existing -200 pA
+fallback. The same accepted sweeps contribute to all three resistance metrics.
+
+1. Load intermediate datasets, open Resistance analysis, and click **Load
+   characterization recordings**. Repeated infusion sessions do not duplicate
+   their shared characterization recordings; LFP-only sessions have no entries.
+2. Choose the recordings/revisions to include. Review Date, Treatment and Dose.
+   If multiple session conditions could apply, the condition remains blank until
+   assigned. Set the Period for each separate characterization recording to PRE,
+   POST, Following 1, or another explicit label. Filename order does not assign
+   treatment timing. The default Characterization label pools selected repeats.
+3. **Analyze / reuse saved resistance** calculates missing results and reuses
+   compatible saved results. **Reanalyze from saved traces** forces recalculation.
+   Baseline, series delay and total-window controls are editable in milliseconds;
+   changes invalidate prior results. Saved sweep QC remains authoritative.
+4. Preview individual recordings, native sweeps or groups. Select two groups, a
+   measurement and independent/paired mode; **Add selected comparison** retains
+   that contrast for export. Clear comparisons removes the retained contrasts.
+5. **Export resistance results** saves a new intrinsic group run. **Save enriched
+   intermediate revisions** instead creates new intermediate runs with the new
+   calculations and recording assignments. Original files are never overwritten.
+
+Each group averages repeated records within mouse/date/raw cell and then weights
+cells equally. Conditions, doses, cell types, regions and periods stay separate;
+DS is available alongside DMS/DLS. Group-only mouse/cell exclusions preserve the
+individual results. Independent tests use two-sided Mann-Whitney U with no shared
+cells; paired tests use complete matching cells and two-sided Wilcoxon. Minimum
+sample size is two cells per side or two pairs. P-values are labelled unadjusted.
+Report means, SEM (unavailable for N < 2), cell counts, mouse counts and reasons.
+
+Intermediate storage is additive to supported v1–v4 files:
+
+```text
+cells/<raw_cell>/intrinsic_properties/resistance_analysis/
+  method_version = resistance_v1
+  parameters/{baseline_s,series_delay_s,total_start_s,total_end_s}
+  input_signature, QC_decisions, units, current_denominator
+  summary/{series_MOhm,total_MOhm,membrane_MOhm,counts,per_level,...}
+  per_recording/<recording_id>/{series_MOhm,total_MOhm,membrane_MOhm,...}
+  per_sweep_results/<recording__sweep>/
+    series_MOhm, total_MOhm, membrane_MOhm, accepted, exclusion_reason, warning
+    baseline_samples, total_samples, series_time_s, series_sample_indices
+    baseline_mean_mV, series_voltage_mV, total_mean_mV, current_level_pA, measured_step_pA
+  assignments/<recording_id>/{recording_date,treatment,dose_mg_kg,period}
+```
+
+Compatibility checks include method, timing, cell conventions, QC and native
+signal digests. Intermediate summary CSVs add the three protocol metrics and
+`resistance_recordings.csv`. The old `membrane_resistance_MOhm` column remains the
+legacy estimate, also named explicitly as `legacy_full_step_resistance_MOhm`.
+Group v13 outputs contain the `resistance` HDF5 branch, resistance_recordings,
+resistance_sweeps, resistance_units, resistance_groups, resistance_comparisons
+and resistance_pairs CSVs, plus selection and parameter JSON. Optional PNG/SVG
+and native AI figures follow the existing preview, font and layout controls.
+
+Programmatic entry points: `infusion_resistance.analyze_resistance` and
+`ensure_resistance`; `infusion_group_resistance.discover_resistance_rows`,
+`analyze_resistance_rows`, `compare_resistance_groups`, `save_resistance_results`
+and `save_resistance_intermediates`. The new group workflow does not require
+ramps, movement approval, external raw files or a video to analyze saved traces.
+
+### Legacy full-step MSN resistance
 
 Applies to `MSN`, `D1`, `D2`, and `Undetermined MSN`.
 

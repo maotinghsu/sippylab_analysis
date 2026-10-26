@@ -27,7 +27,7 @@ from .infusion_group_movement import MovementParameters
 from .video_storage import atomic_json, reserve_run, check_cancel, safe_component
 
 
-GROUP_SCHEMA = "infusion_group_v12"
+GROUP_SCHEMA = "infusion_group_v13"
 
 
 @dataclass(frozen=True)
@@ -973,6 +973,7 @@ def ramp_trace_figure(data, choice):
 
 
 def export_tables(result):
+    from .infusion_group_resistance import export_resistance_tables
     recordings, units, statistics, ramps, spectra = [], [], [], [], []
     for record in result["records"]:
         meta = record["metadata"]
@@ -1103,7 +1104,8 @@ def export_tables(result):
                     result["records"], result.get("group_exclusions"), result.get("ramp_exclusions"))),
                 **export_ramp_comparisons(result.get("ramp_comparisons", build_ramp_comparisons(result["groups"]))),
                 **export_moving_tables(result), **export_movement_tables(result), **export_bin_tables(result),
-                **export_movement_bin_tables(result), **export_power_tables(result))
+                **export_movement_bin_tables(result), **export_power_tables(result),
+                **(export_resistance_tables(result["resistance"]) if "resistance" in result else {}))
 
 
 def export_movement_tables(result):
@@ -1310,6 +1312,9 @@ def save_group_results(result, output_root, save_figures=True, cancel=lambda: Fa
     if save_figures and save_ai:
         from .infusion_illustrator import require_illustrator
         require_illustrator()
+    if "resistance" in result:
+        from .infusion_group_resistance import validate_result_sources
+        validate_result_sources(result["resistance"])
     settings = {signal: asdict(heatmap_settings(result, signal)) for signal in ("vm", "lfp")}
     result = dict(result, display_settings=dict(result.get("display_settings", {}), heatmaps=settings))
     result["group_exclusions"] = asdict(GroupExclusions.from_value(result.get("group_exclusions")))
@@ -1347,7 +1352,7 @@ def save_group_results(result, output_root, save_figures=True, cancel=lambda: Fa
             pass
         elif category == "movement" and not (name.startswith("movement") or name in {"skipped", "lfp_trial_selection"}):
             continue
-        elif category == "intrinsic" and name not in {"ramps", "units", "statistics", "skipped", "ramp_comparisons", "ramp_comparison_cells"}:
+        elif category == "intrinsic" and not name.startswith("resistance_") and name not in {"ramps", "units", "statistics", "skipped", "ramp_comparisons", "ramp_comparison_cells"}:
             continue
         elif category == "infusion" and (name.startswith("movement") or name.startswith("ramp")):
             continue
@@ -1404,6 +1409,25 @@ def save_group_results(result, output_root, save_figures=True, cancel=lambda: Fa
                             save_figure_multi(fig, str(figure_folder), f"Fig{index+1:03d}_ramp_{period}_{sweep_index+1:03d}", save_ai=save_ai)
                         finally:
                             fig.clear()
+    if "resistance" in result:
+        from .infusion_group_resistance import resistance_figure, validate_result_sources
+        resistance = result["resistance"]
+        atomic_json(folder / "resistance_parameters.json", resistance["parameters"])
+        atomic_json(folder / "resistance_selection.json", resistance["selection"])
+        if save_figures:
+            figure_folder = folder / "Resistance"
+            figure_folder.mkdir()
+            for kind, entries in (("group", resistance["groups"]), ("individual", resistance["records"]),
+                                  ("comparison", resistance["comparisons"])):
+                for index in range(len(entries)):
+                    check_cancel(cancel)
+                    fig = prepare_figure(resistance_figure(resistance, kind, index), "resistance_"+kind,
+                        result.get("display_settings", {}).get("figure_layouts", {}))
+                    try:
+                        save_figure_multi(fig, str(figure_folder), f"{kind}_{index+1:03d}", save_ai=save_ai)
+                    finally:
+                        fig.clear()
+        validate_result_sources(resistance)
     check_cancel(cancel)
     atomic_json(folder / "complete.json", dict(schema=GROUP_SCHEMA, dataset="group_results.h5"))
     return folder

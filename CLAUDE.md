@@ -3,6 +3,82 @@
 Context and hard-won lessons for working on this package. Read this before
 touching the ingestion / behavior-alignment / DLC kinematics flow.
 
+## Protocol resistance and selectable comparisons (2026-10-26)
+
+The characterization examples (MTH146 cells 1–4) record a 500 ms current
+injection, from 0.5 to 1.0 s in a 2 s sweep. The user confirmed a total-resistance
+window **200–500 ms after onset**, i.e. 0.7–1.0 s in these examples. The new
+`infusion_resistance` module uses the preceding 500 ms mean Vm as baseline:
+
+- Rs = 1000 * (Vm at onset +1 ms - baseline Vm) / nominal step pA.
+- Rt = 1000 * (mean Vm on [onset+0.2, onset+0.5) - baseline Vm) / nominal step pA.
+- Rm = Rt - Rs, all in MOhm.
+
+Use the actual sampling rate, a half-open total window excluding the current-off
+sample, and linear interpolation only if the 1 ms point lies between samples.
+Do not bridge missing samples or shorten incomplete windows. Reject unavailable
+triplets with reasons; negative values are preserved with a QC warning. Existing
+nominal 25 pA assignment/tolerance and MSN equal-level aggregation remain. Non-MSN
+uses the first accepted selected-step sweep per characterization recording and
+the established -200 pA fallback; the cell-wide convenience summary uses the
+first selected sweep. Group comparisons use the separate recording summaries.
+
+Characterization QC shows Rs/Rt/Rm and the measurement locations, while keeping
+the historical full-step value explicitly labelled. Intermediate v1–v4 schemas
+accept the optional `intrinsic_properties/resistance_analysis` branch, with method
+`resistance_v1`, parameter snapshot, source/QC/timing/signal-digest signature,
+per-sweep values, per-recording and level summaries, counts, and assignments.
+New saves calculate missing results and verify HDF5 summary/provenance readback.
+Existing `membrane_resistance` data are not rewritten or treated as the new Rm.
+`intrinsic_summary.csv` retains its old column for compatibility, explicitly
+duplicates it as `legacy_full_step_resistance_MOhm`, and adds `resistance_series_MOhm`,
+`resistance_total_MOhm`, `resistance_membrane_MOhm` and method version. The additional
+`resistance_recordings.csv` preserves recording-specific values/period assignments.
+
+Group GUI: **Intrinsic property analysis > Resistance analysis**. Load the
+characterization recording roster (no session/video arrays); select revisions
+and recordings and edit Date, Treatment, Dose and Period. Unique saved session
+conditions can suggest a condition; ambiguity stays blank. Period defaults to
+Characterization, not an invented PRE/POST assignment. Use PRE, POST, Following 1,
+or explicit custom labels for separate characterization recordings. Parameter
+controls are milliseconds from injection onset. Analyze reuses compatible saved
+results or calculates missing ones; Reanalyze forces computation from saved raw
+signals and QC. The legacy saved-test browser remains read-only.
+
+Group units are mouse/date/raw cell. Average eligible repeated recordings within
+each condition/period before equal cell weights. Preserve distinct type, region,
+treatment and dose; add DS groups from DMS/DLS, and honor the existing group-only
+mouse/cell exclusions. Deduplicate repeated session references, require a single
+dataset revision per physical cell, and retain individual excluded recordings.
+Select two groups, a resistance metric, and independent/paired mode, then Add
+comparison. Only added comparisons are exported. Independent comparisons use
+two-sided Mann-Whitney U and reject shared cells. Paired comparisons intersect
+cell identities and use Wilcoxon signed-rank; all-zero differences return p=1.
+Both require at least two cells/side or two pairs. P-values are unadjusted and
+labelled; export mean/SEM, cell/mouse counts, values, pair differences and reasons.
+
+Resistance exports use the existing versioned intrinsic group saver, now
+`infusion_group_v13`, with a `resistance` branch, six resistance CSV tables,
+selection/parameter JSON, and optional group/individual/selected-comparison
+figures through the shared exact-layout PNG/SVG/AI path. Native sweep previews
+keep all samples. Save enriched intermediate revisions loads one full source
+at a time, inserts analyzed data/assignments, and saves a new completed run;
+original intermediate files, legacy intrinsics and tracking are preserved.
+
+Validation: 710 full-suite tests passed with six existing library/version
+warnings; after the final non-MSN multi-recording QC preview and legacy-label
+changes, 102 focused resistance/workflow/batch/saved-preview tests passed.
+Compilation and package imports passed in `ephys_behavior_analysis`. Use
+`conda run --no-capture-output -n ephys_behavior_analysis` when the shell is not
+activated; the native SciPy runtime needs the environment's library paths.
+Synthetic GUI scrolling/assignments and individual/group/comparison PNG/SVG
+exports were inspected. Read-only MTH146 cell 3/4 characterization diagnostics
+confirmed eight available current levels and the exact 1 ms / 200–500 ms windows.
+Unreviewed example values (Rs/Rt/Rm, MOhm) were 70.657/107.903/37.246 for cell 3
+and 30.113/48.428/18.315 for cell 4; these are diagnostics, not human-approved QC.
+Artifacts: `C:\CodexWorkspace\test\resistance_visual_20261026`. No experimental
+source recordings or existing intermediate/output runs were overwritten.
+
 ## Infusion folder dose codes (2026-10-13)
 
 Full folder names retain `MouseID_TreatmentDose_YYYY-MM-DDTHH-MM-SS`.
