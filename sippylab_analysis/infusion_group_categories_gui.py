@@ -26,7 +26,7 @@ CATEGORIES = {
                     ("vm", "Moving summaries / compare"), ("power", "Power / heatmaps"),
                     ("variability", "PRE / POST SD"))),
     "intrinsic": ("Intrinsic property analysis", (("ramp", "Ramp rheobase"),
-                    ("intrinsic", "Intrinsic properties"), ("optopatch", "Optopatch"),
+                    ("resistance", "Resistance analysis"), ("intrinsic", "Intrinsic properties"), ("optopatch", "Optopatch"),
                     ("traces", "Vm / LFP preview"))),
 }
 
@@ -90,10 +90,20 @@ class CategoryWorkflow:
                 and self.current_page() == 'pupil'
                 and self.pupil_tabs.currentWidget() is self.pupil_comparison)
 
+    def resistance_active(self):
+        return (hasattr(self, "resistance_panel") and self.active_category() == "intrinsic"
+                and self.current_page() == "resistance")
+
     def category_changed(self, *_):
         category = self.active_category()
         self.result = self.results.get(category)
         if hasattr(self, "save_button"):
+            if self.resistance_active():
+                self.run_button.setEnabled(self.worker is None)
+                self.run_button.setText("Run resistance analysis")
+                self.save_button.setText("Export resistance results…")
+                self.save_button.setEnabled(self.resistance_panel.result is not None and self.worker is None)
+                return
             if self.pupil_comparison_active():
                 self.run_button.setEnabled(self.worker is None)
                 self.run_button.setText('Run cocaine − saline pupil comparison')

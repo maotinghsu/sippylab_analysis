@@ -3,6 +3,48 @@
 Context and hard-won lessons for working on this package. Read this before
 touching the ingestion / behavior-alignment / DLC kinematics flow.
 
+## Protocol-timed characterization resistance and group analysis (2026-10-26)
+
+`infusion_resistance.py` (`method_version = "resistance_v1"`) computes protocol-timed
+series resistance (`series_MOhm`), total resistance (`total_MOhm`), and membrane
+resistance (`membrane_MOhm = total_MOhm - series_MOhm`) from characterization
+SquarePulse recordings, keeping the historical full-500-ms `membrane_resistance`
+estimate separate and intact. Default `ResistanceParameters` use the preceding
+500 ms baseline (`baseline_s = 0.5`), linearly interpolated voltage at 1 ms after
+injection onset (`series_delay_s = 0.001`), and the half-open 200–500 ms window
+after onset (`total_start_s = 0.2`, `total_end_s = 0.5`), requiring
+`0 < series_delay_s < total_start_s < total_end_s`. MSN-family (`MSN`, `D1`, `D2`,
+`Undetermined MSN`) averages accepted complete sweeps within each nominal 25 pA
+level (-200 to -25 pA) first and then weights available valid levels equally;
+non-MSN uses the first accepted sweep at the selected step (-200 pA fallback).
+All three metrics share the identical accepted sweep set so `Rm = Rt - Rs` holds
+at sweep, level, recording, cell, and group levels.
+
+Results are stored under `cells/<raw_cell_id>/intrinsic_properties/resistance_analysis`
+with a SHA-256 `input_signature` over native trace bytes, QC decisions, cell type,
+selected step, and timing parameters, verified on HDF5 readback, and exported to
+`intrinsic_summary.csv` and `resistance_recordings.csv`.
+
+In `--infusion-group`, **Intrinsic property analysis > Resistance analysis**
+(`infusion_group_resistance.py`, `infusion_group_resistance_gui.py`) discovers
+characterization recordings per patched cell, allows assigning `recording_date`,
+`treatment`, `dose_mg_kg`, and `period` (e.g. `PRE`, `POST`, `Following 1`),
+reuses compatible pre-analyzed results (`origin = "saved"`), automatically
+calculates missing results from saved characterization sweeps (`origin = "calculated"`),
+and reanalyzes from saved traces when timing/QC/traces change or when
+**Reanalyze from saved traces** is clicked (`origin = "reanalyzed"`). Group
+summaries pool repeats within `mouse/date/raw-cell` before equal cell weighting
+(including `DS = DMS + DLS`) while honoring `GroupExclusions`. User-selected
+contrasts support two-sided Mann–Whitney U for independent groups and two-sided
+Wilcoxon signed-rank for paired cells/periods. Group exports use `infusion_group_v13`
+and save `resistance_recordings/sweeps/units/groups/comparisons/pairs.csv`,
+`resistance_parameters/selection.json`, `group_results.h5` (`resistance`), and
+`Resistance/*.png, *.svg`; **Save enriched intermediate revisions** writes new
+versioned intermediate HDF5 runs without mutating source files.
+
+Validation: **500 infusion tests passed** (2 skipped), including **24 focused
+resistance tests**, in `ephys_behavior_analysis` with offscreen Qt/Agg.
+
 ## Infusion folder dose codes (2026-10-13)
 
 Full folder names retain `MouseID_TreatmentDose_YYYY-MM-DDTHH-MM-SS`.

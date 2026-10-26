@@ -183,10 +183,10 @@ def test_exports_include_psd_uncertainty_selection_and_new_figures(tmp_path, mon
     monkeypatch.setattr(plots, 'figure_choices', lambda result: power_choices)
     folder = save_group_results(result, tmp_path, save_figures=True)
     assert (folder/'psd_groups.csv').is_file() and (folder/'lfp_trial_selection.csv').is_file()
-    assert json.loads((folder/'complete.json').read_text())['schema'] == 'infusion_group_v12'
+    assert json.loads((folder/'complete.json').read_text())['schema'] == 'infusion_group_v13'
     assert list(folder.rglob('*individual_psd.svg')) and list(folder.rglob('*individual_power.svg'))
     with h5py.File(folder/'group_results.h5') as handle:
-        assert handle.attrs['schema_version'] == 'infusion_group_v12'
+        assert handle.attrs['schema_version'] == 'infusion_group_v13'
         assert any('pre_psd_sem' in group for group in handle['groups'].values())
 
 

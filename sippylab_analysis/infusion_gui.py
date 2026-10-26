@@ -108,6 +108,9 @@ class IntrinsicQC(QDialog):
                         "Blue shading: 500 ms baseline | Orange: injection | Red dashed line/dot: first AP threshold. "
                         "Ramp current is sampled at that threshold without subtracting holding current.")
         legend.setWordWrap(True)
+        if mode == "resistance":
+            legend.setText("Blue: preceding 500 ms baseline | Orange: injection | Green: 200–500 ms after onset | "
+                           "Magenta: voltage at 1 ms after onset. Membrane resistance = total − series.")
         root.addWidget(legend)
         self.summary = QLabel()
         self.summary.setWordWrap(True)
@@ -170,6 +173,10 @@ class IntrinsicQC(QDialog):
         decisions = self.decisions()
         if self.mode == "resistance":
             self.calculation = membrane_resistance(self.sweeps, self.cell_type, decisions, self.selected_current)
+            from .infusion_resistance import analyze_resistance
+            # This flattened QC view is temporary; accepted cells retain real recording IDs.
+            self.resistance_analysis = analyze_resistance({"QC": dict(sweeps=self.sweeps)}, self.cell_type,
+                {"QC__"+key: value for key, value in decisions.items()}, self.selected_current)
             c = self.calculation
             self.results = c["per_sweep_results"]
             level_text = "; ".join(f"{level:g} pA: {value:.2f} MOhm" for level, value in
@@ -179,6 +186,11 @@ class IntrinsicQC(QDialog):
                            "Non-MSN: first accepted selected-step sweep, retaining the previous method.")
             self.summary.setText(f"Mean {c['mean_MOhm']:.3f} MOhm | {c['valid_level_count']}/{c['expected_level_count']} levels | "
                                  f"{c['accepted_sweep_count']} included sweeps\n{level_text}\n{method_text}")
+            timed = self.resistance_analysis["summary"]
+            self.summary.setText(f"Series (1 ms): {timed['series_MOhm']:.3f} MOhm | "
+                f"Total (200–500 ms): {timed['total_MOhm']:.3f} MOhm | "
+                f"Membrane (total − series): {timed['membrane_MOhm']:.3f} MOhm\n"
+                f"Legacy full-step estimate: {c['mean_MOhm']:.3f} MOhm\n{level_text}")
         elif self.mode == "ramp":
             self.calculation = ramp_rheobase(self.sweeps, decisions)
             self.results = self.calculation["sweeps"]
@@ -193,6 +205,9 @@ class IntrinsicQC(QDialog):
             r = self.results[key]
             value = (f"{r.get('current_level_pA', np.nan):g} pA / {r.get('resistance_MOhm', np.nan):.3f} MOhm"
                      if self.mode == "resistance" else f"{r.get('rheobase_pA', np.nan):.3f} pA" if self.mode == "ramp" else "")
+            if self.mode == "resistance":
+                r = self.resistance_analysis["per_sweep_results"]["QC__"+key]
+                value = f"Rs {r['series_MOhm']:.3f}; Rt {r['total_MOhm']:.3f}; Rm {r['membrane_MOhm']:.3f} MOhm"
             for col, text in ((3, value), (4, "Included" if r["accepted"] else r["exclusion_reason"])):
                 item = QTableWidgetItem(text)
                 item.setToolTip(text)
@@ -220,6 +235,15 @@ class IntrinsicQC(QDialog):
                 plot.addItem(pg.LinearRegionItem([start, stop], movable=False, brush=(240, 160, 30, 40)))
             self.vm.setXRange(max(0, start-.55), stop+.2, padding=0)
         result = self.results[key]
+        if self.mode == "resistance":
+            result = self.resistance_analysis["per_sweep_results"]["QC__"+key]
+            if "total_samples" in result:
+                for plot in (self.vm, self.current):
+                    plot.addItem(pg.LinearRegionItem(np.asarray(result["total_samples"])/fs,
+                        movable=False, brush=(80, 220, 100, 65)))
+            if "series_time_s" in result:
+                self.vm.addItem(pg.InfiniteLine(result["series_time_s"], pen=pg.mkPen("m", style=Qt.DashLine)))
+                self.vm.plot([result["series_time_s"]], [result["series_voltage_mV"]], pen=None, symbol="o", symbolBrush="m")
         threshold = result.get("threshold_sample", -1)
         if threshold >= 0:
             for plot, values in ((self.vm, sweep["vm_mV"]), (self.current, current)):
@@ -1419,6 +1443,9 @@ class InfusionWindow(QWidget):
             self.finish_item("paused", advance=False)
             return
         cell["intrinsic_properties"]["membrane_resistance"] = dialog.calculation
+        from .infusion_resistance import analyze_resistance
+        cell["intrinsic_properties"]["resistance_analysis"] = analyze_resistance(
+            cell["characterization"]["recordings"], meta["cell_type"], draft["resistance_decisions"], meta["selected_current_pA"])
         meta["QC_decisions"] = dict(accepted=True, characterization_overview=deepcopy(self.roster[raw]["settings"]),
                                     resistance=draft["resistance_decisions"])
         self.dataset["cells"][raw] = cell

@@ -197,7 +197,7 @@ panels, the Panels menu and saved layouts remain available.
 | QC | Tracking / video, AP removal, Movement detection QC, Individual movement QC |
 | Movement-related analysis | Pupil dynamics, Whisker / face intervals, Movement groups |
 | Infusion-aligned Vm/LFP analysis | Vm / firing-rate intervals, Moving summaries / compare, Power / heatmaps, PRE / POST SD |
-| Intrinsic property analysis | Ramp rheobase, Intrinsic properties, Optopatch, Vm / LFP preview |
+| Intrinsic property analysis | Ramp rheobase, Resistance analysis, Intrinsic properties, Optopatch, Vm / LFP preview |
 
 **Pupil dynamics:** select a saved recording and click **Preview / Save figure**.
 Choose native diameter in pixels (default) or its saved z-score. The popup preserves
@@ -272,10 +272,30 @@ ignored, and original PRE is the comparison baseline. Multiple Following recordi
 remain separate timepoints. This assignment does not edit HDF5 inputs or Vm/LFP
 infusion alignment. Select the original source's Ramp checkbox too.
 
+**Resistance analysis:** under **Intrinsic property analysis → Resistance analysis**,
+click **Load characterization recordings** to list stored characterization tests
+for each patched cell. Review or edit `Date`, `Treatment`, `Dose (mg/kg)`, and
+`Period` (e.g. `PRE`, `POST`, `Following 1`). Protocol timing defaults to a
+500 ms pre-injection baseline, series voltage at 1 ms after injection onset, and
+total steady-state voltage over 200–500 ms after onset, with
+`membrane_MOhm = total_MOhm - series_MOhm`. **Analyze / reuse saved resistance**
+reuses compatible pre-analyzed intermediate results (`saved`) and automatically
+calculates missing results from saved characterization traces (`calculated`);
+**Reanalyze from saved traces** or edited timing recalculates from the saved
+sweeps (`reanalyzed`). Group summaries pool repeats within `mouse/date/raw-cell`
+before equal cell weighting (including `DS = DMS + DLS`). Add explicit
+user-selected comparisons using **Independent groups** (two-sided Mann–Whitney U)
+or **Paired cells / periods** (two-sided Wilcoxon signed-rank), preview **Group**,
+**Individual recording**, **Individual sweep**, and **Comparison** figures,
+**Export resistance results…** (`infusion_group_v13`), or **Save enriched
+intermediate revisions…** to a new numbered intermediate run.
+
 **Intrinsic properties:** after loading the selected saved cell, use **Preview /
 Save all sweeps** to overlay all its characterization recordings. Vm and current
 start at each sweep's own time zero, with original samples and gaps. Rejected sweeps
-are dashed and labelled. The single-sweep and F-I options remain available.
+are dashed and labelled. The single-sweep and F-I options remain available, and
+the summary displays both the legacy full-step resistance and the protocol-timed
+series, total, and membrane resistance (`total − series`).
 
 Pupil, ramps, intrinsic, Optopatch and native Vm/LFP previews work before analysis.
 Vm/LFP previews with no measured infusion onset or saved timing link are labelled
@@ -867,6 +887,24 @@ requested step is absent). Resting Vm and sag retain their selected-step definit
 
 Implementation: `infusion_intrinsic.membrane_resistance` and
 `legacy_step_properties`. All new intrinsic calculations use the acquisition fs.
+
+Protocol-timed resistance (`infusion_resistance.analyze_resistance`,
+`method_version = "resistance_v1"`) is stored alongside `membrane_resistance`
+under `cells/<raw_cell_id>/intrinsic_properties/resistance_analysis` and exported
+to `intrinsic_summary.csv` and `resistance_recordings.csv`:
+
+```python
+baseline_mean_mV = mean(vm_mV[onset - baseline_s : onset])
+series_voltage_mV = interp_at(vm_mV, onset + series_delay_s)  # default +1 ms
+total_mean_mV = mean(vm_mV[onset + total_start_s : onset + total_end_s])  # default +200..500 ms
+series_MOhm = 1000 * (series_voltage_mV - baseline_mean_mV) / current_step_pA
+total_MOhm = 1000 * (total_mean_mV - baseline_mean_mV) / current_step_pA
+membrane_MOhm = total_MOhm - series_MOhm
+```
+
+It uses the same MSN-family equal-level weighting across −200 through −25 pA
+(25 pA steps) and non-MSN selected-step rule, with identical accepted sweeps for
+all three metrics.
 
 ### Ramp rheobase
 

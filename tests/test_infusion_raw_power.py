@@ -131,6 +131,6 @@ def test_raw_power_plots_and_exports_match_analysis(tmp_path):
     folder = save_group_results(result, tmp_path, save_figures=False)
     assert all((folder/(name+".csv")).is_file() for name in ("power_recordings", "power_units", "power_groups"))
     with h5py.File(folder/"group_results.h5", "r") as handle:
-        assert handle.attrs["schema_version"] == "infusion_group_v12"
+        assert handle.attrs["schema_version"] == "infusion_group_v13"
         stored = _read_node(handle["records"])[0]["signals"]["vm"]["power_series"]
     np.testing.assert_equal(stored["power"], record["signals"]["vm"]["power_series"]["power"])

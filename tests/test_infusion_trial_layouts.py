@@ -347,7 +347,7 @@ def test_all_steps_have_docks_and_popup_buttons_and_clear_stale_results(app, tmp
         window.show()
         window.analysis_ready(synthetic_result())
         app.processEvents()
-        assert len(window.dock_workspaces) == 16
+        assert len(window.dock_workspaces) == 17
         assert all(host.docks for host in window.dock_workspaces)
         assert set(window.preview_buttons) == set(window.preview_layouts)
         assert not window.popups  # Loading results does not force popup windows open.

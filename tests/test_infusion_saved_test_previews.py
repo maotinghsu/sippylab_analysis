@@ -191,7 +191,7 @@ def test_gui_before_analysis_selectors_qc_and_invalidation(app, preview_window, 
     window = preview_window
     second = write_source(tmp_path/"revision.h5")
     window.catalog_ready(read_catalog([saved_tests, second]))
-    assert [k for k, c in window.page_categories.items() if c == "intrinsic"] == ["ramp", "intrinsic", "optopatch", "traces"]
+    assert [k for k, c in window.page_categories.items() if c == "intrinsic"] == ["ramp", "resistance", "intrinsic", "optopatch", "traces"]
     browser = window.saved_test_previews["intrinsic"]
     assert browser.dataset.count() == 2 and browser.cell.count() == 2
     assert window.result is None

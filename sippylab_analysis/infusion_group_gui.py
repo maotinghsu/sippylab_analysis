@@ -18,6 +18,7 @@ from .infusion_group_plots import (figure_choices, make_figure, save_group_resul
 from .infusion_group_traces import load_lfp_preview, load_ap_preview, load_ramp_preview, check_source
 from .infusion_group_settings import GroupSettings
 from .infusion_group_intrinsic_gui import SavedCellTestPreview
+from .infusion_group_resistance_gui import ResistancePanel
 from .infusion_group_ap import APRemovalParameters, parameters_for_row, recording_key
 from .infusion_group_movement import (MOVEMENT_TYPES, MovementParameters, load_movement_review,
     MovementGroupParameters, build_movement_groups, attach_followup_movement_groups, load_movement_detail, review_signature)
@@ -386,6 +387,8 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                 layout.addLayout(preview, 1)
                 self.preview_layouts[key] = preview
         self.build_movement_qc()
+        self.resistance_panel = ResistancePanel(self)
+        self.pages["resistance"].addWidget(self.resistance_panel)
         self.saved_test_previews = {}
         for kind in ("intrinsic", "optopatch"):
             preview = SavedCellTestPreview(kind, self)
@@ -953,6 +956,10 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
 
     def reset_defaults(self):
         self.settings.reset()
+        from .infusion_resistance import ResistanceParameters
+        for key, value in asdict(ResistanceParameters()).items():
+            self.resistance_panel.timing[key].setValue(value*1000)
+        self.resistance_panel.invalidate()
         self._applied_parameters, display = self.settings.load()
         self.restore_controls(self._applied_parameters, display)
         self._movement_restoring = True
@@ -1404,11 +1411,13 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                   if self.excluded_cells.item(i).checkState() == Qt.Checked))
         self.update_group_exclusion_status()
         self.pupil_comparison.set_excluded_mice(self._group_exclusions.excluded_mouse_ids)
+        self.resistance_panel.invalidate()
         self.invalidate(preserve_movement_qc=True, categories={"infusion", "movement", "intrinsic"})
         self.status.setText("Group exclusions changed. Run the desired category again to refresh its results.")
 
     def clear_group_exclusions(self):
         self._group_exclusions = GroupExclusions()
+        self.resistance_panel.invalidate()
         self.refresh_group_exclusion_controls()
         self.group_exclusions_changed()
 
@@ -1474,6 +1483,7 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         self.status.setText(f"Loaded {len(rows)} recordings from {len(self.paths)} files. Review Vm/LFP/ramp/movement selections.")
         for preview in self.saved_test_previews.values():
             preview.set_catalog(rows)
+        self.resistance_panel.set_catalog(rows)
         self.refresh_native_previews()
 
     def clear(self):
@@ -1527,6 +1537,9 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
 
     def analyze(self, checked=False, category=None):
         category = category or self.active_category()
+        if category == "intrinsic" and self.resistance_active():
+            self.resistance_panel.run()
+            return
         if category == 'movement' and self.pupil_comparison_active():
             self.pupil_comparison.run()
             return
@@ -1778,6 +1791,9 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         self.draw_native_ramp()
 
     def save(self):
+        if self.resistance_active():
+            self.resistance_panel.export()
+            return
         if self.pupil_comparison_active():
             self.pupil_comparison.export()
             return

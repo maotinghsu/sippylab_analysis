@@ -350,9 +350,9 @@ def test_category_exports_include_bins_and_correct_schema(tmp_path):
     assert folder.parent.name == "Movement"
     assert (folder/"movement_bins_recordings.csv").is_file()
     assert not (folder/"ramps.csv").exists() and not (folder/"moving_groups.csv").exists()
-    assert json.loads((folder/"complete.json").read_text())["schema"] == "infusion_group_v12"
+    assert json.loads((folder/"complete.json").read_text())["schema"] == "infusion_group_v13"
     with h5py.File(folder/"group_results.h5") as handle:
-        assert handle.attrs["schema_version"] == "infusion_group_v12"
+        assert handle.attrs["schema_version"] == "infusion_group_v13"
     assert list(folder.rglob("*.png")) and list(folder.rglob("*.svg"))
 
 

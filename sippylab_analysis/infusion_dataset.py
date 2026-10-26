@@ -20,6 +20,7 @@ from .infusion_intrinsic import (read_recording, recording_ids, membrane_resista
                                  characterization, ramp_rheobase)
 from .infusion_trimming import validate_exclusions
 from .infusion_signals import recording_mode, waveform_sample_count
+from .infusion_resistance import analyze_resistance, ensure_resistance, METRICS
 
 SCHEMA_VERSION = "infusion_intermediate_v4"
 SUPPORTED_SCHEMAS = {"infusion_intermediate_v1", "infusion_intermediate_v2", "infusion_intermediate_v3", SCHEMA_VERSION}
@@ -31,7 +32,9 @@ INTRINSIC_COLUMNS = ["mouse_id", "raw_cell_id", "cell_type", "session_id", "trea
     "ramp_pre_status", "ramp_post_status", "step_confirmation_current_pA",
     "rheobase_AP_amplitude_mV_mean", "rheobase_AP_halfwidth_ms_mean",
     "rheobase_AP_amplitude_mV_valid_count", "rheobase_AP_halfwidth_ms_valid_count",
-    "rheobase_AP_detected_ap_count", "rheobase_AP_sweep_count", "rheobase_AP_reason"]
+    "rheobase_AP_detected_ap_count", "rheobase_AP_sweep_count", "rheobase_AP_reason",
+    "resistance_series_MOhm", "resistance_total_MOhm", "resistance_membrane_MOhm",
+    "resistance_method_version", "legacy_full_step_resistance_MOhm"]
 
 
 def new_dataset(mouse_id, mouse_information=None):
@@ -120,6 +123,7 @@ def cell_from_characterization(raw_cell_id, character, cell_type, brain_regions,
                 characterization=dict(recordings=character), optopatch=dict(recordings={}),
                 intrinsic_properties=dict(characterization=characterization(sweeps, cell_type, selected_current_pA, peak_height_mV),
                     membrane_resistance=membrane_resistance(sweeps, cell_type, selected_current_pA=selected_current_pA),
+                    resistance_analysis=analyze_resistance(character, cell_type, selected_current_pA=selected_current_pA),
                     ramp_by_session={}), sessions={})
 
 
@@ -330,6 +334,10 @@ def summary_rows(dataset):
                        resistance_expected_levels=resistance["expected_level_count"],
                        step_Rheobase_pA=intrinsic["characterization"]["step_rheobase"]["Rheobase_pA"])
             ap = intrinsic["characterization"].get("rheobase_AP_properties", {})
+            protocol = intrinsic.get("resistance_analysis", {})
+            row.update({"resistance_"+metric: protocol.get("summary", {}).get(metric, np.nan) for metric in METRICS})
+            row.update(resistance_method_version=protocol.get("method_version", "not_calculated"),
+                       legacy_full_step_resistance_MOhm=resistance["mean_MOhm"])
             row["step_confirmation_current_pA"] = ap.get("confirmation_current_pA", np.nan)
             for field in ("amplitude_mV_mean", "halfwidth_ms_mean", "amplitude_mV_valid_count",
                           "halfwidth_ms_valid_count", "detected_ap_count", "sweep_count"):
@@ -350,6 +358,9 @@ def save_dataset(dataset, output_root, cancel=lambda: False):
     version = dataset["metadata"]["schema_version"]
     if not any(True for _ in iter_sessions(dataset)):
         raise ValueError("Add at least one accepted session before saving")
+    for cell in dataset["cells"].values():
+        check_cancel(cancel)
+        cell["intrinsic_properties"]["resistance_analysis"], _ = ensure_resistance(cell)
     mouse = dataset["metadata"]["mouse_information"]["mouse_id"]
     sources = {}
     for cell in dataset["cells"].values():
@@ -383,12 +394,34 @@ def save_dataset(dataset, output_root, cancel=lambda: False):
             expected_path = session["video"]["cam0"]["source_paths"].get("source_video")
             if stored_path != expected_path:
                 raise ValueError(f"Original video path readback differs for {session_id}")
+        for raw, cell in dataset["cells"].items():
+            stored = _read_node(handle[f"cells/{raw}/intrinsic_properties/resistance_analysis"])
+            expected = cell["intrinsic_properties"]["resistance_analysis"]
+            if stored["input_signature"] != expected["input_signature"]:
+                raise ValueError("Resistance provenance failed HDF5 readback")
+            for metric in METRICS:
+                np.testing.assert_allclose(stored["summary"][metric], expected["summary"][metric], equal_nan=True)
     os.replace(temporary, destination)
     rows = summary_rows(dataset)
     with (folder / "intrinsic_summary.csv").open("x", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=INTRINSIC_COLUMNS)
         writer.writeheader()
         writer.writerows(rows)
+    resistance_rows = []
+    for raw, cell in dataset["cells"].items():
+        analysis = cell["intrinsic_properties"]["resistance_analysis"]
+        for recording, values in analysis["per_recording"].items():
+            assigned = analysis.get("assignments", {}).get(recording, {})
+            resistance_rows.append(dict(mouse_id=mouse, raw_cell_id=raw, recording_id=recording,
+                **{key: assigned.get(key, "") for key in ("treatment", "dose_mg_kg", "period", "recording_date")},
+                **{metric: values[metric] for metric in METRICS}, valid_level_count=values["valid_level_count"],
+                accepted_sweep_count=values["accepted_sweep_count"], reason=values["reason"]))
+    with (folder / "resistance_recordings.csv").open("x", newline="", encoding="utf-8") as handle:
+        columns = ["mouse_id", "raw_cell_id", "recording_id", "treatment", "dose_mg_kg", "period", "recording_date",
+                   *METRICS, "valid_level_count", "accepted_sweep_count", "reason"]
+        writer = csv.DictWriter(handle, fieldnames=columns)
+        writer.writeheader()
+        writer.writerows(resistance_rows)
     with (folder / "session_summary.csv").open("x", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=["mouse_id", "recording_mode", "raw_cell_id", "session_id",
             "treatment", "dose_mg_kg", "lfp_region", "intrinsic_status", "source_recording_id"])

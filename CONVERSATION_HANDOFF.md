@@ -1,9 +1,26 @@
 # Conversation / project handoff
 
-Updated: 2026-10-06. Authoritative project: `C:\CodexWorkspace\sippylab_pkg`.
+Updated: 2026-10-26. Authoritative project: `C:\GemmaWorkspance\sippylab_pkg` (synchronized from `C:\CodexWorkspace\sippylab_pkg`).
 This is a compact continuation record, not a transcript or a reset of the app's
 conversation history. Read `AGENTS.md`, `CLAUDE.md`, and `INFUSION_WORKFLOW.md`
 before changing scientific rules. Preserve existing work.
+
+## Latest changes: protocol-timed characterization resistance (2026-10-26)
+
+Added protocol-timed series resistance (`series_MOhm`, default 1 ms after injection
+onset), total resistance (`total_MOhm`, default 200–500 ms after onset), and
+membrane resistance (`membrane_MOhm = total_MOhm - series_MOhm`) in
+`infusion_resistance.py` (`resistance_v1`), saved in intermediate HDF5
+(`cells/<raw_cell_id>/intrinsic_properties/resistance_analysis`),
+`intrinsic_summary.csv`, and `resistance_recordings.csv`, while preserving the
+historical full-500-ms `membrane_resistance` field. In `--infusion-group`,
+**Intrinsic property analysis > Resistance analysis** (`infusion_group_resistance.py`,
+`infusion_group_resistance_gui.py`) reuses compatible saved analyses, automatically
+calculates missing resistance from saved characterization sweeps, and supports
+reanalysis from saved traces, cell-weighted group summaries (including `DS = DMS + DLS`),
+individual recording and sweep views, user-selected independent (Mann–Whitney U)
+and paired (Wilcoxon) comparisons, `infusion_group_v13` exports, and saving new
+enriched intermediate HDF5 revisions.
 
 ## Latest group changes (2026-10-06)
 

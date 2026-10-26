@@ -50,10 +50,17 @@ or file dialogs.
 ## Entry Points And Modules
 
 - `run_gui.bat`: double-click launcher in `ephys_behavior_analysis`.
-- `infusion_intrinsic.py`, `infusion_alignment.py`, `infusion_dataset.py`,
-  `infusion_gui.py`: NEW independent infusion + WaveSurfer workflow, selected by
-  `--infusion-wavesurfer`. Read `INFUSION_WORKFLOW.md` for its versioned HDF5 schema.
-  Keep raw cell IDs and never route these datasets through the old runners.
+- `infusion_intrinsic.py`, `infusion_resistance.py`, `infusion_alignment.py`,
+  `infusion_dataset.py`, `infusion_gui.py`: NEW independent infusion + WaveSurfer
+  workflow, selected by `--infusion-wavesurfer`. Read `INFUSION_WORKFLOW.md` for
+  its versioned HDF5 schema. Keep raw cell IDs and never route these datasets
+  through the old runners.
+- `infusion_group.py`, `infusion_group_gui.py`, `infusion_group_plots.py`,
+  `infusion_group_resistance.py`, `infusion_group_resistance_gui.py`: saved-intermediate
+  group analysis (`--infusion-group`), including protocol-timed characterization
+  resistance (`series_MOhm`, `total_MOhm`, `membrane_MOhm`) with automatic
+  calculation when pre-analyzed data are absent, reanalysis from saved traces,
+  individual recording/sweep views, and explicitly selected group statistics.
 - `video_session.py` / `video_gui.py`: standalone cam0 infusion analysis and
   five-panel QC. This branch uses recorded `host_elapsed_s` directly, with piezo
   `harp_elapsed_s` on the same session zero; never force a frame/FPS time grid.
@@ -98,8 +105,51 @@ reader-specific fix.
 
 - New infusion workflow only: MSN-family resistance is the equal-weight mean of
   within-level means for -200 through -25 pA at 25 pA steps. Use full 500 ms
-  injection and preceding 500 ms baseline; report available levels, not a pooled
-  sweep average. Non-MSN/resting Vm/sag retain selected-step conventions.
+  injection and preceding 500 ms baseline for the preserved legacy
+  `membrane_resistance` field; report available levels, not a pooled sweep
+  average. Non-MSN/resting Vm/sag retain selected-step conventions.
+- Protocol-timed characterization resistance (`infusion_resistance.py`,
+  `method_version = "resistance_v1"`) computes `series_MOhm`, `total_MOhm`, and
+  `membrane_MOhm = total_MOhm - series_MOhm` from characterization recordings
+  only (never continuous infusion Vm without current injection). Default
+  `ResistanceParameters` use the preceding 500 ms baseline (`baseline_s = 0.5`),
+  linearly interpolated series voltage at 1 ms after injection onset
+  (`series_delay_s = 0.001`), and half-open total steady-state window 200–500 ms
+  after onset (`total_start_s = 0.2`, `total_end_s = 0.5`), enforcing
+  `0 < series_delay_s < total_start_s < total_end_s`. MSN-family (`MSN`, `D1`,
+  `D2`, `Undetermined MSN`) averages accepted complete sweeps within each nominal
+  25 pA level (-200 to -25 pA) first and then weights available valid levels
+  equally; non-MSN uses the first accepted sweep at the selected step (-200 pA
+  fallback). All three metrics use the identical accepted sweep set so
+  `membrane_MOhm = total_MOhm - series_MOhm` holds at sweep, level, recording,
+  cell, and group levels. Save under
+  `cells/<raw_cell_id>/intrinsic_properties/resistance_analysis` with native
+  trace SHA-256 `input_signature`, `per_sweep_results`, `per_recording`,
+  `summary`, `QC_decisions`, and `assignments`, verify HDF5 readback on save,
+  and export `resistance_recordings.csv` plus the protocol-timed columns in
+  `intrinsic_summary.csv`.
+- In `--infusion-group` (`Intrinsic property analysis -> Resistance analysis`),
+  `discover_resistance_rows` lists every stored characterization recording per
+  patched cell so users can review/assign `recording_date`, `treatment`,
+  `dose_mg_kg`, and `period` (e.g. `PRE`, `POST`, `Following 1`).
+  `ensure_resistance` reuses saved `resistance_analysis` when `method_version`,
+  `input_signature`, and timing parameters match (`origin = "saved"`),
+  automatically calculates resistance from saved characterization sweeps when
+  pre-analyzed data are absent (`origin = "calculated"`), and reanalyzes from
+  saved traces when timing parameters, QC decisions, or traces change or when
+  `Reanalyze from saved traces` is clicked (`origin = "reanalyzed"`). Group
+  summaries pool repeats within `mouse/date/raw-cell` per `(treatment,
+  dose_mg_kg, cell_type, region, period)` (including `DS = DMS + DLS`) before
+  equal cell weighting, honoring `GroupExclusions`. Contrasts are explicitly
+  user-selected: two-sided Mann–Whitney U (unadjusted) for independent groups
+  (blocked if groups share cells) and two-sided Wilcoxon signed-rank
+  (unadjusted) for paired cells/periods (`n >= 2`). Group schema
+  `infusion_group_v13` exports `resistance_recordings.csv`,
+  `resistance_sweeps.csv`, `resistance_units.csv`, `resistance_groups.csv`,
+  `resistance_comparisons.csv`, `resistance_pairs.csv`,
+  `resistance_parameters.json`, `resistance_selection.json`, `group_results.h5`
+  (`resistance`), and `Resistance/*.png, *.svg` figures; `save_resistance_intermediates`
+  writes new versioned intermediate revisions without mutating source HDF5s.
 - New infusion GUI is stage-by-stage across all selected raw cells: mouse info,
   characterization, Optopatch, explicit session pairing, ramps, alignment/QC, save.
   Infer raw IDs from filenames; never require a manually entered ID or LFP region
@@ -263,7 +313,8 @@ reader-specific fix.
   to 1 Hz, cannot be finer than native spacing, and averages absolute density.
   Label native frequency spacing separately from display-bin width, including a
   shorter final display bin. Band comparison power is independent of display bins.
-  Group schema v12 records first-trial selection provenance, PSD SEM/counts,
+  Group schema v13 records protocol-timed characterization resistance results/tables,
+  first-trial selection provenance, PSD SEM/counts,
   psd_groups/lfp_trial_selection CSVs, raw power inputs and unsmoothed power_series,
   with power_recordings/power_units/power_groups CSVs. No power in current moving
   or Vm/rate fixed-interval outputs. The interval helper retains optional legacy
@@ -280,8 +331,9 @@ reader-specific fix.
   removal, movement detection and individual movement QC); Movement-related
   analysis (pupil dynamics, whisker/face intervals, movement groups);
   Infusion-aligned Vm/LFP analysis (Vm/rate intervals, moving summaries, power,
-  SD); Intrinsic property analysis (ramps, intrinsic properties, Optopatch,
-  native Vm/LFP preview). Use stable page IDs for navigation, never numeric indices.
+  SD); Intrinsic property analysis (ramps, resistance analysis, intrinsic
+  properties, Optopatch, native Vm/LFP preview). Use stable page IDs for
+  navigation, never numeric indices.
   Each analysis category runs, retains and exports its own results. Movement QC
   gates only movement analysis. Invalidate only categories affected by an edit.
   Moving summaries owns moving timing and LFP voltage/SD/movement filter controls.

@@ -37,7 +37,7 @@ def load_saved_cell_test(row, kind, cancel=lambda: False):
                 recordings[name] = read(node["recordings"], name)
         properties = {}
         if kind == "intrinsic":
-            for name in ("characterization", "membrane_resistance"):
+            for name in ("characterization", "membrane_resistance", "resistance_analysis"):
                 properties[name] = read(cell.get("intrinsic_properties"), name)
     check_cancel(cancel)
     check_source(row)
@@ -92,6 +92,12 @@ def test_summary(data, recording=None, sweep=None):
             ("missing_levels_pA", "Missing resistance levels (pA)"),
             ("accepted_sweep_count", "Accepted resistance sweeps"),
             ("rejected_sweep_count", "Rejected resistance sweeps")))
+        lines.append("The preceding membrane-resistance field is the legacy full-step estimate.")
+        timed = data["properties"].get("resistance_analysis", {})
+        fields(timed.get("summary", {}), (("series_MOhm", "Series resistance (MOhm)"),
+            ("total_MOhm", "Total resistance (MOhm)"), ("membrane_MOhm", "Membrane resistance: total minus series (MOhm)")))
+        if not timed:
+            lines.append("Use the Resistance analysis tab to calculate missing results or reanalyze saved traces.")
         fields(character.get("resting_Vm", {}), (("value_mV", "Resting Vm (mV)"),))
         fields(character.get("sag", {}), (("value_mV", "Sag (mV)"),))
         fields(character.get("step_rheobase", {}), (("Rheobase_pA", "Step rheobase (pA)"),
@@ -224,6 +230,11 @@ def saved_test_figure(data, recording=None, sweep=None, view="sweep"):
             if bounds.size == 2 and np.isfinite(bounds).all() and bounds[1] > bounds[0]:
                 for ax in axes:
                     ax.axvspan(*bounds, color=color, alpha=.12, label=label)
+        timed = data["properties"].get("resistance_analysis", {}).get("per_sweep_results", {}).get(f"{recording}__{sweep}", {})
+        if "total_samples" in timed:
+            axes[0].axvspan(*(np.asarray(timed["total_samples"])/fs), color="green", alpha=.15, label="Total resistance window")
+        if "series_time_s" in timed:
+            axes[0].plot([timed["series_time_s"]], [timed["series_voltage_mV"]], "mo", label="Series resistance sample")
         if axes[0].patches:
             axes[0].legend(fontsize=8, loc="upper right")
     return fig
