@@ -3,9 +3,10 @@ from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
 
+import numpy as np
 from PyQt5.QtCore import Qt, QSignalBlocker
 from PyQt5.QtGui import QColor, QBrush
-from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QTabWidget,
+from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QFormLayout, QTabWidget,
     QLabel, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QFileDialog,
     QMessageBox, QDoubleSpinBox, QComboBox, QPlainTextEdit, QCheckBox, QGroupBox, QSpinBox,
     QListWidget, QListWidgetItem)
@@ -14,23 +15,318 @@ from .video_gui import Task
 from .infusion_group import (GroupParameters, read_catalog, discover_datasets, analyze_datasets,
                              validate_selection, category_selection_rows, RevisionSelectionError)
 from .infusion_group_plots import (figure_choices, make_figure, save_group_results, HeatmapDisplay,
-    movement_review_figure, movement_detail_figure, choice_level)
+    movement_review_figure, movement_detail_figure, choice_level, recording_interval_rows,
+    annotate_choice_hierarchy)
 from .infusion_group_traces import load_lfp_preview, load_ap_preview, load_ramp_preview, check_source
 from .infusion_group_settings import GroupSettings
 from .infusion_group_intrinsic_gui import SavedCellTestPreview
 from .infusion_group_resistance_gui import ResistancePanel
 from .infusion_group_ap import APRemovalParameters, parameters_for_row, recording_key
 from .infusion_group_movement import (MOVEMENT_TYPES, MovementParameters, load_movement_review,
-    MovementGroupParameters, build_movement_groups, attach_followup_movement_groups, load_movement_detail, review_signature)
+    MovementGroupParameters, build_movement_groups, attach_followup_movement_groups,
+    load_movement_detail, rebaseline_movement_records, review_signature)
 from .infusion_dataset import load_dataset, get_session
 from .infusion_group_tracking_gui import GroupTrackingPreview
 from .infusion_figure_gui import FigurePopup, dockify
 from .infusion_group_identity import trial_fields
-from .infusion_group_membership import GroupExclusions, cell_identity
+from .infusion_group_membership import (GroupExclusions, cell_identity, lfp_identity,
+    FirstCharacterizationCriteria, evaluate_first_characterization, read_first_characterization_metrics,
+    is_none_group_value)
 from .infusion_group_ramp_exclusions import RampGroupExclusions
 from .infusion_group_ramp_comparison import compatible_ramp_groups
 from .video_storage import video_identity
 from .infusion_group_categories_gui import CategoryWorkflow, CATEGORIES
+
+
+CASCADE_LEVELS = (
+    ("recording_type", "Type of recording"),
+    ("region", "Brain region"),
+    ("cell_type", "Cell type (for Vm)"),
+    ("treatment", "Treatment"),
+    ("dose_mg_kg", "Dose"),
+    ("analysis_label", "Type of analysis"),
+)
+
+
+def _with_shortest_length_choices(choices, kinds):
+    """Return full-length choices followed by shortest-recording-matched copies for Compare tabs."""
+    expanded = []
+    for choice in choices:
+        if choice.get("kind") not in kinds:
+            continue
+        expanded.append(dict(choice))
+        short = dict(choice, length_mode="shortest", title=choice["title"] + " (shortest recording)")
+        if "analysis_label" in choice:
+            short["analysis_label"] = choice["analysis_label"] + " (shortest recording)"
+        if "analysis_key" in choice:
+            short["analysis_key"] = tuple(choice["analysis_key"]) + ("shortest",)
+        expanded.append(short)
+    return expanded
+
+
+def resolve_choice_hierarchy(result, item_data, fallback_title=""):
+    """Extract normalized 6-level categorization fields for any backing combo entry."""
+    if isinstance(item_data, int) and result is not None:
+        groups = result.get("groups", ())
+        if 0 <= item_data < len(groups):
+            group = groups[item_data]
+            labels = group.get("period_labels", ["PRE", "POST"])
+            suffix = f" (#{group['following_index']})" if group.get("comparison") == "following" and group.get("following_index", 1) > 1 else ""
+            return dict(
+                recording_type="Vm",
+                region=str(group.get("region") or "—"),
+                cell_type=str(group.get("cell_type") or "—"),
+                treatment=str(group.get("treatment") or ""),
+                dose_mg_kg=f"{group.get('dose_mg_kg', '')} mg/kg",
+                analysis_label=" / ".join(labels) + " ramp rheobase" + suffix,
+            )
+    if isinstance(item_data, dict):
+        if "recording_type" in item_data and "analysis_label" in item_data:
+            rec_type = str(item_data.get("recording_type") or "Vm")
+            cell_type = str(item_data.get("cell_type") or "—") if rec_type == "Vm" else "—"
+            analysis_label = str(item_data.get("analysis_label") or fallback_title)
+            group = None
+            if result is not None and item_data.get("index") is not None and item_data.get("kind") == "rheobase":
+                groups = result.get("groups", ())
+                if 0 <= item_data["index"] < len(groups):
+                    group = groups[item_data["index"]]
+                if group and group.get("comparison") == "following" and group.get("following_index", 1) > 1:
+                    analysis_label += f" (#{group['following_index']})"
+            return dict(
+                recording_type=rec_type,
+                region=str(item_data.get("region") or "—"),
+                cell_type=cell_type,
+                treatment=str(item_data.get("treatment") or ""),
+                dose_mg_kg=str(item_data.get("dose_mg_kg") or ""),
+                analysis_label=analysis_label,
+            )
+        if result is not None and item_data.get("index") is not None and choice_level(item_data) == "individual":
+            records = result.get("records", ())
+            if 0 <= item_data["index"] < len(records):
+                meta = records[item_data["index"]]["metadata"]
+                signal = item_data.get("signal") or "vm"
+                rec_type = "Vm" if signal in {"vm", "ramp"} else "LFP" if signal == "lfp" else "Behavior"
+                region = (str(meta.get(signal + "_region") or "").strip() or "—") if signal in {"vm", "lfp"} else "All"
+                cell_type = (str(meta.get("cell_type") or "").strip() or "—") if rec_type == "Vm" else "—"
+                trial = trial_fields(meta)["trial_label"]
+                metric = str(item_data.get("metric") or item_data.get("kind") or "curve").replace("_", " ")
+                suffix = " (shortest recording)" if item_data.get("length_mode") == "shortest" else ""
+                return dict(
+                    recording_type=rec_type,
+                    region=region,
+                    cell_type=cell_type,
+                    treatment=str(meta.get("treatment") or ""),
+                    dose_mg_kg=f"{meta.get('dose_mg_kg', '')} mg/kg",
+                    analysis_label=f"Individual ({trial}) | {metric}{suffix}",
+                )
+        if result is not None:
+            annotated = annotate_choice_hierarchy(result, dict(item_data))
+            if "recording_type" in annotated:
+                return dict(
+                    recording_type=str(annotated.get("recording_type") or "Vm"),
+                    region=str(annotated.get("region") or "—"),
+                    cell_type=str(annotated.get("cell_type") or "—"),
+                    treatment=str(annotated.get("treatment") or ""),
+                    dose_mg_kg=str(annotated.get("dose_mg_kg") or ""),
+                    analysis_label=str(annotated.get("analysis_label") or fallback_title),
+                )
+    return dict(
+        recording_type="Vm",
+        region="—",
+        cell_type="—",
+        treatment="—",
+        dose_mg_kg="—",
+        analysis_label=str(fallback_title or ""),
+    )
+
+
+def _group_record_for_choice(result, choice):
+    if result is None or not isinstance(choice, dict):
+        return None
+    idx = choice.get("index")
+    if idx is None:
+        return None
+    kind = choice.get("kind", "")
+    if kind == "movement_bins":
+        groups = result.get("movement_bin_groups", ())
+    elif kind.startswith("movement_"):
+        groups = result.get("movement_groups", ())
+    else:
+        groups = result.get("groups", ())
+    return groups[idx] if 0 <= idx < len(groups) else None
+
+
+def _overlaps_pooled_ds(result, first, second):
+    """Avoid pairing a pooled DS group against its own constituent DMS/DLS units of the same condition."""
+    if first.get("subgroup") and second.get("subgroup") and first.get("subgroup") != second.get("subgroup"):
+        return False
+    ga = _group_record_for_choice(result, first)
+    gb = _group_record_for_choice(result, second)
+    if ga is None or gb is None:
+        return False
+    regions = {str(ga.get("region", "")), str(gb.get("region", ""))}
+    if "DS" not in regions or not (regions & {"DMS", "DLS"}):
+        return False
+    key_fields = ("signal", "cell_type", "treatment", "dose_mg_kg", "following_index", "comparison", "movement_type")
+    if any(ga.get(k, "") != gb.get(k, "") for k in key_fields):
+        return False
+    units_a = {tuple(u.get("unit", (u.get("mouse_id"),))) for u in ga.get("units", ())}
+    units_b = {tuple(u.get("unit", (u.get("mouse_id"),))) for u in gb.get("units", ())}
+    if not units_a or not units_b:
+        return True
+    return units_a.issubset(units_b) or units_b.issubset(units_a)
+
+
+class CascadingChoiceSelector(QWidget):
+    """Six cascading dropdowns synchronized bidirectionally with a hidden backing QComboBox."""
+
+    def __init__(self, backing_combo, result_provider, parent=None):
+        super().__init__(parent)
+        self.backing_combo = backing_combo
+        self._result_provider = result_provider
+        self._syncing = False
+        self.combos = {}
+        self.ordered_combos = []
+        grid = QGridLayout(self)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(4)
+        for idx, (field_key, label_text) in enumerate(CASCADE_LEVELS):
+            row = idx // 3
+            col = (idx % 3) * 2
+            lbl = QLabel(label_text)
+            combo = QComboBox()
+            combo.setMinimumContentsLength(14)
+            combo.currentIndexChanged.connect(lambda _=0, level=idx: self._cascade_changed(level))
+            grid.addWidget(lbl, row, col)
+            grid.addWidget(combo, row, col + 1)
+            grid.setColumnStretch(col + 1, 1)
+            self.combos[field_key] = combo
+            self.ordered_combos.append(combo)
+        self.recording_type_combo = self.combos["recording_type"]
+        self.region_combo = self.combos["region"]
+        self.cell_type_combo = self.combos["cell_type"]
+        self.treatment_combo = self.combos["treatment"]
+        self.dose_combo = self.combos["dose_mg_kg"]
+        self.analysis_combo = self.combos["analysis_label"]
+        self.cell_type_combo.setEnabled(False)
+        backing_combo._cascading_widget = self
+        backing_combo.currentIndexChanged.connect(self._sync_from_backing)
+        model = backing_combo.model()
+        model.modelReset.connect(self._sync_from_backing)
+        model.rowsInserted.connect(self._sync_from_backing)
+        model.rowsRemoved.connect(self._sync_from_backing)
+
+    def _backing_entries(self):
+        result = self._result_provider()
+        entries = []
+        for idx in range(self.backing_combo.count()):
+            text = self.backing_combo.itemText(idx)
+            data = self.backing_combo.itemData(idx)
+            meta = resolve_choice_hierarchy(result, data, text)
+            vals = tuple(meta[field] for field, _ in CASCADE_LEVELS)
+            entries.append((idx, vals))
+        return entries
+
+    def _populate_combo(self, combo, options, selected):
+        with QSignalBlocker(combo):
+            combo.clear()
+            for opt in options:
+                combo.addItem(opt, opt)
+            if selected in options:
+                combo.setCurrentIndex(options.index(selected))
+
+    def _sync_from_backing(self, *_):
+        if self._syncing:
+            return
+        self._syncing = True
+        try:
+            entries = self._backing_entries()
+            if not entries:
+                for combo in self.ordered_combos:
+                    with QSignalBlocker(combo):
+                        combo.clear()
+                self.cell_type_combo.setEnabled(False)
+                return
+            current_idx = self.backing_combo.currentIndex()
+            if current_idx < 0 or current_idx >= len(entries):
+                current_idx = 0
+            selected_vals = entries[current_idx][1]
+            pool = entries
+            for level, combo in enumerate(self.ordered_combos):
+                options = list(dict.fromkeys(vals[level] for _, vals in pool))
+                choice_val = selected_vals[level] if selected_vals[level] in options else options[0]
+                self._populate_combo(combo, options, choice_val)
+                pool = [(i, vals) for i, vals in pool if vals[level] == choice_val]
+            self.cell_type_combo.setEnabled(selected_vals[0] == "Vm")
+        finally:
+            self._syncing = False
+
+    def _cascade_changed(self, changed_level):
+        if self._syncing:
+            return
+        entries = self._backing_entries()
+        if not entries:
+            return
+        self._syncing = True
+        target_index = None
+        try:
+            pool = entries
+            chosen = []
+            for level, combo in enumerate(self.ordered_combos):
+                if level <= changed_level:
+                    val = combo.currentData()
+                    if val is None:
+                        val = combo.currentText()
+                    matching = [(i, vals) for i, vals in pool if vals[level] == val]
+                    if not matching:
+                        options = list(dict.fromkeys(vals[level] for _, vals in pool))
+                        val = options[0] if options else ""
+                        if options:
+                            self._populate_combo(combo, options, val)
+                        matching = [(i, vals) for i, vals in pool if vals[level] == val]
+                    pool = matching
+                    chosen.append(val)
+                else:
+                    options = list(dict.fromkeys(vals[level] for _, vals in pool))
+                    prev_val = combo.currentData()
+                    val = prev_val if prev_val in options else (options[0] if options else "")
+                    self._populate_combo(combo, options, val)
+                    pool = [(i, vals) for i, vals in pool if vals[level] == val]
+                    chosen.append(val)
+            self.cell_type_combo.setEnabled(bool(chosen) and chosen[0] == "Vm")
+            if pool:
+                target_index = pool[0][0]
+        finally:
+            self._syncing = False
+        if target_index is not None and self.backing_combo.currentIndex() != target_index:
+            self.backing_combo.setCurrentIndex(target_index)
+
+
+class CascadingComparePair(QWidget):
+    """Pair of 6-level cascading selectors for 2x2 Group 1 vs Group 2 comparison."""
+
+    def __init__(self, first_combo, second_combo, result_provider,
+                 first_label="First group", second_label="Second group", parent=None):
+        super().__init__(parent)
+        self.first_combo = first_combo
+        self.second_combo = second_combo
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+        first_box = QGroupBox(first_label)
+        first_layout = QVBoxLayout(first_box)
+        first_layout.setContentsMargins(6, 4, 6, 4)
+        self.first_cascade = CascadingChoiceSelector(first_combo, result_provider)
+        first_layout.addWidget(self.first_cascade)
+        second_box = QGroupBox(second_label)
+        second_layout = QVBoxLayout(second_box)
+        second_layout.setContentsMargins(6, 4, 6, 4)
+        self.second_cascade = CascadingChoiceSelector(second_combo, result_provider)
+        second_layout.addWidget(self.second_cascade)
+        layout.addWidget(first_box)
+        layout.addWidget(second_box)
+
 
 
 class InfusionGroupWindow(CategoryWorkflow, QWidget):
@@ -42,6 +338,8 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         self.worker = None
         self._rendering = False
         self._group_exclusions = GroupExclusions()
+        self._auto_excluded_cells = set()
+        self._auto_exclusion_reasons = {}
         self._ramp_exclusions = RampGroupExclusions()
         self.figures = {}
         self.popups = {}
@@ -106,15 +404,28 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         datasets.addWidget(reset)
         self.edit_controls.append(reset)
         self.selectors, self.individual_selectors, self.preview_layouts = {}, {}, {}
+        self.group_cascades, self.compare_pairs, self.compare_selectors = {}, {}, {}
         self.split_tabs = {"vm", "power", "ramp", "movement_results", "movement_rates", "intervals"}
         self._movement_figure_choices = []
         self.trace_controls = {}
-        for key in ("vm", "power", "variability", "ramp", "traces", "ap_traces", "movement_results", "movement_rates", "intervals"):
+        for key in ("vm", "power", "variability", "ramp", "traces", "ap_traces", "movement_results", "movement_rates", "intervals", "recording_intervals"):
             layout = self.pages[key]
+            if key == "recording_intervals":
+                note = QLabel("Inter-cell infusion intervals within each mouse and recording date: "
+                              "calculates the elapsed time between each infused cell and the immediately previous "
+                              "infused cell (onset-to-onset and previous offset-to-current onset).")
+                note.setWordWrap(True)
+                layout.addWidget(note)
+                button = QPushButton("Recalculate post-infusion intervals")
+                button.clicked.connect(lambda: self.recalculate("recording_intervals"))
+                layout.addWidget(button)
+                self.edit_controls.append(button)
             if key == "movement_results":
                 self.movement_results_note = QLabel(
                     "Select Movement for the recordings in Datasets, review whisker and face events "
-                    "for each recording, then click Analyze selected recordings to build the groups.")
+                    "for each recording, then click Analyze selected recordings to build the groups. "
+                    "Early averages events 0–1 min after final infusion offset; "
+                    "Late averages events in the last 1 min of the recording (typically 2–3 min after infusion) when count ≥ minimum.")
                 self.movement_results_note.setWordWrap(True)
                 layout.addWidget(self.movement_results_note)
                 movement_run = QPushButton("Analyze selected recordings to build movement groups")
@@ -123,16 +434,34 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                 self.edit_controls.append(movement_run)
                 controls = QHBoxLayout()
                 layout.addLayout(controls)
-                controls.addWidget(QLabel("Minimum events per Vm cell / LFP trial / rate mouse and PRE/POST period"))
+                controls.addWidget(QLabel("Minimum events per Vm cell / LFP trial / rate mouse and Early/Late period"))
                 self.movement_min_events = QSpinBox()
                 self.movement_min_events.setRange(1, 1000000)
                 self.movement_min_events.setValue(self._movement_group_parameters.min_events_per_unit_period)
                 self.movement_min_events.valueChanged.connect(self.movement_group_criteria_changed)
                 controls.addWidget(self.movement_min_events)
-                apply = QPushButton("Apply minimum to movement groups")
+                saved_movement = self.settings.load_movement()
+                controls.addWidget(QLabel("Vm/LFP baseline start (s)"))
+                self.movement_baseline_start = QDoubleSpinBox()
+                self.movement_baseline_start.setDecimals(3)
+                self.movement_baseline_start.setRange(-60.0, 0.0)
+                self.movement_baseline_start.setSingleStep(0.05)
+                self.movement_baseline_start.setValue(saved_movement["epoch_baseline_start_s"])
+                self.movement_baseline_start.valueChanged.connect(self.movement_group_baseline_changed)
+                controls.addWidget(self.movement_baseline_start)
+                controls.addWidget(QLabel("end (s)"))
+                self.movement_baseline_end = QDoubleSpinBox()
+                self.movement_baseline_end.setDecimals(3)
+                self.movement_baseline_end.setRange(-60.0, 0.0)
+                self.movement_baseline_end.setSingleStep(0.05)
+                self.movement_baseline_end.setValue(saved_movement["epoch_baseline_end_s"])
+                self.movement_baseline_end.valueChanged.connect(self.movement_group_baseline_changed)
+                controls.addWidget(self.movement_baseline_end)
+                apply = QPushButton("Apply minimum / baseline to movement groups")
                 apply.clicked.connect(self.apply_movement_group_minimum)
                 controls.addWidget(apply)
-                self.edit_controls.extend([self.movement_min_events, apply])
+                self.edit_controls.extend([self.movement_min_events, self.movement_baseline_start,
+                                          self.movement_baseline_end, apply])
             if key == "vm":
                 self.add_period_controls(layout, key)
                 controls = QHBoxLayout()
@@ -150,22 +479,21 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                 self.moving_method_label = QLabel()
                 self.moving_method_label.setWordWrap(True)
                 layout.addWidget(self.moving_method_label)
-                note = QLabel("The shared PRE period supplies the baseline for moving mean and firing rate; "
+                note = QLabel("The shared PRE period supplies the baseline for moving mean voltage; "
                               "POST does not change these moving curves. Power uses recorded Vm/LFP in Power / heatmaps. "
                               "Centered windows do not cross QC exclusions.")
                 note.setWordWrap(True)
                 layout.addWidget(note)
                 self.filter_enabled = QCheckBox("LFP band-pass for voltage / SD / movement (zero phase)")
                 self.filter_enabled.setChecked(GroupParameters().lfp_filter_enabled)
-                self.filter_enabled.toggled.connect(self.invalidate)
-                self.filter_enabled.toggled.connect(self.update_method_label)
+                self.filter_enabled.toggled.connect(self.sync_lfp_filter_enabled)
                 filter_controls = QHBoxLayout()
                 layout.addLayout(filter_controls)
                 filter_controls.addWidget(self.filter_enabled)
                 filter_controls.addWidget(QLabel("LFP low cutoff (Hz)"))
-                self.add_analysis_spin(filter_controls, "lfp_low_hz", .01, 10000)
+                self.add_analysis_spin(filter_controls, "lfp_low_hz", .01, 10000, shared=True)
                 filter_controls.addWidget(QLabel("High cutoff (Hz)"))
-                self.add_analysis_spin(filter_controls, "lfp_high_hz", .02, 10000)
+                self.add_analysis_spin(filter_controls, "lfp_high_hz", .02, 10000, shared=True)
                 self.edit_controls.append(self.filter_enabled)
             if key == "variability":
                 controls = QHBoxLayout()
@@ -264,9 +592,17 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                     self.interval_mode.currentIndexChanged.connect(self.interval_display_changed)
                     controls.addWidget(self.interval_mode)
                     self.edit_controls.append(self.interval_mode)
-                note = QLabel("Half-open bins aligned to first measured infusion onset, including PRE and infusion. "
-                              "Rates use valid exposure; low-coverage bins are unavailable. "
-                              "The PRE/POST event minimum does not apply to these intervals.")
+                note_text = (
+                    "Half-open bins aligned to first measured infusion onset, including PRE and infusion. "
+                    "Rates use valid exposure; low-coverage bins are unavailable. "
+                    "Uses only the first infusion per treatment in each mouse (allowing the first recording after switching treatment, e.g. Saline to Cocaine). "
+                    "The Early/Late event minimum does not apply to these intervals."
+                    if key == "movement_rates" else
+                    "Half-open bins aligned to first measured infusion onset, including PRE and infusion. "
+                    "Rates use valid exposure; low-coverage bins are unavailable. "
+                    "The PRE/POST event minimum does not apply to these intervals."
+                )
+                note = QLabel(note_text)
                 note.setWordWrap(True)
                 layout.addWidget(note)
             if key in self.split_tabs:
@@ -284,9 +620,17 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                     selector.setMinimumContentsLength(50)
                     selector.currentIndexChanged.connect(
                         lambda index, tab=key, selected_level=level: self.preview(tab, selected_level))
-                    section.addWidget(selector)
-                    if key == "ramp" and level == "individual":
+                    if level == "group":
                         selector.hide()
+                        section.addWidget(selector)
+                        cascade = CascadingChoiceSelector(selector, lambda tab=key: self._result_for_tab(tab))
+                        section.addWidget(cascade)
+                        self.group_cascades[key] = cascade
+                        self.edit_controls.append(cascade)
+                    else:
+                        section.addWidget(selector)
+                        if key == "ramp":
+                            selector.hide()
                     (self.selectors if level == "group" else self.individual_selectors)[key] = selector
                     self.edit_controls.append(selector)
                     view = QVBoxLayout()
@@ -296,21 +640,49 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                     page = QWidget()
                     sections.addTab(page, "Compare")
                     section = QVBoxLayout(page)
-                    section.addWidget(QLabel("Overlay two group or individual curves with the same signal and metric."))
+                    section.addWidget(QLabel("Compare two groups or curves with non-parametric two-group statistics (Mann–Whitney U / Wilcoxon)."))
                     self.moving_compare_first = QComboBox()
                     self.moving_compare_second = QComboBox()
-                    for label, selector in (("First curve", self.moving_compare_first),
-                                            ("Second curve", self.moving_compare_second)):
-                        section.addWidget(QLabel(label))
-                        selector.setMinimumContentsLength(50)
-                        section.addWidget(selector)
-                        self.edit_controls.append(selector)
+                    self.moving_compare_first.hide()
+                    self.moving_compare_second.hide()
+                    section.addWidget(self.moving_compare_first)
+                    section.addWidget(self.moving_compare_second)
+                    pair = CascadingComparePair(self.moving_compare_first, self.moving_compare_second,
+                                                lambda: self._result_for_tab("vm"),
+                                                "First group / curve", "Second group / curve")
+                    section.addWidget(pair)
+                    self.compare_pairs["vm_compare"] = pair
+                    self.compare_selectors["vm_compare"] = (self.moving_compare_first, self.moving_compare_second)
+                    self.edit_controls.extend([self.moving_compare_first, self.moving_compare_second, pair])
                     self.moving_compare_first.currentIndexChanged.connect(self.populate_moving_second)
                     self.moving_compare_second.currentIndexChanged.connect(self.preview_moving_compare)
                     view = QVBoxLayout()
                     section.addLayout(view, 1)
                     self.preview_layouts["vm_compare"] = view
-                if key == "ramp":
+                elif key == "intervals":
+                    page = QWidget()
+                    sections.addTab(page, "Compare")
+                    section = QVBoxLayout(page)
+                    section.addWidget(QLabel("Compare two fixed-interval curves (uses current Absolute / PRE-subtracted mode) with non-parametric statistics."))
+                    self.interval_compare_first = QComboBox()
+                    self.interval_compare_second = QComboBox()
+                    self.interval_compare_first.hide()
+                    self.interval_compare_second.hide()
+                    section.addWidget(self.interval_compare_first)
+                    section.addWidget(self.interval_compare_second)
+                    pair = CascadingComparePair(self.interval_compare_first, self.interval_compare_second,
+                                                lambda: self._result_for_tab("intervals"),
+                                                "First curve", "Second curve")
+                    section.addWidget(pair)
+                    self.compare_pairs["intervals_compare"] = pair
+                    self.compare_selectors["intervals_compare"] = (self.interval_compare_first, self.interval_compare_second)
+                    self.edit_controls.extend([self.interval_compare_first, self.interval_compare_second, pair])
+                    self.interval_compare_first.currentIndexChanged.connect(self.populate_interval_second)
+                    self.interval_compare_second.currentIndexChanged.connect(self.preview_interval_compare)
+                    view = QVBoxLayout()
+                    section.addLayout(view, 1)
+                    self.preview_layouts["intervals_compare"] = view
+                elif key == "ramp":
                     page = QWidget()
                     sections.addTab(page, "Compare changes")
                     section = QVBoxLayout(page)
@@ -320,12 +692,17 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                     self.ramp_compare_note.setWordWrap(True)
                     section.addWidget(self.ramp_compare_note)
                     self.ramp_compare_first, self.ramp_compare_second = QComboBox(), QComboBox()
-                    for label, selector in (("First group", self.ramp_compare_first), ("Second group", self.ramp_compare_second)):
-                        section.addWidget(QLabel(label))
-                        selector.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-                        selector.setMinimumContentsLength(35)
-                        section.addWidget(selector)
-                        self.edit_controls.append(selector)
+                    self.ramp_compare_first.hide()
+                    self.ramp_compare_second.hide()
+                    section.addWidget(self.ramp_compare_first)
+                    section.addWidget(self.ramp_compare_second)
+                    pair = CascadingComparePair(self.ramp_compare_first, self.ramp_compare_second,
+                                                lambda: self._result_for_tab("ramp"),
+                                                "First group", "Second group")
+                    section.addWidget(pair)
+                    self.compare_pairs["ramp_compare"] = pair
+                    self.compare_selectors["ramp_compare"] = (self.ramp_compare_first, self.ramp_compare_second)
+                    self.edit_controls.extend([self.ramp_compare_first, self.ramp_compare_second, pair])
                     self.ramp_compare_first.currentIndexChanged.connect(self.populate_ramp_second)
                     self.ramp_compare_second.currentIndexChanged.connect(self.preview_ramp_compare)
                     self.ramp_compare_status = QLabel("Run Intrinsic property analysis to build ramp groups.")
@@ -334,6 +711,95 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                     view = QVBoxLayout()
                     section.addLayout(view, 1)
                     self.preview_layouts["ramp_compare"] = view
+                else:
+                    compare_key = key + "_compare"
+                    page = QWidget()
+                    sections.addTab(page, "Compare")
+                    section = QVBoxLayout(page)
+                    section.addWidget(QLabel("Compare two groups for the same analysis type with non-parametric statistics (Mann–Whitney U / Wilcoxon)."))
+                    first_combo, second_combo = QComboBox(), QComboBox()
+                    first_combo.hide()
+                    second_combo.hide()
+                    section.addWidget(first_combo)
+                    section.addWidget(second_combo)
+                    pair = CascadingComparePair(first_combo, second_combo,
+                                                lambda tab=key: self._result_for_tab(tab),
+                                                "First group", "Second group")
+                    section.addWidget(pair)
+                    self.compare_pairs[compare_key] = pair
+                    self.compare_selectors[compare_key] = (first_combo, second_combo)
+                    setattr(self, f"{key}_compare_first", first_combo)
+                    setattr(self, f"{key}_compare_second", second_combo)
+                    self.edit_controls.extend([first_combo, second_combo, pair])
+                    first_combo.currentIndexChanged.connect(lambda _=0, ck=compare_key: self.populate_compare_second(ck))
+                    second_combo.currentIndexChanged.connect(lambda _=0, ck=compare_key: self.preview_compare(ck))
+                    view = QVBoxLayout()
+                    section.addLayout(view, 1)
+                    self.preview_layouts[compare_key] = view
+            elif key in {"variability", "recording_intervals"}:
+                sections = QTabWidget()
+                layout.addWidget(sections, 1)
+                group_page = QWidget()
+                sections.addTab(group_page, "Group")
+                section = QVBoxLayout(group_page)
+                selector = QComboBox()
+                selector.setMinimumContentsLength(50)
+                selector.hide()
+                selector.currentIndexChanged.connect(lambda index, tab=key: self.preview(tab))
+                section.addWidget(selector)
+                cascade = CascadingChoiceSelector(selector, lambda tab=key: self._result_for_tab(tab))
+                section.addWidget(cascade)
+                self.group_cascades[key] = cascade
+                self.selectors[key] = selector
+                self.edit_controls.extend([selector, cascade])
+                if key == "recording_intervals":
+                    selector.currentIndexChanged.connect(self.populate_recording_interval_table)
+                    interval_note = QLabel(
+                        "Consecutive inter-cell infusion intervals within each mouse and recording date, "
+                        "grouped by Vm -> Brain region -> Cell type -> Treatment -> Dose (Mean ± SEM + individual points). "
+                        "Exported to post_infusion_intervals.csv and post_infusion_interval_groups.csv."
+                    )
+                    interval_note.setWordWrap(True)
+                    section.addWidget(interval_note)
+                    self.recording_interval_table = QTableWidget(0, 14)
+                    self.recording_interval_table.setHorizontalHeaderLabels([
+                        "Mouse", "Date", "Order", "Current cell", "Previous cell",
+                        "Condition", "Previous onset", "Current onset",
+                        "Onset-to-onset (min)", "Onset-to-onset (s)",
+                        "Prev end-to-onset (min)", "Group status",
+                        "Infusion group", "Previous condition",
+                    ])
+                    self.recording_interval_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+                    self.recording_interval_table.horizontalHeader().setStretchLastSection(True)
+                    self.recording_interval_table.setMinimumHeight(140)
+                    section.addWidget(self.recording_interval_table)
+                view = QVBoxLayout()
+                section.addLayout(view, 1)
+                self.preview_layouts[key] = view
+                compare_key = key + "_compare"
+                compare_page = QWidget()
+                sections.addTab(compare_page, "Compare")
+                compare_section = QVBoxLayout(compare_page)
+                compare_section.addWidget(QLabel("Compare two groups with non-parametric two-group statistics (Mann–Whitney U / Wilcoxon)."))
+                first_combo, second_combo = QComboBox(), QComboBox()
+                first_combo.hide()
+                second_combo.hide()
+                compare_section.addWidget(first_combo)
+                compare_section.addWidget(second_combo)
+                pair = CascadingComparePair(first_combo, second_combo,
+                                            lambda tab=key: self._result_for_tab(tab),
+                                            "First group", "Second group")
+                compare_section.addWidget(pair)
+                self.compare_pairs[compare_key] = pair
+                self.compare_selectors[compare_key] = (first_combo, second_combo)
+                setattr(self, f"{key}_compare_first", first_combo)
+                setattr(self, f"{key}_compare_second", second_combo)
+                self.edit_controls.extend([first_combo, second_combo, pair])
+                first_combo.currentIndexChanged.connect(lambda _=0, ck=compare_key: self.populate_compare_second(ck))
+                second_combo.currentIndexChanged.connect(lambda _=0, ck=compare_key: self.preview_compare(ck))
+                c_view = QVBoxLayout()
+                compare_section.addLayout(c_view, 1)
+                self.preview_layouts[compare_key] = c_view
             else:
                 selector = QComboBox()
                 selector.setMinimumContentsLength(50)
@@ -382,7 +848,7 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                 self.edit_controls.extend([full, start, end, button])
                 layout.addWidget(QLabel("Raw Vm above AP-removed Vm; every native sample, matching voltage scales.\n"
                     "Time is relative to first infusion onset. AP removal uses full finite segments before cropping. Vm is unavailable for LFP-only recordings."))
-            if key not in self.split_tabs:
+            if key in {"traces", "ap_traces"}:
                 preview = QVBoxLayout()
                 layout.addLayout(preview, 1)
                 self.preview_layouts[key] = preview
@@ -426,8 +892,9 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
             button.clicked.connect(lambda checked=False, name=key: self.open_preview(name))
             layout.addWidget(button)
             self.preview_buttons[key] = button
-        # The added ramp panel changes positional dock identities in old saved layouts.
-        self.dock_workspaces = [dockify(layout, self.settings, "ramp_v2" if key == "ramp" else key,
+        # The added ramp / trace controls change positional dock identities in old saved layouts.
+        dock_keys = {"ramp": "ramp_v2", "traces": "traces_v2", "datasets": "datasets_v2"}
+        self.dock_workspaces = [dockify(layout, self.settings, dock_keys.get(key, key),
                                       tuple(self.preview_layouts.values()))
                                 for key, layout in self.pages.items() if key not in {"intrinsic", "optopatch"}]
         self.dock_workspaces.extend(p.workspace for p in self.saved_test_previews.values())
@@ -525,25 +992,68 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         self._preview_requested.add("movement_results_individual")
         self.task(lambda log, cancel: load_movement_detail(row, parameters, group_parameters, when, cancel), ready)
 
+    def movement_group_baseline_changed(self, *_):
+        if self._movement_restoring:
+            return
+        if hasattr(self, "movement_spins"):
+            self._movement_restoring = True
+            try:
+                self.movement_spins["epoch_baseline_start_s"].setValue(self.movement_baseline_start.value())
+                self.movement_spins["epoch_baseline_end_s"].setValue(self.movement_baseline_end.value())
+            finally:
+                self._movement_restoring = False
+        try:
+            mp = self.movement_parameters()
+            mp.validate()
+            self.settings.save_movement(mp)
+        except ValueError:
+            pass
+        self.movement_group_criteria_changed()
+
     def movement_group_criteria_changed(self, *_):
         result = self.results.get("movement")
         self._movement_group_dirty = True
         self.category_changed()
         if result is not None:
-            for key in ("movement_results", "movement_results_individual"):
+            for key in ("movement_results", "movement_results_individual", "movement_results_compare"):
                 self.clear_preview(key)
-        self.movement_results_note.setText("Minimum changed. Apply it to refresh movement groups and exports.")
+        self.movement_results_note.setText("Minimum or Vm/LFP baseline changed. Apply to refresh movement groups and exports.")
 
     def apply_movement_group_minimum(self):
         result = self.results.get("movement")
-        parameters = MovementGroupParameters(self.movement_min_events.value())
-        parameters.validate()
+        try:
+            parameters = MovementGroupParameters(self.movement_min_events.value())
+            parameters.validate()
+            mp = self.movement_parameters()
+            mp.validate()
+        except ValueError as error:
+            self.show_error(str(error))
+            return
         self._movement_group_parameters = parameters
         self.settings.save_movement_group(parameters)
+        self.settings.save_movement(mp)
         self._movement_group_dirty = False
         if result is None:
-            self.movement_results_note.setText("Minimum saved. Analyze selected recordings to build movement groups.")
+            self.movement_results_note.setText("Minimum and Vm/LFP baseline saved. Analyze selected recordings to build movement groups.")
             return
+        prev_mp = result.get("movement_parameters") or {}
+        target_baseline = (float(mp.epoch_baseline_start_s), float(mp.epoch_baseline_end_s))
+        prev_baseline = (
+            (float(prev_mp["epoch_baseline_start_s"]), float(prev_mp["epoch_baseline_end_s"]))
+            if "epoch_baseline_start_s" in prev_mp and "epoch_baseline_end_s" in prev_mp
+            else None
+        )
+        needs_rebaseline = any(
+            r.get("movement") and tuple(r["movement"].get("baseline_window_s", prev_baseline or target_baseline)) != target_baseline
+            for r in result["records"]
+        )
+        if needs_rebaseline or (prev_baseline is not None and prev_baseline != target_baseline):
+            try:
+                rebaseline_movement_records(result["records"], mp.epoch_baseline_start_s, mp.epoch_baseline_end_s)
+            except ValueError as error:
+                self.show_error(str(error))
+                return
+        result["movement_parameters"] = asdict(mp)
         result["movement_group_parameters"] = asdict(parameters)
         result["movement_groups"] = build_movement_groups(
             [r for r in result["records"] if not r.get("linked_followup")], parameters,
@@ -552,7 +1062,14 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                                         parameters.min_events_per_unit_period, result.get("group_exclusions"))
         self.populate_movement_results()
         self.save_button.setEnabled(self.worker is None and self._display_valid)
-        self.status.setText(f"Movement groups recalculated with at least {parameters.min_events_per_unit_period} events per unit and period.")
+        self.status.setText(
+            f"Movement groups recalculated (min {parameters.min_events_per_unit_period} events; "
+            f"Vm/LFP baseline {mp.epoch_baseline_start_s:g} to {mp.epoch_baseline_end_s:g} s)."
+        )
+
+    def _result_for_tab(self, tab):
+        category = self.page_categories.get(tab.replace("_compare", ""))
+        return self.results.get(category) or self.result
 
     def populate_movement_results(self):
         result = self.results.get("movement")
@@ -574,6 +1091,13 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         self.movement_result_record.blockSignals(False)
         self.refresh_movement_group_choices()
         self.movement_result_record_changed()
+        first_mr, second_mr = self.compare_selectors["movement_results_compare"]
+        with QSignalBlocker(first_mr):
+            first_mr.clear()
+            for choice in self._movement_figure_choices:
+                if choice_level(choice) == "group":
+                    first_mr.addItem(choice["title"], choice)
+        self.populate_compare_second("movement_results_compare")
         count = sum(choice_level(choice) == "group" for choice in self._movement_figure_choices)
         if count:
             self.movement_results_note.setText(
@@ -610,8 +1134,8 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                   ("baseline_max_z", "Quiet baseline maximum mean (z)", -100, 100),
                   ("epoch_pre_s", "Event preview/analysis before onset (s)", .01, 60),
                   ("epoch_post_s", "Event preview/analysis after onset (s)", .01, 60),
-                  ("epoch_baseline_start_s", "Epoch baseline start (s)", -60, -.001),
-                  ("epoch_baseline_end_s", "Epoch baseline end (s)", -60, -.001))
+                  ("epoch_baseline_start_s", "Epoch baseline start (s)", -60, 0.0),
+                  ("epoch_baseline_end_s", "Epoch baseline end (s)", -60, 0.0))
         saved = self.settings.load_movement()
         self.movement_spins = {}
         self._movement_restoring = True
@@ -633,7 +1157,12 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         approve.clicked.connect(lambda: self.movement_decision("approved"))
         reject = QPushButton("Reject this type")
         reject.clicked.connect(lambda: self.movement_decision("rejected"))
-        for button in (preview, approve, reject):
+        self.approve_all_movements_button = QPushButton("Approve all movements")
+        self.approve_all_movements_button.setToolTip(
+            "Approve Whisker and Face movement detection for all recordings checked for Movement in Datasets."
+        )
+        self.approve_all_movements_button.clicked.connect(self.approve_all_movements)
+        for button in (preview, approve, reject, self.approve_all_movements_button):
             actions.addWidget(button)
             self.edit_controls.append(button)
         self.movement_note = QLabel("Select a recording to review movement detection.")
@@ -669,20 +1198,39 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
     def movement_criteria_changed(self, *_):
         if self._movement_restoring:
             return
-        self._movement_data = None
-        self.clear_preview("movement_qc")
-        self.clear_preview("movement_detail")
-        self.movement_event_number.setRange(0, 0)
-        self.movement_event_number.setEnabled(False)
+        sender = self.sender()
+        baseline_only = sender in {
+            self.movement_spins.get("epoch_baseline_start_s"),
+            self.movement_spins.get("epoch_baseline_end_s"),
+        }
+        if baseline_only and hasattr(self, "movement_baseline_start"):
+            self._movement_restoring = True
+            try:
+                self.movement_baseline_start.setValue(self.movement_spins["epoch_baseline_start_s"].value())
+                self.movement_baseline_end.setValue(self.movement_spins["epoch_baseline_end_s"].value())
+            finally:
+                self._movement_restoring = False
+        if not baseline_only:
+            self._movement_data = None
+            self.clear_preview("movement_qc")
+            self.clear_preview("movement_detail")
+            self.movement_event_number.setRange(0, 0)
+            self.movement_event_number.setEnabled(False)
         try:
             parameters = self.movement_parameters()
             parameters.validate()
             self.settings.save_movement(parameters)
-            self.movement_record_changed()
-            self.invalidate(categories={"movement"})
+            if baseline_only:
+                self.movement_group_criteria_changed()
+            else:
+                self.movement_record_changed()
+                self.invalidate(categories={"movement"})
         except ValueError as error:
             self.movement_note.setText(str(error))
-            self.invalidate(categories={"movement"})
+            if baseline_only:
+                self.movement_group_criteria_changed()
+            else:
+                self.invalidate(categories={"movement"})
 
     def refresh_movement_records(self):
         if not hasattr(self, "movement_record") or self.table.rowCount() != len(self.rows):
@@ -782,6 +1330,63 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         self.movement_results_note.setText(
             "QC decision saved. Click Analyze selected recordings to build or refresh the movement groups.")
 
+    def approve_all_movements(self, checked=False):
+        if self.table.rowCount() == len(self.rows):
+            selected_rows = [
+                row for index, row in enumerate(self.rows)
+                if self.table.item(index, 3) is not None and self.table.item(index, 3).checkState() == Qt.Checked
+            ]
+        else:
+            selected_rows = [row for row in self.rows if row.get("include_movement")]
+        if not selected_rows:
+            self.show_error("Select Movement for at least one recording in the Datasets table before approving all movements")
+            return
+        try:
+            parameters = self.movement_parameters()
+            parameters.validate()
+            for row in selected_rows:
+                check_source(row)
+        except (OSError, ValueError) as error:
+            self.show_error(str(error))
+            return
+        self.settings.save_movement(parameters)
+        approved_by_key = {}
+        for row in selected_rows:
+            reviews = None
+            for name in MOVEMENT_TYPES:
+                reviews = self.settings.save_movement_review(row, parameters, name, "approved")
+            row["movement_reviews"] = deepcopy(reviews)
+            approved_by_key[(row["path"], row["raw_cell_id"], row["session_id"])] = deepcopy(reviews)
+        for source in self.rows:
+            key = (source["path"], source["raw_cell_id"], source["session_id"])
+            if key in approved_by_key:
+                source["movement_reviews"] = deepcopy(approved_by_key[key])
+        for i in range(self.movement_record.count()):
+            item = self.movement_record.itemData(i)
+            if isinstance(item, dict):
+                key = (item["path"], item["raw_cell_id"], item["session_id"])
+                if key in approved_by_key:
+                    item["movement_reviews"] = deepcopy(approved_by_key[key])
+                    self.movement_record.setItemData(i, item)
+        self.invalidate(preserve_movement_qc=True, categories={"movement"})
+        current = self.movement_record.currentData()
+        if isinstance(current, dict) and "movement_reviews" in current:
+            self.movement_note.setText(
+                " | ".join(f"{kind.replace('_', ' ')}: {current['movement_reviews'].get(kind, {}).get('status', 'pending')}"
+                           for kind in MOVEMENT_TYPES)
+            )
+        else:
+            self.movement_note.setText(" | ".join(f"{kind.replace('_', ' ')}: approved" for kind in MOVEMENT_TYPES))
+        count = len(selected_rows)
+        types_label = ", ".join(kind.replace("_", " ") for kind in MOVEMENT_TYPES)
+        self.status.setText(
+            f"Approved all movement types ({types_label}) for {count} selected recording{'s' if count != 1 else ''}; "
+            "analyze again to update group results."
+        )
+        self.movement_results_note.setText(
+            "All selected movement recordings approved. Click Analyze selected recordings to build or refresh the movement groups."
+        )
+
     def load_movement_detail(self, checked=False):
         row, data = self.movement_record.currentData(), self._movement_data
         name = self.movement_type.currentData()
@@ -809,6 +1414,8 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                 for peer in peers:
                     peer.setValue(parameters[key])
             self.filter_enabled.setChecked(parameters["lfp_filter_enabled"])
+            if hasattr(self, "trace_filter_enabled"):
+                self.trace_filter_enabled.setChecked(parameters["lfp_filter_enabled"])
             self.ramp_minimum.setValue(parameters["ramp_min_accepted_sweeps"])
             self.interval_mode.setCurrentIndex(self.interval_mode.findData(display.get("interval_mode", "absolute")))
             common = display["heatmaps"]["vm"]
@@ -957,24 +1564,53 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
     def reset_defaults(self):
         self.settings.reset()
         from .infusion_resistance import ResistanceParameters
+        from .infusion_membrane import MembraneParameters
         for key, value in asdict(ResistanceParameters()).items():
             self.resistance_panel.timing[key].setValue(value*1000)
+        for key, value in asdict(MembraneParameters()).items():
+            if key in self.resistance_panel.membrane_timing:
+                self.resistance_panel.membrane_timing[key].setValue(value*1000 if key.endswith('_s') else value)
+        self.resistance_panel._timing_edited = False
         self.resistance_panel.invalidate()
         self._applied_parameters, display = self.settings.load()
         self.restore_controls(self._applied_parameters, display)
         self._movement_restoring = True
         for key, value in asdict(MovementParameters()).items():
             self.movement_spins[key].setValue(value)
+        if hasattr(self, "movement_baseline_start"):
+            self.movement_baseline_start.setValue(MovementParameters().epoch_baseline_start_s)
+            self.movement_baseline_end.setValue(MovementParameters().epoch_baseline_end_s)
         self._movement_restoring = False
         self.movement_min_events.setValue(MovementGroupParameters().min_events_per_unit_period)
         self._movement_group_parameters = MovementGroupParameters()
         self._movement_group_dirty = False
+        defaults = FirstCharacterizationCriteria()
+        auto_widgets = (
+            self.auto_excl_ap_amp_check, self.auto_excl_ap_amp_spin,
+            self.auto_excl_ap_thr_check, self.auto_excl_ap_thr_spin,
+            self.auto_excl_res_check, self.auto_excl_res_min_spin,
+            self.auto_excl_res_max_spin,
+        )
+        for widget in auto_widgets:
+            widget.blockSignals(True)
+        self.auto_excl_ap_amp_check.setChecked(defaults.require_ap_amplitude)
+        self.auto_excl_ap_amp_spin.setValue(defaults.min_ap_amplitude_mV)
+        self.auto_excl_ap_thr_check.setChecked(defaults.require_ap_threshold)
+        self.auto_excl_ap_thr_spin.setValue(defaults.max_ap_threshold_mV)
+        self.auto_excl_res_check.setChecked(defaults.require_total_resistance)
+        self.auto_excl_res_min_spin.setValue(defaults.min_total_resistance_MOhm)
+        self.auto_excl_res_max_spin.setValue(defaults.max_total_resistance_MOhm)
+        for widget in auto_widgets:
+            widget.blockSignals(False)
+        self.pupil_comparison.interval.setValue(1.0)
+        self.pupil_comparison.coverage.setValue(80.0)
         self.movement_record_changed()
         self.invalidate()
 
     def remember_settings(self):
-        if not self._restoring and self._display_valid:
-            self.settings.save(self._applied_parameters, self.display_settings)
+        if not self._restoring:
+            display = self.display_settings if self._display_valid else self.settings.load()[1]
+            self.settings.save(self._applied_parameters, display)
 
     def add_period_controls(self, layout, tab):
         group = QGroupBox("Shared PRE / POST / linked follow-up comparison periods")
@@ -1021,6 +1657,17 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                 blocker = QSignalBlocker(peer)
                 peer.setValue(value)
                 del blocker
+        if key in {"lfp_low_hz", "lfp_high_hz"}:
+            self.clear_preview("traces")
+        self.invalidate(categories={"infusion", "movement"})
+
+    def sync_lfp_filter_enabled(self, checked):
+        for box in (getattr(self, "filter_enabled", None), getattr(self, "trace_filter_enabled", None)):
+            if box is not None and box.isChecked() != bool(checked):
+                with QSignalBlocker(box):
+                    box.setChecked(bool(checked))
+        self.update_method_label()
+        self.clear_preview("traces")
         self.invalidate(categories={"infusion", "movement"})
 
     def recalculate(self, tab):
@@ -1034,6 +1681,7 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
             result["display_settings"] = deepcopy(self.display_settings)
             self.preview("intervals")
             self.preview("intervals", "individual")
+            self.preview_interval_compare()
         self.remember_settings()
 
     def add_heatmap_controls(self, layout):
@@ -1127,6 +1775,9 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                 choice = selectors["power"].currentData()
                 if choice is not None and choice["kind"] in {"heatmap", "individual"}:
                     self.preview("power", level)
+            first_power = self.power_compare_first.currentData()
+            if first_power is not None and first_power["kind"] == "heatmap":
+                self.preview_compare("power_compare")
             self.category_changed()
             self.status.setText("Heatmap display updated; numerical results are unchanged.")
 
@@ -1139,8 +1790,8 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
             f"Centered {self.spins['moving_window_s'].value():g}-second moving window / "
             f"{self.spins['moving_step_s'].value():g}-second step; "
             f"minimum valid coverage {self.spins['min_coverage'].value():.0%}. "
-            "Mean voltage and Vm firing rate (AP count / valid seconds) "
-            "subtract each recording's shared PRE baseline. Absolute values and baselines are exported. " + filtering)
+            "Mean voltage subtracts each recording's shared PRE baseline. "
+            "Absolute values and baselines are exported. " + filtering)
         self.method_label.setText(
             f"Power: Hann {window:g} s / step {step:g} s; {overlap}; "
             f"nominal native frequency spacing: {1/window:g} Hz. "
@@ -1165,7 +1816,9 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
             name = next((key for key, spin in self.spins.items() if spin is sender), "")
             if sender in getattr(self, "movement_spins", {}).values():
                 categories = {"movement"}
-            elif sender in getattr(self, "ap_spins", {}).values() or sender is getattr(self, "filter_enabled", None) or name.startswith("lfp_"):
+            elif (sender in getattr(self, "ap_spins", {}).values()
+                  or sender in {getattr(self, "filter_enabled", None), getattr(self, "trace_filter_enabled", None)}
+                  or name.startswith("lfp_")):
                 categories = {"infusion", "movement"}
             elif name == "movement_interval_s":
                 categories = {"movement"}
@@ -1197,12 +1850,20 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                 self.ramp_compare_status.setText("Run Intrinsic property analysis to refresh ramp comparisons.")
                 self.clear_preview("ramp_compare")
             if "infusion" in categories:
-                self.moving_compare_first.clear()
-                self.moving_compare_second.clear()
-                self.clear_preview("vm_compare")
+                for ck in ("vm_compare", "intervals_compare", "power_compare", "variability_compare", "recording_intervals_compare"):
+                    for combo in self.compare_selectors[ck]:
+                        with QSignalBlocker(combo):
+                            combo.clear()
+                    self.clear_preview(ck)
+                self.recording_interval_table.setRowCount(0)
                 self.clear_preview("traces")
             if "movement" in categories:
                 self._movement_figure_choices = []
+                for ck in ("movement_rates_compare", "movement_results_compare"):
+                    for combo in self.compare_selectors[ck]:
+                        with QSignalBlocker(combo):
+                            combo.clear()
+                    self.clear_preview(ck)
                 self.movement_results_note.setText("Review whisker and face QC, then run Movement-related analysis.")
         finally:
             self._rendering = False
@@ -1334,22 +1995,67 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         self.exclusion_summary = QLabel("Group exclusions: none. DS pools eligible DMS and DLS whole-cell data.")
         self.exclusion_summary.setWordWrap(True)
         layout.addWidget(self.exclusion_summary)
-        self.exclusions_box = QGroupBox("Group exclusions — click to expand / collapse")
+        self.exclusions_box = QGroupBox("Group exclusions & 1st characterization criteria — click to expand / collapse")
         self.exclusions_box.setCheckable(True)
-        self.exclusions_box.setChecked(False)
+        self.exclusions_box.setChecked(True)
         outer = QVBoxLayout(self.exclusions_box)
         content = QWidget()
         outer.addWidget(content)
         controls = QVBoxLayout(content)
         note = QLabel("Checked mice are excluded from all groups. Checked cells are excluded from Vm and ramp groups, "
-                      "including DS. Individual results and previews remain available.")
+                      "including DS. Checked LFP entries are excluded from LFP groups only for that mouse and treatment. "
+                      "Individual results and previews remain available.")
         note.setWordWrap(True)
         controls.addWidget(note)
+        defaults = self.settings.load_first_characterization()
+        auto_row = QHBoxLayout()
+        controls.addLayout(auto_row)
+        self.auto_excl_ap_amp_check = QCheckBox("1st char AP amplitude ≥ (mV)")
+        self.auto_excl_ap_amp_check.setChecked(defaults.require_ap_amplitude)
+        self.auto_excl_ap_amp_spin = QDoubleSpinBox()
+        self.auto_excl_ap_amp_spin.setRange(-1000.0, 1000.0)
+        self.auto_excl_ap_amp_spin.setDecimals(1)
+        self.auto_excl_ap_amp_spin.setValue(defaults.min_ap_amplitude_mV)
+        self.auto_excl_ap_thr_check = QCheckBox("AP threshold ≤ (mV)")
+        self.auto_excl_ap_thr_check.setChecked(defaults.require_ap_threshold)
+        self.auto_excl_ap_thr_spin = QDoubleSpinBox()
+        self.auto_excl_ap_thr_spin.setRange(-1000.0, 1000.0)
+        self.auto_excl_ap_thr_spin.setDecimals(1)
+        self.auto_excl_ap_thr_spin.setValue(defaults.max_ap_threshold_mV)
+        self.auto_excl_res_check = QCheckBox("Total resistance (MΩ)")
+        self.auto_excl_res_check.setChecked(defaults.require_total_resistance)
+        self.auto_excl_res_min_spin = QDoubleSpinBox()
+        self.auto_excl_res_min_spin.setRange(0.0, 100000.0)
+        self.auto_excl_res_min_spin.setDecimals(1)
+        self.auto_excl_res_min_spin.setValue(defaults.min_total_resistance_MOhm)
+        self.auto_excl_res_max_spin = QDoubleSpinBox()
+        self.auto_excl_res_max_spin.setRange(0.0, 100000.0)
+        self.auto_excl_res_max_spin.setDecimals(1)
+        self.auto_excl_res_max_spin.setValue(defaults.max_total_resistance_MOhm)
+        self.auto_exclude_button = QPushButton("Auto-exclude failing cells (1st characterization)")
+        self.auto_exclude_button.clicked.connect(self.apply_first_characterization_exclusions)
+        for check in (self.auto_excl_ap_amp_check, self.auto_excl_ap_thr_check, self.auto_excl_res_check):
+            check.toggled.connect(self._save_first_characterization_criteria)
+        for spin in (self.auto_excl_ap_amp_spin, self.auto_excl_ap_thr_spin,
+                     self.auto_excl_res_min_spin, self.auto_excl_res_max_spin):
+            spin.valueChanged.connect(self._save_first_characterization_criteria)
+        for widget in (self.auto_excl_ap_amp_check, self.auto_excl_ap_amp_spin,
+                       self.auto_excl_ap_thr_check, self.auto_excl_ap_thr_spin,
+                       self.auto_excl_res_check, self.auto_excl_res_min_spin):
+            auto_row.addWidget(widget)
+        auto_row.addWidget(QLabel("to"))
+        auto_row.addWidget(self.auto_excl_res_max_spin)
+        auto_row.addWidget(self.auto_exclude_button)
+        auto_row.addStretch(1)
+        self.auto_exclusion_status = QLabel("1st characterization filter: not yet applied.")
+        self.auto_exclusion_status.setWordWrap(True)
+        controls.addWidget(self.auto_exclusion_status)
         columns = QHBoxLayout()
         controls.addLayout(columns)
-        self.excluded_mice, self.excluded_cells = QListWidget(), QListWidget()
+        self.excluded_mice, self.excluded_cells, self.excluded_lfp = QListWidget(), QListWidget(), QListWidget()
         for title, widget in (("Exclude mice", self.excluded_mice),
-                              ("Exclude cells (mouse / date / raw cell)", self.excluded_cells)):
+                              ("Exclude cells (mouse / date / raw cell)", self.excluded_cells),
+                              ("Exclude LFP (mouse / treatment)", self.excluded_lfp)):
             column = QVBoxLayout()
             columns.addLayout(column)
             column.addWidget(QLabel(title))
@@ -1359,20 +2065,124 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         clear = QPushButton("Clear exclusions")
         clear.clicked.connect(self.clear_group_exclusions)
         controls.addWidget(clear)
-        content.setVisible(False)
+        content.setVisible(True)
         self.exclusions_box.toggled.connect(content.setVisible)
         layout.addWidget(self.exclusions_box)
-        self.edit_controls.extend([self.exclusions_box, self.excluded_mice, self.excluded_cells, clear])
+        self.edit_controls.extend([
+            self.exclusions_box, self.excluded_mice, self.excluded_cells, self.excluded_lfp, clear,
+            self.auto_excl_ap_amp_check, self.auto_excl_ap_amp_spin,
+            self.auto_excl_ap_thr_check, self.auto_excl_ap_thr_spin,
+            self.auto_excl_res_check, self.auto_excl_res_min_spin,
+            self.auto_excl_res_max_spin, self.auto_exclude_button,
+        ])
+
+    def first_characterization_criteria(self):
+        return FirstCharacterizationCriteria(
+            require_ap_amplitude=self.auto_excl_ap_amp_check.isChecked(),
+            min_ap_amplitude_mV=self.auto_excl_ap_amp_spin.value(),
+            require_ap_threshold=self.auto_excl_ap_thr_check.isChecked(),
+            max_ap_threshold_mV=self.auto_excl_ap_thr_spin.value(),
+            require_total_resistance=self.auto_excl_res_check.isChecked(),
+            min_total_resistance_MOhm=self.auto_excl_res_min_spin.value(),
+            max_total_resistance_MOhm=self.auto_excl_res_max_spin.value(),
+        )
+
+    def _save_first_characterization_criteria(self, *_):
+        try:
+            criteria = self.first_characterization_criteria()
+            criteria.validate()
+            self.settings.save_first_characterization(criteria)
+        except ValueError:
+            pass
+
+    def apply_first_characterization_exclusions(self, checked=False):
+        if self.worker is not None:
+            return
+        try:
+            criteria = self.first_characterization_criteria()
+            criteria.validate()
+            self.settings.save_first_characterization(criteria)
+        except ValueError as error:
+            self.show_error(str(error))
+            return
+        rows = deepcopy(self.rows)
+        for index, row in enumerate(rows):
+            for col, signal in enumerate(("vm", "lfp", "ramp", "movement")):
+                row["include_" + signal] = self.table.item(index, col).checkState() == Qt.Checked
+        if not any(row.get("raw_cell_id") is not None for row in rows):
+            self.auto_exclusion_status.setText("No whole-cell recordings loaded to evaluate.")
+            self.status.setText("No whole-cell recordings loaded to evaluate.")
+            return
+
+        def ready(entries):
+            current_checked = {
+                self.excluded_cells.item(i).data(Qt.UserRole)
+                for i in range(self.excluded_cells.count())
+                if self.excluded_cells.item(i).checkState() == Qt.Checked
+            }
+            manual_cells = current_checked - self._auto_excluded_cells
+            new_auto_excluded = set()
+            reasons_map = {}
+            for entry in entries:
+                passed, reasons = evaluate_first_characterization(entry, criteria)
+                rec_label = entry["recording_id"] or "primary"
+                amp = entry["ap_amplitude_mV"]
+                thr = entry["ap_threshold_mV"]
+                tot = entry["total_resistance_MOhm"]
+                metrics_text = (
+                    f"1st char ({rec_label}): "
+                    f"AP amp={'NaN' if not np.isfinite(amp) else f'{amp:.3g} mV'}, "
+                    f"AP thr={'NaN' if not np.isfinite(thr) else f'{thr:.3g} mV'}, "
+                    f"Rtotal={'NaN' if not np.isfinite(tot) else f'{tot:.3g} MΩ'}"
+                )
+                identity = entry["identity"]
+                if not passed:
+                    new_auto_excluded.add(identity)
+                    detail = f"{metrics_text} | Auto-excluded: {'; '.join(reasons)}"
+                    reasons_map[identity] = detail
+                    self.log.appendPlainText(f"Auto-excluded {' / '.join(identity)}: {'; '.join(reasons)} ({metrics_text})")
+                else:
+                    reasons_map[identity] = f"{metrics_text} | Passed 1st characterization criteria"
+            self._auto_excluded_cells = set(new_auto_excluded)
+            self._auto_exclusion_reasons = reasons_map
+            combined = tuple(sorted(manual_cells | new_auto_excluded))
+            self._group_exclusions = GroupExclusions(
+                self._group_exclusions.excluded_mouse_ids,
+                combined,
+                self._group_exclusions.excluded_lfp,
+            )
+            self.refresh_group_exclusion_controls()
+            summary = (f"1st characterization filter: {len(new_auto_excluded)}/{len(entries)} cells auto-excluded "
+                       f"({len(entries) - len(new_auto_excluded)} passed).")
+            self.auto_exclusion_status.setText(summary)
+            self.group_exclusions_changed()
+            self.status.setText(summary + " Run affected categories again to refresh group results.")
+
+        self.status.setText("Evaluating saved 1st characterization properties…")
+        self.task(lambda log, cancel: read_first_characterization_metrics(rows, log, cancel), ready)
 
     def refresh_group_exclusion_controls(self):
         exclusions = self._group_exclusions
         mice = sorted({str(row["mouse_id"]) for row in self.rows})
         cells = sorted({cell_identity(row) for row in self.rows if row["raw_cell_id"] is not None})
+        lfp_entries = sorted({
+            lfp_identity(row)
+            for row in self.rows
+            if not is_none_group_value(row.get("treatment")) and not is_none_group_value(row.get("lfp_region"))
+        })
+        cell_set = set(cells)
+        self._auto_excluded_cells &= cell_set
+        self._auto_exclusion_reasons = {k: v for k, v in self._auto_exclusion_reasons.items() if k in cell_set}
         self._group_exclusions = GroupExclusions(
             tuple(mouse for mouse in mice if mouse in exclusions.excluded_mouse_ids),
-            tuple(cell for cell in cells if cell in exclusions.excluded_cells))
-        for widget, identities, checked in ((self.excluded_mice, mice, self._group_exclusions.excluded_mouse_ids),
-                                           (self.excluded_cells, cells, self._group_exclusions.excluded_cells)):
+            tuple(cell for cell in cells if cell in exclusions.excluded_cells),
+            tuple(entry for entry in lfp_entries if entry in exclusions.excluded_lfp),
+        )
+        for widget, identities, checked in (
+            (self.excluded_mice, mice, self._group_exclusions.excluded_mouse_ids),
+            (self.excluded_cells, cells, self._group_exclusions.excluded_cells),
+            (self.excluded_lfp, lfp_entries, self._group_exclusions.excluded_lfp),
+        ):
             with QSignalBlocker(widget):
                 widget.clear()
                 for identity in identities:
@@ -1380,6 +2190,8 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                     item.setData(Qt.UserRole, identity)
                     item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable)
                     item.setCheckState(Qt.Checked if identity in checked else Qt.Unchecked)
+                    if isinstance(identity, tuple) and len(identity) == 3 and identity in self._auto_exclusion_reasons:
+                        item.setToolTip(self._auto_exclusion_reasons[identity])
                     widget.addItem(item)
         self.update_group_exclusion_status()
 
@@ -1389,16 +2201,26 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         self._rendering = True
         try:
             for index, row in enumerate(self.rows):
+                vm_excl = bool(exclusions.reason(row, "vm"))
+                lfp_excl = bool(exclusions.reason(row, "lfp"))
                 text = ("All groups: mouse" if exclusions.reason(row, "rate") else
-                        "Whole-cell groups: cell" if exclusions.reason(row, "vm") else "Included")
+                        "Whole-cell & LFP groups: cell + LFP" if (vm_excl and lfp_excl) else
+                        "Whole-cell groups: cell" if vm_excl else
+                        "LFP groups: mouse / treatment" if lfp_excl else "Included")
                 item = QTableWidgetItem(text)
                 item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-                item.setToolTip(text + "; individual results remain available")
+                tip = text + "; individual results remain available"
+                if row["raw_cell_id"] is not None:
+                    detail = self._auto_exclusion_reasons.get(cell_identity(row))
+                    if detail:
+                        tip += "\n" + detail
+                item.setToolTip(tip)
                 self.table.setItem(index, 15, item)
         finally:
             self._rendering = previous
         self.exclusion_summary.setText(
-            f"Group exclusions: {len(exclusions.excluded_mouse_ids)} mice, {len(exclusions.excluded_cells)} cells. "
+            f"Group exclusions: {len(exclusions.excluded_mouse_ids)} mice, "
+            f"{len(exclusions.excluded_cells)} cells, {len(exclusions.excluded_lfp)} LFP. "
             "DS pools eligible DMS and DLS whole-cell data.")
 
     def group_exclusions_changed(self, *_):
@@ -1408,7 +2230,11 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
             tuple(self.excluded_mice.item(i).data(Qt.UserRole) for i in range(self.excluded_mice.count())
                   if self.excluded_mice.item(i).checkState() == Qt.Checked),
             tuple(self.excluded_cells.item(i).data(Qt.UserRole) for i in range(self.excluded_cells.count())
-                  if self.excluded_cells.item(i).checkState() == Qt.Checked))
+                  if self.excluded_cells.item(i).checkState() == Qt.Checked),
+            tuple(self.excluded_lfp.item(i).data(Qt.UserRole) for i in range(self.excluded_lfp.count())
+                  if self.excluded_lfp.item(i).checkState() == Qt.Checked),
+        )
+        self._auto_excluded_cells &= set(self._group_exclusions.excluded_cells)
         self.update_group_exclusion_status()
         self.pupil_comparison.set_excluded_mice(self._group_exclusions.excluded_mouse_ids)
         self.resistance_panel.invalidate()
@@ -1417,6 +2243,9 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
 
     def clear_group_exclusions(self):
         self._group_exclusions = GroupExclusions()
+        self._auto_excluded_cells = set()
+        self._auto_exclusion_reasons = {}
+        self.auto_exclusion_status.setText("1st characterization filter: cleared.")
         self.resistance_panel.invalidate()
         self.refresh_group_exclusion_controls()
         self.group_exclusions_changed()
@@ -1547,11 +2376,18 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
             return
         try:
             parameters = self.parameters()
-            movement_parameters = self.movement_parameters() if category == "movement" else MovementParameters()
+            try:
+                movement_parameters = self.movement_parameters()
+                movement_parameters.validate()
+            except ValueError:
+                if category == "movement":
+                    raise
+                movement_parameters = MovementParameters()
             movement_group_parameters = MovementGroupParameters(self.movement_min_events.value())
             if category == "movement":
-                movement_parameters.validate()
                 movement_group_parameters.validate()
+                self.settings.save_movement(movement_parameters)
+                self.settings.save_movement_group(movement_group_parameters)
             if category == "infusion":
                 self.update_heatmap_display()
                 if not self._display_valid:
@@ -1563,6 +2399,9 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                 for col, signal in enumerate(("vm", "lfp", "ramp", "movement")):
                     row["include_"+signal] = self.table.item(index, col).checkState() == Qt.Checked
             validate_selection(category_selection_rows(rows, category))
+            for row in rows:
+                if row.get("raw_cell_id") is not None:
+                    self.settings.save_ap(row, parameters_for_row(row))
             for row in rows:
                 if category == "movement" and row["include_movement"]:
                     row["movement_reviews"] = self.settings.load_movement_reviews(row, movement_parameters)
@@ -1595,11 +2434,25 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         self.result = result
         if category == "movement":
             self._movement_group_dirty = False
-        self._movement_group_parameters = MovementGroupParameters(**result.get("movement_group_parameters", {}))
-        self.movement_min_events.blockSignals(True)
-        self.movement_min_events.setValue(self._movement_group_parameters.min_events_per_unit_period)
-        self.movement_min_events.blockSignals(False)
-        self.settings.save_movement_group(self._movement_group_parameters)
+            if "movement_parameters" in result:
+                loaded_mp = MovementParameters(**result["movement_parameters"])
+                loaded_mp.validate()
+                self._movement_restoring = True
+                try:
+                    for key, value in asdict(loaded_mp).items():
+                        self.movement_spins[key].setValue(value)
+                    if hasattr(self, "movement_baseline_start"):
+                        self.movement_baseline_start.setValue(loaded_mp.epoch_baseline_start_s)
+                        self.movement_baseline_end.setValue(loaded_mp.epoch_baseline_end_s)
+                finally:
+                    self._movement_restoring = False
+                self.settings.save_movement(loaded_mp)
+            if "movement_group_parameters" in result:
+                self._movement_group_parameters = MovementGroupParameters(**result["movement_group_parameters"])
+                self.movement_min_events.blockSignals(True)
+                self.movement_min_events.setValue(self._movement_group_parameters.min_events_per_unit_period)
+                self.movement_min_events.blockSignals(False)
+                self.settings.save_movement_group(self._movement_group_parameters)
         current = asdict(self.parameters())
         try:
             GroupParameters(**current).validate()
@@ -1652,14 +2505,47 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                         self.ramp_compare_first.addItem(choice["title"], choice["index"])
             self.populate_ramp_second()
         if category == "infusion":
-            self.moving_compare_first.blockSignals(True)
-            self.moving_compare_first.clear()
-            for choice in figure_choices(result):
-                if choice["kind"] in {"moving", "individual_moving"}:
+            all_choices = figure_choices(result)
+            with QSignalBlocker(self.moving_compare_first):
+                self.moving_compare_first.clear()
+                for choice in _with_shortest_length_choices(all_choices, {"moving", "individual_moving"}):
                     self.moving_compare_first.addItem(choice["title"], choice)
-            self.moving_compare_first.blockSignals(False)
+                for choice in all_choices:
+                    if choice["kind"] == "mean":
+                        self.moving_compare_first.addItem(choice["title"], choice)
+            with QSignalBlocker(self.interval_compare_first):
+                self.interval_compare_first.clear()
+                for choice in _with_shortest_length_choices(all_choices, {"bins", "individual_bins"}):
+                    self.interval_compare_first.addItem(choice["title"], choice)
+            with QSignalBlocker(self.power_compare_first):
+                self.power_compare_first.clear()
+                for choice in all_choices:
+                    if choice["kind"] in {"power", "psd", "power_series", "heatmap"}:
+                        self.power_compare_first.addItem(choice["title"], choice)
+            with QSignalBlocker(self.variability_compare_first):
+                self.variability_compare_first.clear()
+                for choice in all_choices:
+                    if choice["kind"] == "sd":
+                        self.variability_compare_first.addItem(choice["title"], choice)
+            with QSignalBlocker(self.recording_intervals_compare_first):
+                self.recording_intervals_compare_first.clear()
+                for choice in all_choices:
+                    if (choice["kind"] == "recording_intervals" and choice.get("index") is not None
+                            and choice.get("subgroup") is not None):
+                        self.recording_intervals_compare_first.addItem(choice["title"], choice)
             self.populate_moving_second()
+            self.populate_interval_second()
+            self.populate_compare_second("power_compare")
+            self.populate_compare_second("variability_compare")
+            self.populate_compare_second("recording_intervals_compare")
+            self.populate_recording_interval_table()
         if category == "movement":
+            with QSignalBlocker(self.movement_rates_compare_first):
+                self.movement_rates_compare_first.clear()
+                for choice in figure_choices(result):
+                    if choice["kind"] == "movement_bins":
+                        self.movement_rates_compare_first.addItem(choice["title"], choice)
+            self.populate_compare_second("movement_rates_compare")
             self.populate_movement_results()
         for key in self.selectors:
             if self.page_categories.get(key) == category and key != "traces":
@@ -1716,19 +2602,26 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         first = self.moving_compare_first.currentData()
         second = self.moving_compare_second
         previous = second.currentData()
-        second.blockSignals(True)
-        second.clear()
-        if first is not None:
-            for choice in figure_choices(result) if result is not None else []:
-                if (choice["kind"] in {"moving", "individual_moving"} and choice != first
-                        and (choice["signal"], choice["metric"]) == (first["signal"], first["metric"])):
-                    second.addItem(choice["title"], choice)
-            if previous is not None:
-                for index in range(second.count()):
-                    if second.itemData(index) == previous:
-                        second.setCurrentIndex(index)
-                        break
-        second.blockSignals(False)
+        with QSignalBlocker(second):
+            second.clear()
+            if first is not None and result is not None:
+                all_choices = figure_choices(result)
+                if first["kind"] == "mean":
+                    for choice in all_choices:
+                        if choice != first and choice["kind"] == "mean" and not _overlaps_pooled_ds(result, first, choice):
+                            second.addItem(choice["title"], choice)
+                else:
+                    first_mode = first.get("length_mode", "full")
+                    for choice in _with_shortest_length_choices(all_choices, {"moving", "individual_moving"}):
+                        if (choice != first
+                                and (choice["signal"], choice["metric"]) == (first["signal"], first["metric"])
+                                and choice.get("length_mode", "full") == first_mode):
+                            second.addItem(choice["title"], choice)
+                if previous is not None:
+                    for index in range(second.count()):
+                        if second.itemData(index) == previous:
+                            second.setCurrentIndex(index)
+                            break
         self.preview_moving_compare()
 
     def preview_moving_compare(self, *_):
@@ -1738,11 +2631,192 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         self.clear_preview("vm_compare")
         if result is None or first is None or second is None:
             return
-        choice = dict(kind="moving_compare", first=first, second=second)
+        kind = "paired_metric_compare" if first["kind"] == "mean" else "moving_compare"
+        choice = dict(kind=kind, first=first, second=second)
+        if kind == "moving_compare":
+            choice["length_mode"] = first.get("length_mode", "full")
         try:
             self.show_figure("vm_compare", make_figure(result, choice))
         except ValueError as error:
             self.status.setText(str(error))
+
+    def populate_interval_second(self, *_):
+        result = self.results.get("infusion")
+        first = self.interval_compare_first.currentData()
+        second = self.interval_compare_second
+        previous = second.currentData()
+        second.blockSignals(True)
+        second.clear()
+        if first is not None and result is not None:
+            first_mode = first.get("length_mode", "full")
+            for choice in _with_shortest_length_choices(figure_choices(result), {"bins", "individual_bins"}):
+                if (choice != first
+                        and (choice["signal"], choice["metric"]) == (first["signal"], first["metric"])
+                        and choice.get("length_mode", "full") == first_mode):
+                    second.addItem(choice["title"], choice)
+            if previous is not None:
+                for index in range(second.count()):
+                    if second.itemData(index) == previous:
+                        second.setCurrentIndex(index)
+                        break
+        second.blockSignals(False)
+        self.preview_interval_compare()
+
+    def preview_interval_compare(self, *_):
+        result = self.results.get("infusion")
+        first = self.interval_compare_first.currentData()
+        second = self.interval_compare_second.currentData()
+        self.clear_preview("intervals_compare")
+        if result is None or first is None or second is None:
+            return
+        choice = dict(kind="bins_compare", first=first, second=second, length_mode=first.get("length_mode", "full"))
+        try:
+            self.show_figure("intervals_compare", make_figure(result, choice))
+        except ValueError as error:
+            self.status.setText(str(error))
+
+    def _compare_candidate_ok(self, compare_key, result, first, choice):
+        if first is None or choice == first:
+            return False
+        if _overlaps_pooled_ds(result, first, choice):
+            return False
+        if compare_key == "power_compare":
+            return choice["kind"] == first["kind"] and choice.get("signal") == first.get("signal")
+        if compare_key == "variability_compare":
+            return choice["kind"] == "sd" and choice.get("signal") == first.get("signal")
+        if compare_key == "recording_intervals_compare":
+            return (choice["kind"] == "recording_intervals"
+                    and choice.get("index") is not None
+                    and choice.get("subgroup") is not None)
+        if compare_key == "movement_rates_compare":
+            return choice["kind"] == "movement_bins" and choice.get("movement_type") == first.get("movement_type")
+        if compare_key == "movement_results_compare":
+            return (choice_level(choice) == "group" and choice["kind"] == first["kind"]
+                    and choice.get("movement_type") == first.get("movement_type")
+                    and choice.get("signal") == first.get("signal"))
+        return False
+
+    def populate_compare_second(self, compare_key):
+        first_combo, second_combo = self.compare_selectors[compare_key]
+        tab = compare_key.replace("_compare", "")
+        result = self.results.get(self.page_categories.get(tab))
+        first = first_combo.currentData()
+        previous = second_combo.currentData()
+        with QSignalBlocker(second_combo):
+            second_combo.clear()
+            if result is not None and first is not None:
+                choices = (self._movement_figure_choices if compare_key == "movement_results_compare"
+                           else figure_choices(result))
+                for choice in choices:
+                    if self._compare_candidate_ok(compare_key, result, first, choice):
+                        second_combo.addItem(choice["title"], choice)
+                if previous is not None:
+                    for index in range(second_combo.count()):
+                        if second_combo.itemData(index) == previous:
+                            second_combo.setCurrentIndex(index)
+                            break
+        self.preview_compare(compare_key)
+
+    def preview_compare(self, compare_key):
+        first_combo, second_combo = self.compare_selectors[compare_key]
+        tab = compare_key.replace("_compare", "")
+        result = self.results.get(self.page_categories.get(tab))
+        first, second = first_combo.currentData(), second_combo.currentData()
+        self.clear_preview(compare_key)
+        if result is None or first is None or second is None:
+            return
+        kind_map = {
+            "power": "paired_metric_compare",
+            "sd": "paired_metric_compare",
+            "psd": "psd_compare",
+            "power_series": "power_series_compare",
+            "heatmap": "heatmap_compare",
+            "recording_intervals": "recording_intervals_compare",
+            "movement_bins": "movement_bins_compare",
+            "movement_rate": "movement_rate_compare",
+            "movement_trace": "movement_trace_compare",
+            "movement_heatmap": "movement_heatmap_compare",
+        }
+        compare_kind = kind_map.get(first["kind"])
+        if not compare_kind:
+            return
+        choice = dict(kind=compare_kind, first=first, second=second, signal=first.get("signal", ""))
+        try:
+            self.show_figure(compare_key, make_figure(result, choice))
+        except ValueError as error:
+            self.status.setText(str(error))
+
+    def populate_recording_interval_table(self, *_):
+        if not hasattr(self, "recording_interval_table"):
+            return
+        self.recording_interval_table.setRowCount(0)
+        result = self.results.get("infusion")
+        if result is None:
+            return
+        choice = self.selectors["recording_intervals"].currentData()
+        group_index = choice.get("index") if choice is not None else None
+        subgroup = choice.get("subgroup") if choice is not None else None
+        for row in recording_interval_rows(result, group_index, subgroup=subgroup):
+            index = self.recording_interval_table.rowCount()
+            self.recording_interval_table.insertRow(index)
+            status_text = "Included" if row["group_included"] else f"Excluded ({row['group_exclusion_reason']})"
+            order_text = (
+                f"#{row['infusion_order']}"
+                if row.get("infusion_order") and row["role"] == "infusion"
+                else "Follow-up"
+            )
+            prev_cell_text = f"cell {row['previous_cell_id']}" if row.get("previous_cell_id") else "— (1st cell)"
+            prev_onset = (
+                row["previous_infusion_onset_iso"].split("T")[-1]
+                if "T" in str(row.get("previous_infusion_onset_iso", ""))
+                else (str(row.get("previous_infusion_onset_iso", "")) or "—")
+            )
+            curr_onset = (
+                row["infusion_onset_iso"].split("T")[-1]
+                if "T" in str(row.get("infusion_onset_iso", ""))
+                else (str(row.get("infusion_onset_iso", "")) or "—")
+            )
+            onset_min = (
+                f"{row['interval_onset_to_onset_min']:.2f}"
+                if np.isfinite(row.get("interval_onset_to_onset_min", np.nan))
+                else "—"
+            )
+            onset_s = (
+                f"{row['interval_onset_to_onset_s']:.1f}"
+                if np.isfinite(row.get("interval_onset_to_onset_s", np.nan))
+                else "—"
+            )
+            prev_end_min = (
+                f"{row['interval_prev_offset_to_onset_min']:.2f}"
+                if np.isfinite(row.get("interval_prev_offset_to_onset_min", np.nan))
+                else "—"
+            )
+            infusion_group = str(row.get("infusion_subgroup_label") or "—")
+            prev_condition = (
+                f"{row['previous_treatment']} {row['previous_dose_mg_kg']} mg/kg"
+                if row.get("previous_treatment") else "—"
+            )
+            values = [
+                str(row["mouse_id"]),
+                str(row["recording_date"]),
+                order_text,
+                f"cell {row['raw_cell_id']} ({row['vm_region']} {row['cell_type']})",
+                prev_cell_text,
+                f"{row['treatment']} {row['dose_mg_kg']} mg/kg",
+                prev_onset,
+                curr_onset,
+                onset_min,
+                onset_s,
+                prev_end_min,
+                status_text,
+                infusion_group,
+                prev_condition,
+            ]
+            for col, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                item.setToolTip(value)
+                self.recording_interval_table.setItem(index, col, item)
 
     def preview(self, tab, level="group"):
         if self._rendering:

@@ -454,3 +454,75 @@ def test_declining_retraining_does_not_launch_dlc(app, monkeypatch):
     assert not window.busy and window.process is None
     assert "Retraining skipped" in window.log_view.toPlainText()
     window.close()
+
+
+def test_pupil_default_likelihood_per_point_masking_and_membrane_geometry_rescue(app, recording):
+    from sippylab_analysis.dlc_kinematics import (
+        PUPIL_CLOSE_P,
+        PUPIL_AXIS_RATIO_THRESH,
+        compute_pupil_diameter,
+    )
+    from sippylab_analysis.video_gui import RefinementOptionsDialog
+
+    assert PUPIL_CLOSE_P == pytest.approx(0.5)
+    assert PUPIL_AXIS_RATIO_THRESH == pytest.approx(0.80)
+
+    track = predictions(40)
+    # Frame 10: vertical axis = 20 px, horizontal axis compressed to 10 px by nictitating membrane
+    track.loc[10, ("model", "Pupil_up", "x")] = 30.0
+    track.loc[10, ("model", "Pupil_up", "y")] = 10.0
+    track.loc[10, ("model", "Pupil_down", "x")] = 30.0
+    track.loc[10, ("model", "Pupil_down", "y")] = 30.0
+    track.loc[10, ("model", "Pupil_left", "x")] = 25.0
+    track.loc[10, ("model", "Pupil_left", "y")] = 20.0
+    track.loc[10, ("model", "Pupil_right", "x")] = 35.0
+    track.loc[10, ("model", "Pupil_right", "y")] = 20.0
+    for bp in BODY_PARTS[:4]:
+        track.loc[10, ("model", bp, "likelihood")] = 0.85
+
+    # Frame 11: Pupil_left has low likelihood (0.30 < 0.50) with corrupted x=0, other 3 points valid (0.90)
+    track.loc[11, ("model", "Pupil_up", "x")] = 30.0
+    track.loc[11, ("model", "Pupil_up", "y")] = 10.0
+    track.loc[11, ("model", "Pupil_down", "x")] = 30.0
+    track.loc[11, ("model", "Pupil_down", "y")] = 30.0
+    track.loc[11, ("model", "Pupil_left", "x")] = 0.0
+    track.loc[11, ("model", "Pupil_left", "y")] = 20.0
+    track.loc[11, ("model", "Pupil_left", "likelihood")] = 0.30
+    track.loc[11, ("model", "Pupil_right", "x")] = 40.0
+    track.loc[11, ("model", "Pupil_right", "y")] = 20.0
+    for bp in ("Pupil_up", "Pupil_down", "Pupil_right"):
+        track.loc[11, ("model", bp, "likelihood")] = 0.90
+
+    rescued = compute_pupil_diameter(track, p_thresh=0.5, geometry_fix=True, axis_ratio_thresh=0.80)
+    unrescued = compute_pupil_diameter(track, p_thresh=0.5, geometry_fix=False, axis_ratio_thresh=0.80)
+    assert bool(rescued["axis_mismatch"][10]) is True
+    assert rescued["diameter"][10] == pytest.approx(20.0)
+    assert unrescued["diameter"][10] == pytest.approx(15.0)
+    # Frame 11 falls back to vertical axis (20.0) at p_thresh=0.5 because Pupil_left is masked out
+    assert not bool(rescued["eye_closed"][11])
+    assert rescued["diameter"][11] == pytest.approx(20.0)
+
+    session = load_session(recording)
+    result = analyze_session(session, track)
+    qc = VideoQC(result)
+    try:
+        qc.units.setCurrentIndex(1)  # Raw units (pixels)
+        qc.seek(11)
+        # At p_thresh=0.50, Pupil_left (lik=0.30) is hidden on the video frame -> 3 pupil + 1 whisker + 1 face = 5 spots
+        assert len(qc.scatter.data) == 5
+        qc.toggle_mark_current_frame()
+        assert qc.marked_refinement_frames == [11]
+        # Lowering p_thresh to 0.20 includes Pupil_left (lik=0.30) -> 6 spots
+        qc.apply_pupil_settings(dict(pupil_close_p=0.20, pupil_geometry_fix=False, pupil_axis_ratio_thresh=0.80))
+        assert len(qc.scatter.data) == 6
+        assert qc.result.metrics.loc[10, "pupil_px"] == pytest.approx(15.0)
+        qc.apply_pupil_settings(dict(pupil_close_p=0.50, pupil_geometry_fix=True, pupil_axis_ratio_thresh=0.80))
+        assert qc.result.metrics.loc[10, "pupil_px"] == pytest.approx(20.0)
+
+        dlg = RefinementOptionsDialog(marked_frames=qc.marked_refinement_frames, pupil_close_p=0.50)
+        opts = dlg.read_options()
+        assert opts["outlieralgorithm"] == "manual"
+        assert opts["frames"] == "11"
+        dlg.close()
+    finally:
+        qc.close()

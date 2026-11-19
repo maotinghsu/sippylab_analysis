@@ -21,20 +21,27 @@ from .infusion_intrinsic import (read_recording, recording_ids, membrane_resista
 from .infusion_trimming import validate_exclusions
 from .infusion_signals import recording_mode, waveform_sample_count
 from .infusion_resistance import analyze_resistance, ensure_resistance, METRICS
+from .infusion_membrane import (analyze_membrane, ensure_membrane,
+                               METRICS as MEMBRANE_METRICS, MembraneParameters)
 
 SCHEMA_VERSION = "infusion_intermediate_v4"
 SUPPORTED_SCHEMAS = {"infusion_intermediate_v1", "infusion_intermediate_v2", "infusion_intermediate_v3", SCHEMA_VERSION}
 LFP_ONLY_SCHEMAS = {"infusion_intermediate_v3", "infusion_intermediate_v4"}
 INTRINSIC_COLUMNS = ["mouse_id", "raw_cell_id", "cell_type", "session_id", "treatment", "dose_mg_kg",
     "membrane_resistance_MOhm", "resistance_valid_levels", "resistance_expected_levels", "step_Rheobase_pA",
+    "resting_Vm_mV", "sag_mV", "sag_amplitude_mV",
     "ramp_pre_rheobase_pA", "ramp_pre_valid_count", "ramp_pre_expected_count",
     "ramp_post_rheobase_pA", "ramp_post_valid_count", "ramp_post_expected_count",
     "ramp_pre_status", "ramp_post_status", "step_confirmation_current_pA",
+    "rheobase_AP_threshold_vm_mV_mean", "rheobase_AP_trough_vm_mV_mean",
     "rheobase_AP_amplitude_mV_mean", "rheobase_AP_halfwidth_ms_mean",
+    "rheobase_AP_threshold_vm_mV_valid_count", "rheobase_AP_trough_vm_mV_valid_count",
     "rheobase_AP_amplitude_mV_valid_count", "rheobase_AP_halfwidth_ms_valid_count",
     "rheobase_AP_detected_ap_count", "rheobase_AP_sweep_count", "rheobase_AP_reason",
     "resistance_series_MOhm", "resistance_total_MOhm", "resistance_membrane_MOhm",
-    "resistance_method_version", "legacy_full_step_resistance_MOhm"]
+    "resistance_method_version", "legacy_full_step_resistance_MOhm",
+    "membrane_tau_ms", "membrane_capacitance_pF", "membrane_valid_levels",
+    "membrane_method_version"]
 
 
 def new_dataset(mouse_id, mouse_information=None):
@@ -113,17 +120,37 @@ def prepare_characterization(paths, mouse_id, raw_cell_id, window_s=None,
 
 
 def cell_from_characterization(raw_cell_id, character, cell_type, brain_regions,
-                               selected_current_pA=-200, peak_height_mV=-15.):
+                               selected_current_pA=-200, peak_height_mV=None,
+                               dvdt_threshold_mV_ms=20., decisions=None,
+                               sag_peak_window_s=(0., .1), sag_steady_window_s=(.4, .5),
+                               resistance_parameters=None, ap_trough_window_ms=15.,
+                               membrane_parameters=None):
     """Calculate only after the continuous overview supplies per-cell settings."""
     sweeps = flatten_sweeps(character)
-    return dict(metadata=dict(raw_cell_id=str(raw_cell_id), cell_type=cell_type,
-                              brain_regions=brain_regions, QC_decisions=dict(accepted=False),
-                              initial_cell_type=cell_type, peak_height_mV=peak_height_mV,
-                              selected_current_pA=selected_current_pA),
+    meta = dict(raw_cell_id=str(raw_cell_id), cell_type=cell_type,
+                brain_regions=brain_regions, QC_decisions=dict(accepted=False),
+                initial_cell_type=cell_type, dvdt_threshold_mV_ms=float(dvdt_threshold_mV_ms),
+                ap_trough_window_ms=float(ap_trough_window_ms),
+                selected_current_pA=selected_current_pA,
+                sag_peak_window_s=np.asarray(sag_peak_window_s, float),
+                sag_steady_window_s=np.asarray(sag_steady_window_s, float))
+    if peak_height_mV is not None:
+        meta["peak_height_mV"] = float(peak_height_mV)
+    res_analysis = analyze_resistance(character, cell_type, decisions=decisions,
+        selected_current_pA=selected_current_pA, parameters=resistance_parameters)
+    mem_analysis = analyze_membrane(character, cell_type, res_analysis, parameters=membrane_parameters)
+    return dict(metadata=meta,
                 characterization=dict(recordings=character), optopatch=dict(recordings={}),
-                intrinsic_properties=dict(characterization=characterization(sweeps, cell_type, selected_current_pA, peak_height_mV),
-                    membrane_resistance=membrane_resistance(sweeps, cell_type, selected_current_pA=selected_current_pA),
-                    resistance_analysis=analyze_resistance(character, cell_type, selected_current_pA=selected_current_pA),
+                intrinsic_properties=dict(
+                    characterization=characterization(sweeps, cell_type, selected_current_pA,
+                        peak_height_mV=peak_height_mV, dvdt_threshold_mV_ms=dvdt_threshold_mV_ms,
+                        decisions=decisions, sag_peak_window_s=sag_peak_window_s,
+                        sag_steady_window_s=sag_steady_window_s,
+                        ap_trough_window_ms=ap_trough_window_ms),
+                    membrane_resistance=membrane_resistance(sweeps, cell_type, decisions=decisions,
+                        selected_current_pA=selected_current_pA),
+                    resistance_analysis=res_analysis,
+                    membrane_analysis=mem_analysis,
                     ramp_by_session={}), sessions={})
 
 
@@ -332,14 +359,24 @@ def summary_rows(dataset):
                        membrane_resistance_MOhm=resistance["mean_MOhm"],
                        resistance_valid_levels=resistance["valid_level_count"],
                        resistance_expected_levels=resistance["expected_level_count"],
-                       step_Rheobase_pA=intrinsic["characterization"]["step_rheobase"]["Rheobase_pA"])
+                       step_Rheobase_pA=intrinsic["characterization"]["step_rheobase"]["Rheobase_pA"],
+                       resting_Vm_mV=intrinsic["characterization"].get("resting_Vm", {}).get("value_mV", np.nan),
+                       sag_mV=intrinsic["characterization"].get("sag", {}).get("value_mV", np.nan),
+                       sag_amplitude_mV=intrinsic["characterization"].get("sag", {}).get("sag_amplitude_mV", np.nan))
             ap = intrinsic["characterization"].get("rheobase_AP_properties", {})
             protocol = intrinsic.get("resistance_analysis", {})
             row.update({"resistance_"+metric: protocol.get("summary", {}).get(metric, np.nan) for metric in METRICS})
             row.update(resistance_method_version=protocol.get("method_version", "not_calculated"),
                        legacy_full_step_resistance_MOhm=resistance["mean_MOhm"])
+            mem = intrinsic.get("membrane_analysis", {})
+            mem_summary = mem.get("summary", {})
+            row.update(membrane_tau_ms=mem_summary.get("tau_ms", np.nan),
+                       membrane_capacitance_pF=mem_summary.get("capacitance_pF", np.nan),
+                       membrane_valid_levels=mem_summary.get("valid_level_count", 0),
+                       membrane_method_version=mem.get("method_version", "not_calculated"))
             row["step_confirmation_current_pA"] = ap.get("confirmation_current_pA", np.nan)
-            for field in ("amplitude_mV_mean", "halfwidth_ms_mean", "amplitude_mV_valid_count",
+            for field in ("threshold_vm_mV_mean", "trough_vm_mV_mean", "amplitude_mV_mean", "halfwidth_ms_mean",
+                          "threshold_vm_mV_valid_count", "trough_vm_mV_valid_count", "amplitude_mV_valid_count",
                           "halfwidth_ms_valid_count", "detected_ap_count", "sweep_count"):
                 row["rheobase_AP_"+field] = ap.get(field, np.nan)
             row["rheobase_AP_reason"] = ap.get("reason", "Not calculated in saved characterization")
@@ -361,6 +398,9 @@ def save_dataset(dataset, output_root, cancel=lambda: False):
     for cell in dataset["cells"].values():
         check_cancel(cancel)
         cell["intrinsic_properties"]["resistance_analysis"], _ = ensure_resistance(cell)
+        cell["intrinsic_properties"]["membrane_analysis"], _ = ensure_membrane(
+            cell, resistance=cell["intrinsic_properties"]["resistance_analysis"]
+        )
     mouse = dataset["metadata"]["mouse_information"]["mouse_id"]
     sources = {}
     for cell in dataset["cells"].values():
@@ -401,6 +441,12 @@ def save_dataset(dataset, output_root, cancel=lambda: False):
                 raise ValueError("Resistance provenance failed HDF5 readback")
             for metric in METRICS:
                 np.testing.assert_allclose(stored["summary"][metric], expected["summary"][metric], equal_nan=True)
+            stored_mem = _read_node(handle[f"cells/{raw}/intrinsic_properties/membrane_analysis"])
+            expected_mem = cell["intrinsic_properties"]["membrane_analysis"]
+            if stored_mem["input_signature"] != expected_mem["input_signature"]:
+                raise ValueError("Membrane provenance failed HDF5 readback")
+            for metric in MEMBRANE_METRICS:
+                np.testing.assert_allclose(stored_mem["summary"][metric], expected_mem["summary"][metric], equal_nan=True)
     os.replace(temporary, destination)
     rows = summary_rows(dataset)
     with (folder / "intrinsic_summary.csv").open("x", newline="", encoding="utf-8") as handle:
@@ -422,6 +468,61 @@ def save_dataset(dataset, output_root, cancel=lambda: False):
         writer = csv.DictWriter(handle, fieldnames=columns)
         writer.writeheader()
         writer.writerows(resistance_rows)
+    membrane_rows = []
+    for raw, cell in dataset["cells"].items():
+        analysis = cell["intrinsic_properties"]["membrane_analysis"]
+        for recording, values in analysis["per_recording"].items():
+            assigned = analysis.get("assignments", {}).get(recording, {})
+            membrane_rows.append(dict(mouse_id=mouse, raw_cell_id=raw, recording_id=recording,
+                **{key: assigned.get(key, "") for key in ("treatment", "dose_mg_kg", "period", "recording_date")},
+                **{metric: values[metric] for metric in MEMBRANE_METRICS}, valid_level_count=values["valid_level_count"],
+                accepted_sweep_count=values["accepted_sweep_count"], reason=values["reason"]))
+    with (folder / "membrane_recordings.csv").open("x", newline="", encoding="utf-8") as handle:
+        columns = ["mouse_id", "raw_cell_id", "recording_id", "treatment", "dose_mg_kg", "period", "recording_date",
+                   *MEMBRANE_METRICS, "valid_level_count", "accepted_sweep_count", "reason"]
+        writer = csv.DictWriter(handle, fieldnames=columns)
+        writer.writeheader()
+        writer.writerows(membrane_rows)
+    char_rows = []
+    for raw, cell in dataset["cells"].items():
+        char = cell["intrinsic_properties"].get("characterization", {})
+        for recording, values in char.get("per_recording", {}).items():
+            ap = values.get("rheobase_AP_properties", {})
+            char_rows.append(dict(
+                mouse_id=mouse,
+                raw_cell_id=raw,
+                recording_id=recording,
+                step_Rheobase_pA=values.get("step_rheobase", {}).get("Rheobase_pA", np.nan),
+                step_confirmation_current_pA=ap.get("confirmation_current_pA", np.nan),
+                resting_Vm_mV=values.get("resting_Vm", {}).get("value_mV", np.nan),
+                sag_mV=values.get("sag", {}).get("value_mV", np.nan),
+                sag_amplitude_mV=values.get("sag", {}).get("sag_amplitude_mV", np.nan),
+                rheobase_AP_threshold_vm_mV_mean=ap.get("threshold_vm_mV_mean", np.nan),
+                rheobase_AP_threshold_vm_mV_valid_count=ap.get("threshold_vm_mV_valid_count", 0),
+                rheobase_AP_trough_vm_mV_mean=ap.get("trough_vm_mV_mean", np.nan),
+                rheobase_AP_trough_vm_mV_valid_count=ap.get("trough_vm_mV_valid_count", 0),
+                rheobase_AP_amplitude_mV_mean=ap.get("amplitude_mV_mean", np.nan),
+                rheobase_AP_amplitude_mV_valid_count=ap.get("amplitude_mV_valid_count", 0),
+                rheobase_AP_halfwidth_ms_mean=ap.get("halfwidth_ms_mean", np.nan),
+                rheobase_AP_halfwidth_ms_valid_count=ap.get("halfwidth_ms_valid_count", 0),
+                rheobase_AP_detected_ap_count=ap.get("detected_ap_count", 0),
+                rheobase_AP_sweep_count=ap.get("sweep_count", 0),
+                rheobase_AP_reason=ap.get("reason", ""),
+            ))
+    with (folder / "characterization_recordings.csv").open("x", newline="", encoding="utf-8") as handle:
+        char_columns = [
+            "mouse_id", "raw_cell_id", "recording_id",
+            "step_Rheobase_pA", "step_confirmation_current_pA",
+            "resting_Vm_mV", "sag_mV", "sag_amplitude_mV",
+            "rheobase_AP_threshold_vm_mV_mean", "rheobase_AP_threshold_vm_mV_valid_count",
+            "rheobase_AP_trough_vm_mV_mean", "rheobase_AP_trough_vm_mV_valid_count",
+            "rheobase_AP_amplitude_mV_mean", "rheobase_AP_amplitude_mV_valid_count",
+            "rheobase_AP_halfwidth_ms_mean", "rheobase_AP_halfwidth_ms_valid_count",
+            "rheobase_AP_detected_ap_count", "rheobase_AP_sweep_count", "rheobase_AP_reason",
+        ]
+        writer = csv.DictWriter(handle, fieldnames=char_columns)
+        writer.writeheader()
+        writer.writerows(char_rows)
     with (folder / "session_summary.csv").open("x", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=["mouse_id", "recording_mode", "raw_cell_id", "session_id",
             "treatment", "dose_mg_kg", "lfp_region", "intrinsic_status", "source_recording_id"])

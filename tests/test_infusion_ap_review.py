@@ -75,11 +75,11 @@ def test_detection_changes_firing_rate_and_preview_together():
     np.testing.assert_array_equal(vm["ap_removal"]["peak_indices"], preview["ap_removal"]["peak_indices"])
     expected = np.mean(preview["cleaned_vm"]["line"]["values"][10000:70000])
     assert vm["windows"]["pre"]["mean"] == pytest.approx(expected)
-    assert np.max(vm["moving"]["spike_count"]) == 1
+    assert np.max(vm["bins"]["spike_count"]) == 1
     row["ap_removal"] = asdict(APRemovalParameters(dvdt_threshold=10000))
     second = analyze_recording(session, row, p)
     unchanged = ap_preview(session, row)
-    assert np.max(second["signals"]["vm"]["moving"]["spike_count"]) == 0
+    assert np.max(second["signals"]["vm"]["bins"]["spike_count"]) == 0
     np.testing.assert_array_equal(unchanged["cleaned_vm"]["line"]["values"], raw)
     np.testing.assert_array_equal(first["signals"]["lfp"]["spectrum"]["psd"], second["signals"]["lfp"]["spectrum"]["psd"])
     np.testing.assert_array_equal(vm["spectrum"]["psd"], second["signals"]["vm"]["spectrum"]["psd"])

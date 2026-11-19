@@ -27,9 +27,9 @@ from .video_storage import (parse_recording_info, RecordingInfo, safe_component,
                             publish_tracking, check_cancel)
 from .video_session import load_session
 from .infusion_intrinsic import (read_recording, recording_ids, membrane_resistance,
-                                 ramp_rheobase)
+                                 ramp_rheobase, characterization, step_level, MSN_TYPES, MSN_LEVELS_PA)
 from .infusion_alignment import (AlignmentParameters, build_aligned_session,
-                                 qc_video_result)
+                                 recompute_aligned_session_pupil, qc_video_result)
 from .infusion_dataset import (new_dataset, prepare_ramps, flatten_sweeps,
                                add_session, save_dataset, load_dataset,
                                prepare_characterization, cell_from_characterization, read_cell_recordings,
@@ -94,14 +94,28 @@ def save_qc_image(widget):
 
 
 class IntrinsicQC(QDialog):
-    """Inspect traces, inclusion decisions, windows, and ramp thresholds."""
-    def __init__(self, sweeps, mode, parent=None, cell_type="MSN", selected_current=-200, decisions=None):
+    """Inspect traces, inclusion decisions, windows, F-I curve, and AP slope thresholds."""
+    def __init__(self, sweeps, mode, parent=None, cell_type="MSN", selected_current=-200,
+                 decisions=None, dvdt_threshold=20., sag_peak_window_s=(0., .1),
+                 sag_steady_window_s=(.4, .5), resistance_parameters=None, ap_trough_window_ms=15.,
+                 membrane_parameters=None):
         super().__init__(parent)
         self.sweeps, self.mode = sweeps, mode
         self.cell_type, self.selected_current = cell_type, selected_current
+        self.default_dvdt = float(dvdt_threshold)
+        self.default_trough_window_ms = float(ap_trough_window_ms)
         self.keys = list(sweeps)
+        self.recording_ids = list(dict.fromkeys(key.split("__", 1)[0] if "__" in key else "recording"
+                                                for key in self.keys)) or ["recording"]
+        self._updating_table = False
+        self._explicit_custom_selection = any(isinstance(d, dict) and d.get("user_selected")
+                                              for d in (decisions or {}).values())
+        self.characterization_result = None
+        self.fi_plot = None
+        self.fi_plots = {}
+        self.recording_checks = {}
         self.setWindowTitle(f"{mode.capitalize()} QC — raw sweeps and inclusion decisions")
-        self.resize(1250, 900)
+        self.resize(1420, 960)
         root = QVBoxLayout(self)
         legend = QLabel("Optopatch: white Vm, cyan recorded optical TTL. Include/reject sweeps below; the next review shows per-file typing."
                         if mode == "optopatch" else
@@ -109,42 +123,216 @@ class IntrinsicQC(QDialog):
                         "Ramp current is sampled at that threshold without subtracting holding current.")
         legend.setWordWrap(True)
         if mode == "resistance":
-            legend.setText("Blue: preceding 500 ms baseline | Orange: injection | Green: 200–500 ms after onset | "
-                           "Magenta: voltage at 1 ms after onset. Membrane resistance = total − series.")
+            legend.setText("Blue: baseline | Orange: injection | Green: total resistance window | "
+                           "Magenta circle/line: series resistance sample | Orange curve/shading: τ fit | Purple: sag trough window | Teal: sag steady-state window | "
+                           "Red circle: detected AP peak | Yellow triangle: AP slope threshold (dV/dt) during injection.\n"
+                           "Checked negative-step sweeps are used to calculate the average resistance. "
+                           "ALL characterization recordings and raw sweep traces (checked and unchecked) are saved in the intermediate HDF5 file.")
         root.addWidget(legend)
         self.summary = QLabel()
         self.summary.setWordWrap(True)
         root.addWidget(self.summary)
+        self.ap_summary = QLabel()
+        self.ap_summary.setWordWrap(True)
+        if mode == "resistance":
+            root.addWidget(self.ap_summary)
+            controls = QHBoxLayout()
+            controls.addWidget(QLabel("Global AP slope threshold (dV/dt, mV/ms):"))
+            self.global_dvdt = QDoubleSpinBox()
+            self.global_dvdt.setRange(.1, 1000.)
+            self.global_dvdt.setDecimals(2)
+            self.global_dvdt.setValue(self.default_dvdt)
+            controls.addWidget(self.global_dvdt)
+            self.apply_dvdt_button = QPushButton("Apply dV/dt to all sweeps")
+            self.apply_dvdt_button.clicked.connect(self.apply_global_dvdt)
+            controls.addWidget(self.apply_dvdt_button)
+            controls.addWidget(QLabel("AP trough window after peak (ms):"))
+            self.trough_window = QDoubleSpinBox()
+            self.trough_window.setRange(.1, 200.)
+            self.trough_window.setDecimals(2)
+            self.trough_window.setSingleStep(1.)
+            self.trough_window.setValue(self.default_trough_window_ms)
+            self.trough_window.setToolTip("AP trough = minimum Vm within this many ms after each AP peak, "
+                                          "never crossing the next AP, injection end, or a data gap.")
+            self.trough_window.valueChanged.connect(self.recalculate)
+            controls.addWidget(self.trough_window)
+            self.select_default_sweeps_button = QPushButton("Check default resistance sweeps")
+            self.select_default_sweeps_button.clicked.connect(self.select_default_resistance_sweeps)
+            controls.addWidget(self.select_default_sweeps_button)
+            self.select_negative_sweeps_button = QPushButton("Check all negative sweeps")
+            self.select_negative_sweeps_button.clicked.connect(self.select_all_negative_sweeps)
+            controls.addWidget(self.select_negative_sweeps_button)
+            self.clear_sweeps_button = QPushButton("Uncheck all sweeps")
+            self.clear_sweeps_button.clicked.connect(lambda: self.set_all_sweeps_checked(False))
+            controls.addWidget(self.clear_sweeps_button)
+            controls.addStretch(1)
+            root.addLayout(controls)
+
+            from .infusion_resistance import parameters_value
+            res_defaults = parameters_value(resistance_parameters)
+            timing_bar = QHBoxLayout()
+            timing_bar.addWidget(QLabel("Resistance timing (s from onset) — Baseline:"))
+            self.res_baseline_s = QDoubleSpinBox()
+            self.res_baseline_s.setRange(.01, 2.)
+            self.res_baseline_s.setDecimals(3)
+            self.res_baseline_s.setSingleStep(.05)
+            self.res_baseline_s.setValue(float(res_defaults.baseline_s))
+            timing_bar.addWidget(self.res_baseline_s)
+            timing_bar.addWidget(QLabel("Series delay:"))
+            self.res_series_delay_s = QDoubleSpinBox()
+            self.res_series_delay_s.setRange(.0001, .1)
+            self.res_series_delay_s.setDecimals(4)
+            self.res_series_delay_s.setSingleStep(.0005)
+            self.res_series_delay_s.setValue(float(res_defaults.series_delay_s))
+            timing_bar.addWidget(self.res_series_delay_s)
+            timing_bar.addWidget(QLabel("Total R window:"))
+            self.res_total_start_s = QDoubleSpinBox()
+            self.res_total_start_s.setRange(.005, 2.)
+            self.res_total_start_s.setDecimals(3)
+            self.res_total_start_s.setSingleStep(.025)
+            self.res_total_start_s.setValue(float(res_defaults.total_start_s))
+            timing_bar.addWidget(self.res_total_start_s)
+            timing_bar.addWidget(QLabel("to"))
+            self.res_total_end_s = QDoubleSpinBox()
+            self.res_total_end_s.setRange(.01, 2.)
+            self.res_total_end_s.setDecimals(3)
+            self.res_total_end_s.setSingleStep(.025)
+            self.res_total_end_s.setValue(float(res_defaults.total_end_s))
+            timing_bar.addWidget(self.res_total_end_s)
+            timing_bar.addWidget(QLabel("| Sag trough window (s):"))
+            self.sag_peak_start = QDoubleSpinBox()
+            self.sag_peak_end = QDoubleSpinBox()
+            self.sag_steady_start = QDoubleSpinBox()
+            self.sag_steady_end = QDoubleSpinBox()
+            for spin, val in ((self.sag_peak_start, sag_peak_window_s[0]),
+                              (self.sag_peak_end, sag_peak_window_s[1]),
+                              (self.sag_steady_start, sag_steady_window_s[0]),
+                              (self.sag_steady_end, sag_steady_window_s[1])):
+                spin.setRange(0., 2.)
+                spin.setDecimals(3)
+                spin.setSingleStep(.01)
+                spin.setValue(float(val))
+            timing_bar.addWidget(self.sag_peak_start)
+            timing_bar.addWidget(QLabel("to"))
+            timing_bar.addWidget(self.sag_peak_end)
+            timing_bar.addWidget(QLabel("Sag steady (s):"))
+            timing_bar.addWidget(self.sag_steady_start)
+            timing_bar.addWidget(QLabel("to"))
+            timing_bar.addWidget(self.sag_steady_end)
+            from .infusion_membrane import parameters_value as membrane_parameters_value
+            mem_defaults = membrane_parameters_value(membrane_parameters)
+            timing_bar.addWidget(QLabel("| Membrane τ fit — Delay:"))
+            self.mem_fit_delay_s = QDoubleSpinBox()
+            self.mem_fit_delay_s.setRange(.0001, .1)
+            self.mem_fit_delay_s.setDecimals(4)
+            self.mem_fit_delay_s.setSingleStep(.0005)
+            self.mem_fit_delay_s.setValue(float(mem_defaults.fit_delay_s))
+            timing_bar.addWidget(self.mem_fit_delay_s)
+            timing_bar.addWidget(QLabel("Max win:"))
+            self.mem_fit_max_s = QDoubleSpinBox()
+            self.mem_fit_max_s.setRange(.005, .5)
+            self.mem_fit_max_s.setDecimals(3)
+            self.mem_fit_max_s.setSingleStep(.01)
+            self.mem_fit_max_s.setValue(float(mem_defaults.fit_max_s))
+            timing_bar.addWidget(self.mem_fit_max_s)
+            timing_bar.addWidget(QLabel("Min R²:"))
+            self.mem_min_r2 = QDoubleSpinBox()
+            self.mem_min_r2.setRange(0., .999)
+            self.mem_min_r2.setDecimals(3)
+            self.mem_min_r2.setSingleStep(.05)
+            self.mem_min_r2.setValue(float(mem_defaults.min_r_squared))
+            timing_bar.addWidget(self.mem_min_r2)
+            timing_bar.addStretch(1)
+            root.addLayout(timing_bar)
+            for spin in (self.res_baseline_s, self.res_series_delay_s, self.res_total_start_s,
+                         self.res_total_end_s, self.sag_peak_start, self.sag_peak_end,
+                         self.sag_steady_start, self.sag_steady_end,
+                         self.mem_fit_delay_s, self.mem_fit_max_s, self.mem_min_r2):
+                spin.valueChanged.connect(self.recalculate)
+
+            rec_ids = list(dict.fromkeys(key.split("__", 1)[0] for key in self.keys if "__" in key))
+            if len(rec_ids) > 1:
+                rec_bar = QHBoxLayout()
+                rec_bar.addWidget(QLabel("Include recordings in resistance average:"))
+                for rec_id in rec_ids:
+                    box = QCheckBox(rec_id)
+                    box.setChecked(True)
+                    box.toggled.connect(partial(self.set_recording_checked, rec_id))
+                    self.recording_checks[rec_id] = box
+                    rec_bar.addWidget(box)
+                rec_bar.addStretch(1)
+                root.addLayout(rec_bar)
         self.table = QTableWidget(len(self.keys), 6)
         self.table.setHorizontalHeaderLabels(["Include", "Sweep", "dV/dt mV/ms", "Current / result", "Status", "QC reason"])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
-        for column, width in enumerate((65, 285, 125, 195, 250)):
+        for column, width in enumerate((65, 285, 125, 235, 250)):
             self.table.setColumnWidth(column, width)
         self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.Stretch)
+        self._updating_table = True
         for row, key in enumerate(self.keys):
             decision = (decisions or {}).get(key, sweeps[key].get("QC_decision", {}))
+            if "accepted" in decision:
+                default_checked = bool(decision["accepted"])
+            elif mode == "resistance":
+                try:
+                    lvl, _ = step_level(sweeps[key])
+                    default_checked = lvl < 0
+                except ValueError:
+                    default_checked = True
+            else:
+                default_checked = True
             check = QTableWidgetItem()
             check.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
-            check.setCheckState(Qt.Checked if decision.get("accepted", True) else Qt.Unchecked)
+            check.setCheckState(Qt.Checked if default_checked else Qt.Unchecked)
             self.table.setItem(row, 0, check)
             name = QTableWidgetItem(key)
             name.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
             self.table.setItem(row, 1, name)
             threshold = QDoubleSpinBox()
             threshold.setRange(.1, 1000)
-            threshold.setValue(float(decision.get("dvdt_threshold_mV_ms", sweeps[key].get("dvdt_threshold_mV_ms", 20))))
-            threshold.setEnabled(mode == "ramp")
+            threshold.setDecimals(2)
+            threshold.setValue(float(decision.get("dvdt_threshold_mV_ms",
+                               sweeps[key].get("dvdt_threshold_mV_ms", self.default_dvdt))))
+            threshold.setEnabled(mode in {"ramp", "resistance"})
+            threshold.valueChanged.connect(self.recalculate)
             self.table.setCellWidget(row, 2, threshold)
             self.table.setItem(row, 5, QTableWidgetItem(decision.get("reason", "")))
+        self._updating_table = False
+        self.table.itemChanged.connect(self._on_table_item_changed)
         root.addWidget(self.table, 2)
         self.vm, self.current = pg.PlotWidget(), pg.PlotWidget()
         current_label = "Optical TTL (V)" if mode == "optopatch" else "Current (pA)"
-        for plot, label in ((self.vm, "Vm (mV)"), (self.current, current_label)):
-            plot.setLabel("left", label)
-            plot.setLabel("bottom", "Sweep time", units="s")
-            plot.setDownsampling(auto=True, mode="peak")
-            plot.setClipToView(True)
-            root.addWidget(plot, 2)
+        if mode == "resistance":
+            plots_row = QHBoxLayout()
+            trace_col = QVBoxLayout()
+            for plot, label in ((self.vm, "Vm (mV)"), (self.current, current_label)):
+                plot.setLabel("left", label)
+                plot.setLabel("bottom", "Sweep time", units="s")
+                plot.setDownsampling(auto=True, mode="peak")
+                plot.setClipToView(True)
+                trace_col.addWidget(plot, 1)
+            plots_row.addLayout(trace_col, 2)
+            fi_col = QVBoxLayout()
+            for rec_id in self.recording_ids:
+                fi_widget = pg.PlotWidget()
+                title = (f"F–I Curve (-200 to +200 pA): {rec_id}"
+                         if len(self.recording_ids) > 1 else "Characterization F–I Curve (-200 to +200 pA)")
+                fi_widget.setTitle(title)
+                fi_widget.setLabel("left", "Firing rate (Hz)")
+                fi_widget.setLabel("bottom", "Step current (pA)")
+                fi_widget.setXRange(-210., 210., padding=0)
+                self.fi_plots[rec_id] = fi_widget
+                fi_col.addWidget(fi_widget, 1)
+            self.fi_plot = next(iter(self.fi_plots.values()))
+            plots_row.addLayout(fi_col, 1)
+            root.addLayout(plots_row, 2)
+        else:
+            for plot, label in ((self.vm, "Vm (mV)"), (self.current, current_label)):
+                plot.setLabel("left", label)
+                plot.setLabel("bottom", "Sweep time", units="s")
+                plot.setDownsampling(auto=True, mode="peak")
+                plot.setClipToView(True)
+                root.addWidget(plot, 2)
         self.current.setXLink(self.vm)
         recalculate = QPushButton("Recalculate using these inclusion decisions / thresholds")
         recalculate.clicked.connect(self.recalculate)
@@ -163,36 +351,214 @@ class IntrinsicQC(QDialog):
         if self.keys:
             self.table.setCurrentCell(0, 1)
 
-    def decisions(self):
-        return {key: dict(accepted=self.table.item(row, 0).checkState() == Qt.Checked,
-                          reason=self.table.item(row, 5).text(),
-                          dvdt_threshold_mV_ms=self.table.cellWidget(row, 2).value())
-                for row, key in enumerate(self.keys)}
+    def sag_windows(self):
+        if not hasattr(self, "sag_peak_start"):
+            return (0., .1), (.4, .5)
+        p0, p1 = float(self.sag_peak_start.value()), float(self.sag_peak_end.value())
+        s0, s1 = float(self.sag_steady_start.value()), float(self.sag_steady_end.value())
+        if p1 <= p0:
+            p1 = p0 + .01
+        if s1 <= s0:
+            s1 = s0 + .01
+        return (p0, p1), (s0, s1)
 
-    def recalculate(self):
+    def trough_window_ms(self):
+        if hasattr(self, "trough_window"):
+            return float(self.trough_window.value())
+        return self.default_trough_window_ms
+
+    def membrane_parameters(self):
+        from .infusion_membrane import MembraneParameters
+        if not hasattr(self, "mem_fit_delay_s"):
+            return MembraneParameters()
+        return MembraneParameters(
+            fit_delay_s=float(self.mem_fit_delay_s.value()),
+            fit_max_s=float(self.mem_fit_max_s.value()),
+            min_r_squared=float(self.mem_min_r2.value()),
+        ).validate()
+
+    def resistance_parameters(self):
+        from .infusion_resistance import ResistanceParameters
+        if not hasattr(self, "res_baseline_s"):
+            return ResistanceParameters()
+        base = max(.01, float(self.res_baseline_s.value()))
+        series = max(.0001, float(self.res_series_delay_s.value()))
+        t_start = max(series + .001, float(self.res_total_start_s.value()))
+        t_end = max(t_start + .005, float(self.res_total_end_s.value()))
+        return ResistanceParameters(baseline_s=base, series_delay_s=series,
+                                    total_start_s=t_start, total_end_s=t_end).validate()
+
+    def _on_table_item_changed(self, item):
+        if self._updating_table or item is None or item.column() not in {0, 5}:
+            return
+        self.recalculate()
+
+    def apply_global_dvdt(self):
+        value = float(self.global_dvdt.value())
+        self.default_dvdt = value
+        self._updating_table = True
+        for row in range(len(self.keys)):
+            spin = self.table.cellWidget(row, 2)
+            if spin is not None:
+                spin.blockSignals(True)
+                spin.setValue(value)
+                spin.blockSignals(False)
+        self._updating_table = False
+        self.recalculate()
+
+    def set_all_sweeps_checked(self, checked):
+        self._updating_table = True
+        state = Qt.Checked if checked else Qt.Unchecked
+        for row in range(len(self.keys)):
+            self.table.item(row, 0).setCheckState(state)
+        for box in self.recording_checks.values():
+            box.blockSignals(True)
+            box.setChecked(bool(checked))
+            box.blockSignals(False)
+        self._updating_table = False
+        self.recalculate()
+
+    def select_all_negative_sweeps(self):
+        self._explicit_custom_selection = True
+        self._updating_table = True
+        for row, key in enumerate(self.keys):
+            try:
+                lvl, _ = step_level(self.sweeps[key])
+                checked = lvl < 0
+            except ValueError:
+                checked = False
+            self.table.item(row, 0).setCheckState(Qt.Checked if checked else Qt.Unchecked)
+        self._updating_table = False
+        self.recalculate()
+
+    def select_default_resistance_sweeps(self):
+        self._explicit_custom_selection = False
+        msn = self.cell_type.strip().lower() in MSN_TYPES
+        self._updating_table = True
+        non_msn_selected_found = False
+        for row, key in enumerate(self.keys):
+            try:
+                lvl, _ = step_level(self.sweeps[key])
+                if msn:
+                    checked = bool(lvl in MSN_LEVELS_PA)
+                else:
+                    checked = bool(lvl == self.selected_current and not non_msn_selected_found)
+                    if checked:
+                        non_msn_selected_found = True
+            except ValueError:
+                checked = False
+            self.table.item(row, 0).setCheckState(Qt.Checked if checked else Qt.Unchecked)
+        self._updating_table = False
+        self.recalculate()
+
+    def set_recording_checked(self, rec_id, checked):
+        prefix = f"{rec_id}__"
+        self._updating_table = True
+        for row, key in enumerate(self.keys):
+            if key.startswith(prefix):
+                if checked:
+                    try:
+                        lvl, _ = step_level(self.sweeps[key])
+                        should_check = lvl < 0
+                    except ValueError:
+                        should_check = True
+                else:
+                    should_check = False
+                self.table.item(row, 0).setCheckState(Qt.Checked if should_check else Qt.Unchecked)
+        self._updating_table = False
+        self.recalculate()
+
+    def decisions(self):
+        custom = self._explicit_custom_selection
+        if self.mode == "resistance" and not custom:
+            msn = self.cell_type.strip().lower() in MSN_TYPES
+            checked_neg = []
+            for row, key in enumerate(self.keys):
+                if self.table.item(row, 0).checkState() == Qt.Checked:
+                    try:
+                        lvl, _ = step_level(self.sweeps[key])
+                        if lvl < 0:
+                            checked_neg.append(lvl)
+                    except ValueError:
+                        pass
+            if msn and any(lvl not in MSN_LEVELS_PA for lvl in checked_neg):
+                custom = True
+            elif not msn and (len(checked_neg) > 1 or any(lvl != self.selected_current for lvl in checked_neg)):
+                custom = True
+        out = {}
+        for row, key in enumerate(self.keys):
+            entry = dict(accepted=self.table.item(row, 0).checkState() == Qt.Checked,
+                         reason=self.table.item(row, 5).text(),
+                         dvdt_threshold_mV_ms=self.table.cellWidget(row, 2).value())
+            if custom:
+                entry["user_selected"] = True
+            out[key] = entry
+        return out
+
+    def recalculate(self, *_):
+        if self._updating_table:
+            return
         decisions = self.decisions()
         if self.mode == "resistance":
+            global_dvdt = float(self.global_dvdt.value()) if hasattr(self, "global_dvdt") else self.default_dvdt
+            peak_win, steady_win = self.sag_windows()
+            res_params = self.resistance_parameters()
+            self.characterization_result = characterization(
+                self.sweeps, self.cell_type, self.selected_current,
+                dvdt_threshold_mV_ms=global_dvdt, decisions=decisions,
+                sag_peak_window_s=peak_win, sag_steady_window_s=steady_win,
+                ap_trough_window_ms=self.trough_window_ms())
             self.calculation = membrane_resistance(self.sweeps, self.cell_type, decisions, self.selected_current)
             from .infusion_resistance import analyze_resistance
             # This flattened QC view is temporary; accepted cells retain real recording IDs.
-            self.resistance_analysis = analyze_resistance({"QC": dict(sweeps=self.sweeps)}, self.cell_type,
-                {"QC__"+key: value for key, value in decisions.items()}, self.selected_current)
+            self.resistance_analysis = analyze_resistance(
+                {"QC": dict(sweeps=self.sweeps)}, self.cell_type,
+                {"QC__"+key: value for key, value in decisions.items()},
+                self.selected_current, parameters=res_params)
             c = self.calculation
             self.results = c["per_sweep_results"]
             level_text = "; ".join(f"{level:g} pA: {value:.2f} MOhm" for level, value in
                                    zip(c["current_levels_pA"], c["resistance_by_level_MOhm"]))
-            method_text = ("MSN: mean of within-level means; available valid levels only. Full 500 ms injection."
-                           if c["method"] == "equal_level_mean_full_500ms" else
-                           "Non-MSN: first accepted selected-step sweep, retaining the previous method.")
-            self.summary.setText(f"Mean {c['mean_MOhm']:.3f} MOhm | {c['valid_level_count']}/{c['expected_level_count']} levels | "
-                                 f"{c['accepted_sweep_count']} included sweeps\n{level_text}\n{method_text}")
             timed = self.resistance_analysis["summary"]
-            self.summary.setText(f"Series (1 ms): {timed['series_MOhm']:.3f} MOhm | "
-                f"Total (200–500 ms): {timed['total_MOhm']:.3f} MOhm | "
-                f"Membrane (total − series): {timed['membrane_MOhm']:.3f} MOhm\n"
-                f"Legacy full-step estimate: {c['mean_MOhm']:.3f} MOhm\n{level_text}")
+            from .infusion_membrane import analyze_membrane
+            mem_params = self.membrane_parameters()
+            self.membrane_analysis = analyze_membrane(
+                {"QC": dict(sweeps=self.sweeps)}, self.cell_type,
+                self.resistance_analysis, parameters=mem_params)
+            mem_s = self.membrane_analysis["summary"]
+            tau_s_txt = f" | τm: {mem_s['tau_ms']:.2f} ms | Cm: {mem_s['capacitance_pF']:.1f} pF ({mem_s['accepted_sweep_count']} sweeps)" if np.isfinite(mem_s.get("tau_ms", np.nan)) else ""
+            self.summary.setText(
+                f"Series ({res_params.series_delay_s*1000:.2f} ms): {timed['series_MOhm']:.3f} MOhm | "
+                f"Total ({res_params.total_start_s*1000:.0f}–{res_params.total_end_s*1000:.0f} ms): {timed['total_MOhm']:.3f} MOhm | "
+                f"Membrane (total − series): {timed['membrane_MOhm']:.3f} MOhm{tau_s_txt}\n"
+                f"Legacy full-step estimate: {c['mean_MOhm']:.3f} MOhm | "
+                f"Included resistance sweeps: {timed['accepted_sweep_count']} ({timed['valid_level_count']}/{timed['expected_level_count']} levels)\n"
+                f"{level_text}")
+            per_rec = self.characterization_result.get("per_recording", {})
+            ap_lines = []
+            for rec_id, rec_data in per_rec.items():
+                ap = rec_data.get("rheobase_AP_properties", {})
+                rec_fi = rec_data.get("F_I_curve", {})
+                rest_val = rec_data.get("resting_Vm", {}).get("value_mV", np.nan)
+                sag_val = rec_data.get("sag", {}).get("value_mV", np.nan)
+                sag_amp = rec_data.get("sag", {}).get("sag_amplitude_mV", np.nan)
+                rec_spikes = sum(r.get("spike_count", 0) for r in rec_fi.values())
+                prefix = f"[{rec_id}] " if len(per_rec) > 1 else ""
+                if ap:
+                    ap_lines.append(
+                        f"{prefix}Resting Vm: {rest_val:.2f} mV | "
+                        f"Sag ({peak_win[0]:.3f}–{peak_win[1]:.3f} s vs {steady_win[0]:.3f}–{steady_win[1]:.3f} s): {sag_val:.2f} mV (|Sag|: {sag_amp:.2f} mV) | "
+                        f"Step rheobase: {ap['current_pA']:g} pA (confirmed at {ap['confirmation_current_pA']:g} pA) | "
+                        f"Detected spikes: {rec_spikes} (rheobase APs: {ap['detected_ap_count']} in {ap['sweep_count']} sweeps)\n"
+                        f"{prefix}Rheobase APs — Threshold: {ap.get('threshold_vm_mV_mean', np.nan):.3g} mV (n={ap.get('threshold_vm_mV_valid_count', 0)}) | "
+                        f"Trough (≤{self.trough_window_ms():g} ms after peak): {ap.get('trough_vm_mV_mean', np.nan):.3g} mV (n={ap.get('trough_vm_mV_valid_count', 0)}) | "
+                        f"Amplitude: {ap['amplitude_mV_mean']:.3g} mV (n={ap['amplitude_mV_valid_count']}) | "
+                        f"1/2 width: {ap['halfwidth_ms_mean']:.3g} ms (n={ap['halfwidth_ms_valid_count']})"
+                        + (f" ({ap['reason']})" if ap.get("reason") else "")
+                    )
+            self.ap_summary.setText("\n".join(ap_lines))
         elif self.mode == "ramp":
-            self.calculation = ramp_rheobase(self.sweeps, decisions)
+            self.calculation = ramp_rheobase(self.sweeps, decisions, trough_window_ms=self.trough_window_ms())
             self.results = self.calculation["sweeps"]
             c = self.calculation
             self.summary.setText(f"Ramp rheobase {c['mean_pA']:.3f} pA | {c['valid_count']}/{c['expected_count']} valid sweeps. "
@@ -201,21 +567,63 @@ class IntrinsicQC(QDialog):
             self.calculation = decisions
             self.results = {key: dict(accepted=d["accepted"], exclusion_reason=d["reason"]) for key, d in decisions.items()}
             self.summary.setText("Optopatch raw Vm and measured optical stimulation; save inclusion decisions without altering traces.")
+        self._updating_table = True
         for row, key in enumerate(self.keys):
             r = self.results[key]
             value = (f"{r.get('current_level_pA', np.nan):g} pA / {r.get('resistance_MOhm', np.nan):.3f} MOhm"
                      if self.mode == "resistance" else f"{r.get('rheobase_pA', np.nan):.3f} pA" if self.mode == "ramp" else "")
+            status_text = "Included" if r["accepted"] else r["exclusion_reason"]
             if self.mode == "resistance":
                 r = self.resistance_analysis["per_sweep_results"]["QC__"+key]
-                value = f"Rs {r['series_MOhm']:.3f}; Rt {r['total_MOhm']:.3f}; Rm {r['membrane_MOhm']:.3f} MOhm"
-            for col, text in ((3, value), (4, "Included" if r["accepted"] else r["exclusion_reason"])):
+                fi = (self.characterization_result or {}).get("F_I_curve", {}).get(key, {})
+                lvl = r.get("current_level_pA", fi.get("current_pA", np.nan))
+                spikes = fi.get("spike_count", 0)
+                rate = fi.get("rate_Hz", 0.)
+                ap_info = ""
+                if spikes:
+                    ap_info = (f" | {spikes} APs ({rate:.1f} Hz; "
+                               f"thr {fi.get('threshold_vm_mV_mean', np.nan):.1f} mV, "
+                               f"tr {fi.get('trough_vm_mV_mean', np.nan):.1f} mV, "
+                               f"amp {fi.get('amplitude_mV_mean', np.nan):.1f} mV, "
+                               f"hw {fi.get('halfwidth_ms_mean', np.nan):.2f} ms)")
+                mem_r = self.membrane_analysis["per_sweep_results"]["QC__"+key]
+                tau_info = f" | τ {mem_r['tau_ms']:.1f} ms; Cm {mem_r['capacitance_pF']:.0f} pF (R²={mem_r['r_squared']:.2f})" if mem_r.get("accepted") else ""
+                if np.isfinite(r.get("membrane_MOhm", np.nan)):
+                    value = f"{lvl:g} pA | Rs {r['series_MOhm']:.2f}; Rt {r['total_MOhm']:.2f}; Rm {r['membrane_MOhm']:.2f} MOhm{tau_info}{ap_info}"
+                elif np.isfinite(lvl):
+                    value = f"{lvl:g} pA{ap_info if spikes else ' | 0 APs (0.0 Hz)'}"
+                else:
+                    value = f"Rs {r['series_MOhm']:.3f}; Rt {r['total_MOhm']:.3f}; Rm {r['membrane_MOhm']:.3f} MOhm"
+                status_text = "Included" if r["accepted"] else r["exclusion_reason"]
+            for col, text in ((3, value), (4, status_text)):
                 item = QTableWidgetItem(text)
                 item.setToolTip(text)
                 item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                 self.table.setItem(row, col, item)
+        self._updating_table = False
         self.draw_sweep()
 
     def draw_sweep(self, *_):
+        if self.mode == "resistance" and self.fi_plots and self.characterization_result is not None:
+            fi_rows = self.characterization_result.get("F_I_curve", {})
+            per_rec = self.characterization_result.get("per_recording", {})
+            for rec_id, plot in self.fi_plots.items():
+                plot.clear()
+                rec_fi = per_rec.get(rec_id, {}).get("F_I_curve", fi_rows)
+                points = [(r.get("current_pA", np.nan), r.get("rate_Hz", np.nan))
+                          for r in rec_fi.values()
+                          if np.isfinite(r.get("current_pA", np.nan)) and -200. <= r.get("current_pA", np.nan) <= 200.
+                          and np.isfinite(r.get("rate_Hz", np.nan))]
+                if points:
+                    points.sort(key=lambda item: item[0])
+                    xs = np.asarray([p[0] for p in points], dtype=float)
+                    ys = np.asarray([p[1] for p in points], dtype=float)
+                    plot.plot(xs, ys, pen=pg.mkPen("#4ea8de", width=1.8),
+                              symbol="o", symbolSize=7, symbolBrush="#ff4d4d", symbolPen="w")
+                rheo = per_rec.get(rec_id, self.characterization_result).get("step_rheobase", {}).get("Rheobase_pA", np.nan)
+                if np.isfinite(rheo) and -200. <= rheo <= 200.:
+                    plot.addItem(pg.InfiniteLine(rheo, pen=pg.mkPen("#80ed99", width=1.5, style=Qt.DashLine)))
+                plot.setXRange(-210., 210., padding=0)
         row = self.table.currentRow()
         if row < 0 or not self.keys:
             return
@@ -225,15 +633,20 @@ class IntrinsicQC(QDialog):
         times = np.arange(len(sweep["vm_mV"])) / fs
         self.vm.clear()
         self.current.clear()
+        if getattr(self.vm.plotItem, "legend", None) is not None:
+            self.vm.plotItem.legend.clear()
+        elif self.mode == "resistance":
+            self.vm.addLegend(offset=(10, 10))
         self.vm.plot(times, sweep["vm_mV"], pen="w")
         current = sweep.get("current_pA", sweep.get("optical_stimulation", {}).get("voltage_V"))
         self.current.plot(times, current, pen="c")
         if "injection_window_s" in sweep:
             start, stop = sweep["injection_window_s"]
+            base_s = float(self.res_baseline_s.value()) if hasattr(self, "res_baseline_s") else .5
             for plot in (self.vm, self.current):
-                plot.addItem(pg.LinearRegionItem([max(0, start-.5), start], movable=False, brush=(40, 120, 255, 40)))
+                plot.addItem(pg.LinearRegionItem([max(0, start - base_s), start], movable=False, brush=(40, 120, 255, 40)))
                 plot.addItem(pg.LinearRegionItem([start, stop], movable=False, brush=(240, 160, 30, 40)))
-            self.vm.setXRange(max(0, start-.55), stop+.2, padding=0)
+            self.vm.setXRange(max(0, start - base_s - .05), stop + .2, padding=0)
         result = self.results[key]
         if self.mode == "resistance":
             result = self.resistance_analysis["per_sweep_results"]["QC__"+key]
@@ -243,7 +656,65 @@ class IntrinsicQC(QDialog):
                         movable=False, brush=(80, 220, 100, 65)))
             if "series_time_s" in result:
                 self.vm.addItem(pg.InfiniteLine(result["series_time_s"], pen=pg.mkPen("m", style=Qt.DashLine)))
-                self.vm.plot([result["series_time_s"]], [result["series_voltage_mV"]], pen=None, symbol="o", symbolBrush="m")
+                self.vm.plot([result["series_time_s"]], [result["series_voltage_mV"]], pen=None, symbol="o",
+                             symbolBrush="m", name="Series R sample (magenta circle)")
+            mem_r = self.membrane_analysis["per_sweep_results"]["QC__"+key]
+            if mem_r.get("accepted") and "fit_sample_indices" in mem_r:
+                self.vm.addItem(pg.LinearRegionItem([mem_r["fit_start_s"], mem_r["fit_end_s"]],
+                                                    movable=False, brush=(255, 160, 40, 45)))
+                n_fit = int(mem_r.get("fit_samples", 0))
+                fs = sweep["sampling_rate_hz"]
+                t_fit = (mem_r["fit_sample_indices"][0] + np.arange(n_fit)) / fs
+                t_rel = np.arange(n_fit) / fs
+                from .infusion_membrane import _exp_decay
+                v_fit = _exp_decay(t_rel, mem_r["fit_v_ss_mV"], mem_r["fit_amplitude_mV"], mem_r["fit_tau_s"])
+                self.vm.plot(t_fit, v_fit, pen=pg.mkPen("#ff9f1c", width=1.8), name=f"τ fit ({mem_r['tau_ms']:.1f} ms)")
+            if "injection_window_s" in sweep:
+                start, stop = sweep["injection_window_s"]
+                peak_win, steady_win = self.sag_windows()
+                try:
+                    lvl, _ = step_level(sweep)
+                except ValueError:
+                    lvl = np.nan
+                if np.isfinite(lvl) and lvl < 0:
+                    self.vm.addItem(pg.LinearRegionItem([start + peak_win[0], min(stop, start + peak_win[1])],
+                                                        movable=False, brush=(180, 90, 255, 55)))
+                    self.vm.addItem(pg.LinearRegionItem([start + steady_win[0], min(stop, start + steady_win[1])],
+                                                        movable=False, brush=(0, 210, 190, 55)))
+                    from .infusion_intrinsic import calculate_sag_and_resting
+                    sag_info = calculate_sag_and_resting(sweep, lvl, self.cell_type, peak_win, steady_win)
+                    if np.isfinite(sag_info.get("trough_time_s", np.nan)):
+                        self.vm.plot([sag_info["trough_time_s"]], [sag_info["trough_vm_mV"]], pen=None,
+                                     symbol="d", symbolSize=9, symbolBrush="#00f5d4", symbolPen="w",
+                                     name="Sag trough (cyan diamond)")
+            fi = (self.characterization_result or {}).get("F_I_curve", {}).get(key, {})
+            p_times = np.asarray(fi.get("peak_times_s", []), dtype=float)
+            p_vms = np.asarray(fi.get("peak_vm_mV", []), dtype=float)
+            t_times = np.asarray(fi.get("threshold_times_s", []), dtype=float)
+            t_vms = np.asarray(fi.get("threshold_vm_mV", []), dtype=float)
+            tr_times = np.asarray(fi.get("trough_times_s", []), dtype=float)
+            tr_vms = np.asarray(fi.get("trough_vm_mV", []), dtype=float)
+            self.vm.plot(p_times if len(p_times) == len(p_vms) else [],
+                         p_vms if len(p_times) == len(p_vms) else [],
+                         pen=None, symbol="o", symbolSize=9,
+                         symbolBrush="#ff4d4d", symbolPen="w", name="AP peak (red circle)")
+            self.vm.plot(t_times if len(t_times) == len(t_vms) else [],
+                         t_vms if len(t_times) == len(t_vms) else [],
+                         pen=None, symbol="t", symbolSize=8,
+                         symbolBrush="#ffd166", symbolPen="k", name="AP threshold dV/dt (yellow triangle)")
+            self.vm.plot(tr_times if len(tr_times) == len(tr_vms) else [],
+                         tr_vms if len(tr_times) == len(tr_vms) else [],
+                         pen=None, symbol="t1", symbolSize=8,
+                         symbolBrush="#52b788", symbolPen="k", name="AP trough (green triangle)")
+            if len(t_times) and len(t_times) == len(t_vms):
+                self.vm.addItem(pg.InfiniteLine(float(t_times[0]), pen=pg.mkPen("r", style=Qt.DashLine)))
+            rec_id = key.split("__", 1)[0] if "__" in key else self.recording_ids[0]
+            target_plot = self.fi_plots.get(rec_id, self.fi_plot)
+            if (target_plot is not None and np.isfinite(fi.get("current_pA", np.nan))
+                    and -200. <= fi.get("current_pA", np.nan) <= 200.
+                    and np.isfinite(fi.get("rate_Hz", np.nan))):
+                target_plot.plot([fi["current_pA"]], [fi["rate_Hz"]], pen=None,
+                                 symbol="o", symbolSize=12, symbolBrush="#ffd166", symbolPen="w")
         threshold = result.get("threshold_sample", -1)
         if threshold >= 0:
             for plot, values in ((self.vm, sweep["vm_mV"]), (self.current, current)):
@@ -514,6 +985,7 @@ class InfusionQC(VideoQC):
         self.playback_path = video_path
         self.saved_file_review = not allow_accept and not read_only
         self.saving_revision = False
+        self.pupil_settings_modified = False
         super().__init__(qc_video_result(session, video_path), parent, embedded=embedded)
         self.setWindowTitle("Infusion QC — " + ("LFP only, no patch — " if "vm" not in self.ephys_fields else "") + "all panels on WaveSurfer time (s)")
         self.ephys_row = QSplitter(Qt.Horizontal)
@@ -595,8 +1067,15 @@ class InfusionQC(VideoQC):
             'gaps are not analyzed. Cyan band: selection only. Grey line (optional): excluded raw data.')
         if not allow_accept:
             self.refine_button.setEnabled(False)
+            self.mark_frame_button.hide()
+            self.clear_marked_button.hide()
         if read_only:
             self.refine_button.hide()
+            self.mark_frame_button.hide()
+            self.clear_marked_button.hide()
+            self.pupil_p_spin.setEnabled(False)
+            self.geometry_fix_check.setEnabled(False)
+            self.axis_ratio_spin.setEnabled(False)
             self.edit_exclusions_button.hide()
             self.trim_editor.hide()
             image_button.hide()
@@ -608,8 +1087,36 @@ class InfusionQC(VideoQC):
         self.plots["pupil"].setXRange(self.times[0], self.times[-1], padding=.01)
         self.refresh_exclusions()
 
+    def apply_pupil_settings(self, settings=None):
+        settings = dict(settings or self.current_pupil_settings())
+        for widget, key in (
+            (self.pupil_p_spin, "pupil_close_p"),
+            (self.geometry_fix_check, "pupil_geometry_fix"),
+            (self.axis_ratio_spin, "pupil_axis_ratio_thresh"),
+        ):
+            if key in settings:
+                widget.blockSignals(True)
+                if isinstance(widget, QCheckBox):
+                    widget.setChecked(bool(settings[key]))
+                else:
+                    widget.setValue(float(settings[key]))
+                widget.blockSignals(False)
+        self.axis_ratio_spin.setEnabled(self.geometry_fix_check.isChecked())
+        recompute_aligned_session_pupil(self.aligned_session, settings)
+        self.pupil_settings_modified = True
+        self.refresh_exclusions()
+        self._refresh_closed_spans()
+        self.update_closure()
+        if self.frame >= 0:
+            self.seek(self.frame, force=True)
+        self.pupil_settings_changed.emit(dict(self.aligned_session["video"]["cam0"].get("pupil_settings", {})))
+
     def has_unsaved_exclusions(self):
-        return "qc_exclusion_draft" in self.aligned_session or self.trim_editor.changed_since_save
+        return (
+            "qc_exclusion_draft" in self.aligned_session
+            or self.trim_editor.changed_since_save
+            or getattr(self, "pupil_settings_modified", False)
+        )
 
     def update_exclusion_summary(self):
         session = self.aligned_session
@@ -621,6 +1128,7 @@ class InfusionQC(VideoQC):
 
     def refresh_exclusions(self):
         self.result = qc_video_result(self.aligned_session, self.playback_path)
+        self._refresh_closed_spans()
         self.draw_traces()
         ws = self.aligned_session["wavesurfer"]
         times = np.arange(len(ws["lfp_uV"])) / ws["sampling_rate_hz"]
@@ -743,8 +1251,8 @@ class InfusionQC(VideoQC):
             self.update_analysis_connections(("pupil", "whisker", "face", "piezo"))
             self.draw_exclusion_overlays()
 
-    def seek(self, frame):
-        super().seek(frame)
+    def seek(self, frame, force=False):
+        super().seek(frame, force=force)
         if self.frame >= 0:
             self.cursor_time_s = float(self.times[self.frame])
         self.readout.setText(self.readout.text().replace("Session ", "WaveSurfer "))
@@ -985,6 +1493,7 @@ class TrackingBridge(VideoWindow):
                 self.release_qc_cache()
             raise
         qc.refine_requested.connect(self.refine_tracking)
+        qc.pupil_settings_changed.connect(self._on_qc_pupil_settings_changed)
         qc.review_closed.connect(lambda: self.qc_closed.emit(session))
         if allow_accept:
             qc.accepted.connect(lambda: self.session_accepted.emit(session))
@@ -1371,7 +1880,9 @@ class InfusionWindow(QWidget):
                 if raw not in self.roster:
                     self.roster[raw] = dict(characterization_files=files, characterization_status="pending",
                                            optopatch_status="pending", settings=dict(cell_type="MSN",
-                                               whole_cell=self.whole_region.text().strip(), peak_height_mV=-15., selected_current_pA=-200.))
+                                               whole_cell=self.whole_region.text().strip(),
+                                               dvdt_threshold_mV_ms=20., ap_trough_window_ms=15., selected_current_pA=-200.,
+                                               sag_peak_window_s=[0., .1], sag_steady_window_s=[.4, .5]))
                 self.roster[raw]["window_s"] = window
             self.roster = dict(sorted(self.roster.items(), key=lambda pair: int(pair[0])))
             self.dataset["metadata"]["cell_reviews"] = self.roster
@@ -1414,8 +1925,15 @@ class InfusionWindow(QWidget):
             draft["overview_accepted"] = True
         settings = review["settings"]
         if "cell" not in draft:
-            self.work(lambda log, cancel: cell_from_characterization(raw, recordings, settings["cell_type"],
-                      dict(whole_cell=settings["whole_cell"], lfp=None), settings["selected_current_pA"], settings["peak_height_mV"]),
+            self.work(lambda log, cancel: cell_from_characterization(
+                      raw, recordings, settings["cell_type"],
+                      dict(whole_cell=settings["whole_cell"], lfp=None), settings["selected_current_pA"],
+                      settings.get("peak_height_mV"), settings.get("dvdt_threshold_mV_ms", 20.),
+                      sag_peak_window_s=settings.get("sag_peak_window_s", (0., .1)),
+                      sag_steady_window_s=settings.get("sag_steady_window_s", (.4, .5)),
+                      resistance_parameters=settings.get("resistance_parameters"),
+                      ap_trough_window_ms=settings.get("ap_trough_window_ms", 15.),
+                      membrane_parameters=settings.get("membrane_parameters")),
                       partial(self.review_resistance, raw))
         else:
             self.review_resistance(raw, draft["cell"])
@@ -1424,28 +1942,48 @@ class InfusionWindow(QWidget):
         draft = self.cell_drafts[raw]
         draft["cell"] = cell
         meta = cell["metadata"]
+        settings = self.roster[raw].get("settings", {})
         dialog = IntrinsicQC(flatten_sweeps(cell["characterization"]["recordings"]), "resistance", self,
-                             meta["cell_type"], meta["selected_current_pA"], draft.get("resistance_decisions"))
-        dialog.setWindowTitle(f"Raw cell {raw}: per-sweep resistance QC")
-        ap = cell["intrinsic_properties"]["characterization"].get("rheobase_AP_properties", {})
-        if ap:
-            label = QLabel(
-                f"Step rheobase: {ap['current_pA']:g} pA (confirmed at {ap['confirmation_current_pA']:g} pA) | "
-                f"All APs at rheobase: {ap['detected_ap_count']} in {ap['sweep_count']} sweeps\n"
-                f"Mean amplitude: {ap['amplitude_mV_mean']:.3g} mV (n={ap['amplitude_mV_valid_count']}) | "
-                f"Mean half-width: {ap['halfwidth_ms_mean']:.3g} ms (n={ap['halfwidth_ms_valid_count']})\n"
-                + ap['reason'])
-            label.setWordWrap(True)
-            dialog.layout().insertWidget(1, label)
+                             meta["cell_type"], meta["selected_current_pA"], draft.get("resistance_decisions"),
+                             dvdt_threshold=meta.get("dvdt_threshold_mV_ms", 20.),
+                             sag_peak_window_s=meta.get("sag_peak_window_s", settings.get("sag_peak_window_s", (0., .1))),
+                             sag_steady_window_s=meta.get("sag_steady_window_s", settings.get("sag_steady_window_s", (.4, .5))),
+                             resistance_parameters=meta.get("resistance_parameters", settings.get("resistance_parameters")),
+                             ap_trough_window_ms=meta.get("ap_trough_window_ms", settings.get("ap_trough_window_ms", 15.)),
+                             membrane_parameters=meta.get("membrane_parameters", settings.get("membrane_parameters")))
+        dialog.setWindowTitle(f"Raw cell {raw}: characterization & per-sweep resistance QC")
         accepted = self.run_review(dialog)
         draft["resistance_decisions"] = dialog.decisions()
         if not accepted:
             self.finish_item("paused", advance=False)
             return
+        if dialog.characterization_result is not None:
+            cell["intrinsic_properties"]["characterization"] = dialog.characterization_result
         cell["intrinsic_properties"]["membrane_resistance"] = dialog.calculation
         from .infusion_resistance import analyze_resistance
+        res_params = dialog.resistance_parameters()
         cell["intrinsic_properties"]["resistance_analysis"] = analyze_resistance(
-            cell["characterization"]["recordings"], meta["cell_type"], draft["resistance_decisions"], meta["selected_current_pA"])
+            cell["characterization"]["recordings"], meta["cell_type"],
+            draft["resistance_decisions"], meta["selected_current_pA"], parameters=res_params)
+        if hasattr(dialog, "global_dvdt"):
+            meta["dvdt_threshold_mV_ms"] = float(dialog.global_dvdt.value())
+            self.roster[raw]["settings"]["dvdt_threshold_mV_ms"] = float(dialog.global_dvdt.value())
+        peak_win, steady_win = dialog.sag_windows()
+        meta["ap_trough_window_ms"] = dialog.trough_window_ms()
+        self.roster[raw]["settings"]["ap_trough_window_ms"] = dialog.trough_window_ms()
+        meta["sag_peak_window_s"] = list(peak_win)
+        meta["sag_steady_window_s"] = list(steady_win)
+        meta["resistance_parameters"] = asdict(res_params)
+        from .infusion_membrane import analyze_membrane
+        mem_params = dialog.membrane_parameters()
+        cell["intrinsic_properties"]["membrane_analysis"] = analyze_membrane(
+            cell["characterization"]["recordings"], meta["cell_type"],
+            cell["intrinsic_properties"]["resistance_analysis"], parameters=mem_params)
+        meta["membrane_parameters"] = asdict(mem_params)
+        self.roster[raw]["settings"]["membrane_parameters"] = asdict(mem_params)
+        self.roster[raw]["settings"]["sag_peak_window_s"] = list(peak_win)
+        self.roster[raw]["settings"]["sag_steady_window_s"] = list(steady_win)
+        self.roster[raw]["settings"]["resistance_parameters"] = asdict(res_params)
         meta["QC_decisions"] = dict(accepted=True, characterization_overview=deepcopy(self.roster[raw]["settings"]),
                                     resistance=draft["resistance_decisions"])
         self.dataset["cells"][raw] = cell
@@ -1877,6 +2415,7 @@ class InfusionWindow(QWidget):
             remember_exclusions(pending)
             pending.pop("aligned_session", None)
             self.bridge.set_busy(False)
+            pupil_cfg = self.bridge.current_pupil_settings()
             def work(log, cancel):
                 log("Fitting DO3 session clock and camera hardware spacing to WaveSurfer...")
                 check_cancel(cancel)
@@ -1887,7 +2426,7 @@ class InfusionWindow(QWidget):
                 if metadata["recording_mode"] == "lfp_only":
                     metadata["intrinsic_status"] = "not_applicable_no_patch"
                 session = build_aligned_session(video, tracking, pending["wavesurfer"], do3, metadata,
-                                                pending["parameters"], tracking_metadata)
+                                                pending["parameters"], tracking_metadata, pupil_settings=pupil_cfg)
                 return restore_exclusions(session, pending)
             # VideoWindow emits its result before releasing its worker.
             def after_tracking():

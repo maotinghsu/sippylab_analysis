@@ -58,7 +58,7 @@ from PyQt5.QtWidgets import (
     QComboBox, QFileDialog, QInputDialog, QMessageBox, QGroupBox, QScrollArea,
     QSizePolicy, QDialog, QDialogButtonBox, QDockWidget,
 )
-from PyQt5.QtCore import Qt, QByteArray, QTimer, QEventLoop
+from PyQt5.QtCore import Qt, QByteArray, QTimer, QEventLoop, QCoreApplication, QEvent
 from PyQt5.QtGui import QFont
 
 try:                                   # embedded preview plots (optional)
@@ -2966,10 +2966,54 @@ class MainWindow(QMainWindow):
             pass
         close_all_qt_figures()           # close the Qt preview windows too
         app = QApplication.instance()
-        if app is not None:
+        if app is not None and not getattr(self, "_return_to_launcher", False):
             app.closeAllWindows()
             QApplication.quit()          # unpatched here (guard only wraps exec)
         super().closeEvent(event)
+
+
+def create_mode_window(mode):
+    if mode == "infusion_group":
+        from sippylab_analysis.infusion_group_gui import InfusionGroupWindow
+        return InfusionGroupWindow()
+    if mode == "infusion":
+        from sippylab_analysis.infusion_gui import InfusionWindow
+        return InfusionWindow()
+    from sippylab_analysis.video_gui import VideoWindow
+    return VideoWindow() if mode == "video" else MainWindow()
+
+
+def run_mode_loop(app, fixed_mode=None, dialog_factory=None, window_factory=create_mode_window):
+    """Run one explicit CLI mode, or return to ModeDialog on window exit."""
+    if dialog_factory is None:
+        from sippylab_analysis.video_gui import ModeDialog
+        dialog_factory = ModeDialog
+    if fixed_mode is not None:
+        win = window_factory(fixed_mode)
+        win.setAttribute(Qt.WA_DeleteOnClose, True)
+        win.show()
+        return app.exec_()
+    previous_quit = app.quitOnLastWindowClosed()
+    app.setQuitOnLastWindowClosed(False)
+    try:
+        while True:
+            chooser = dialog_factory()
+            if chooser.exec_() != QDialog.Accepted:
+                return 0
+            win = window_factory(chooser.mode)
+            win._return_to_launcher = True
+            win.setAttribute(Qt.WA_DeleteOnClose, True)
+            loop = QEventLoop()
+            win.destroyed.connect(loop.quit)
+            win.show()
+            loop.exec_()
+            close_all_qt_figures()
+            for stray in list(app.topLevelWidgets()):
+                if stray.isVisible():
+                    stray.close()
+            QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    finally:
+        app.setQuitOnLastWindowClosed(previous_quit)
 
 
 def main():
@@ -2998,24 +3042,9 @@ def main():
     app.setQuitOnLastWindowClosed(True)
     # NOTE: no plt.ion() — the Agg backend is non-interactive on purpose, so
     # matplotlib never opens its own figure windows; previews are Qt-only.
-    from sippylab_analysis.video_gui import ModeDialog, VideoWindow
     mode = ("video" if args.videos_only else "wavesurfer" if args.wavesurfer else "infusion" if args.infusion_wavesurfer
             else "infusion_group" if args.infusion_group else None)
-    if mode is None:
-        chooser = ModeDialog()
-        if chooser.exec_() != QDialog.Accepted:
-            return
-        mode = chooser.mode
-    if mode == "infusion_group":
-        from sippylab_analysis.infusion_group_gui import InfusionGroupWindow
-        win = InfusionGroupWindow()
-    elif mode == "infusion":
-        from sippylab_analysis.infusion_gui import InfusionWindow
-        win = InfusionWindow()
-    else:
-        win = VideoWindow() if mode == "video" else MainWindow()
-    win.show()
-    rc = app.exec_()
+    rc = run_mode_loop(app, fixed_mode=mode)
     # Hard-exit so any lingering Qt/matplotlib state or non-daemon helper can't
     # keep python.exe alive after the window is closed.
     sys.exit(rc)

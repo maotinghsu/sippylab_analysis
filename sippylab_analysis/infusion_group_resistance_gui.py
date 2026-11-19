@@ -8,16 +8,17 @@ from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QLa
     QDoubleSpinBox, QTableWidget, QTableWidgetItem, QHeaderView, QComboBox, QFileDialog)
 
 from .infusion_resistance import ResistanceParameters, METRICS
+from .infusion_membrane import MembraneParameters, METRICS as MEMBRANE_METRICS
 from .infusion_group_resistance import (discover_resistance_rows, analyze_resistance_rows, validate_rows,
     group_label, compare_resistance_groups, resistance_figure, sweep_figure, validate_result_sources,
-    save_resistance_intermediates, recording_identity)
+    save_resistance_intermediates, recording_identity, GROUP_METRICS, METRIC_LABELS)
 
 
 class ResistancePanel(QWidget):
     def __init__(self, host):
         super().__init__(host)
         self.host, self.catalog, self.rows, self.result = host, [], [], None
-        self.generation, self._loading = 0, False
+        self.generation, self._loading, self._timing_edited = 0, False, False
         root = QVBoxLayout(self)
         note = QLabel("Select characterization recordings and assign their condition and period. "
             "Times below are measured from current injection onset. Missing results are calculated from saved traces; "
@@ -29,6 +30,7 @@ class ResistancePanel(QWidget):
         load.clicked.connect(self.load)
         root.addWidget(load)
         self.timing = {}
+        self.membrane_timing = {}
         form = QFormLayout()
         try:
             saved = json.loads(host.settings.store.value("resistance_parameters_v1", "{}"))
@@ -41,9 +43,31 @@ class ResistancePanel(QWidget):
             spin.setDecimals(3)
             spin.setRange(.001, 100000.)
             spin.setValue(defaults[key]*1000)
-            spin.valueChanged.connect(self.invalidate)
+            spin.valueChanged.connect(self._timing_spin_changed)
             self.timing[key] = spin
             form.addRow(label, spin)
+        try:
+            saved_mem = json.loads(host.settings.store.value("membrane_parameters_v1", "{}"))
+            mem_defaults = asdict(MembraneParameters(**saved_mem).validate())
+        except (TypeError, ValueError):
+            mem_defaults = asdict(MembraneParameters())
+        for key, label in (("fit_delay_s", "Membrane τ fit delay from onset (ms)"),
+                           ("fit_max_s", "Membrane τ fit max window from onset (ms)")):
+            spin = QDoubleSpinBox()
+            spin.setDecimals(3)
+            spin.setRange(.001, 100000.)
+            spin.setValue(mem_defaults[key]*1000)
+            spin.valueChanged.connect(self._timing_spin_changed)
+            self.membrane_timing[key] = spin
+            form.addRow(label, spin)
+        r2_spin = QDoubleSpinBox()
+        r2_spin.setDecimals(3)
+        r2_spin.setRange(0., .999)
+        r2_spin.setSingleStep(.05)
+        r2_spin.setValue(float(mem_defaults.get("min_r_squared", .9)))
+        r2_spin.valueChanged.connect(self._timing_spin_changed)
+        self.membrane_timing["min_r_squared"] = r2_spin
+        form.addRow("Membrane τ minimum R²", r2_spin)
         root.addLayout(form)
         self.table = QTableWidget(0, 8)
         self.table.setHorizontalHeaderLabels(["Include", "Mouse / cell / recording / revision", "Date", "Treatment", "Dose (mg/kg)", "Period", "Cell type", "Region"])
@@ -71,8 +95,8 @@ class ResistancePanel(QWidget):
             root.addLayout(line)
             combo.currentIndexChanged.connect(lambda *args, k=kind: host.clear_preview("resistance_"+k))
         self.first, self.second, self.metric, self.test = QComboBox(), QComboBox(), QComboBox(), QComboBox()
-        for metric in METRICS:
-            self.metric.addItem(metric.replace("_MOhm", " resistance"), metric)
+        for metric in GROUP_METRICS:
+            self.metric.addItem(METRIC_LABELS.get(metric, metric), metric)
         self.test.addItem("Independent groups", False)
         self.test.addItem("Paired cells / periods", True)
         compare = QFormLayout()
@@ -104,11 +128,23 @@ class ResistancePanel(QWidget):
     def parameters(self):
         return ResistanceParameters(**{k: spin.value()/1000 for k, spin in self.timing.items()}).validate()
 
+    def membrane_parameters(self):
+        return MembraneParameters(
+            fit_delay_s=self.membrane_timing["fit_delay_s"].value()/1000.,
+            fit_max_s=self.membrane_timing["fit_max_s"].value()/1000.,
+            min_r_squared=self.membrane_timing["min_r_squared"].value(),
+        ).validate()
+
     def set_catalog(self, catalog):
         self.catalog = deepcopy(catalog)
         self.rows = []
         with QSignalBlocker(self.table):
             self.table.setRowCount(0)
+        self.invalidate()
+
+    def _timing_spin_changed(self, *_):
+        if not self._loading:
+            self._timing_edited = True
         self.invalidate()
 
     def invalidate(self, *_):
@@ -139,6 +175,31 @@ class ResistancePanel(QWidget):
         self.invalidate()
         self.rows = rows
         self._loading = True
+        if not self._timing_edited and rows:
+            if not self.host.settings.store.contains("resistance_parameters_v1"):
+                for r in rows:
+                    saved_res = r.get("saved_resistance_parameters")
+                    if isinstance(saved_res, dict) and saved_res:
+                        try:
+                            rp = ResistanceParameters(**saved_res).validate()
+                            for k in self.timing:
+                                with QSignalBlocker(self.timing[k]):
+                                    self.timing[k].setValue(getattr(rp, k) * 1000.)
+                            break
+                        except (TypeError, ValueError):
+                            pass
+            if not self.host.settings.store.contains("membrane_parameters_v1"):
+                for r in rows:
+                    saved_mem = r.get("saved_membrane_parameters")
+                    if isinstance(saved_mem, dict) and saved_mem:
+                        try:
+                            mp = MembraneParameters(**saved_mem).validate()
+                            for k, spin in self.membrane_timing.items():
+                                with QSignalBlocker(spin):
+                                    spin.setValue(getattr(mp, k) * 1000. if k.endswith("_s") else getattr(mp, k))
+                            break
+                        except (TypeError, ValueError):
+                            pass
         self.table.setRowCount(len(rows))
         for i, row in enumerate(rows):
             old = previous.get(recording_identity(row), {})
@@ -172,14 +233,15 @@ class ResistancePanel(QWidget):
         if self.host.worker is not None:
             return
         try:
-            parameters, rows = self.parameters(), self.selected_rows()
+            parameters, membrane_params, rows = self.parameters(), self.membrane_parameters(), self.selected_rows()
             validate_rows(rows)
             exclusions = self.host._group_exclusions
             self.invalidate()
             generation = self.generation
             self.host.settings.store.setValue("resistance_parameters_v1", json.dumps(asdict(parameters)))
+            self.host.settings.store.setValue("membrane_parameters_v1", json.dumps(asdict(membrane_params)))
             self.host.task(lambda log, cancel: analyze_resistance_rows(rows, parameters, force, exclusions, log,
-                lambda: cancel() or generation != self.generation),
+                lambda: cancel() or generation != self.generation, membrane_parameters=membrane_params),
                 lambda result: self.ready(result) if generation == self.generation else None)
         except (ValueError, OSError) as error:
             self.status.setText(str(error))
@@ -251,7 +313,8 @@ class ResistancePanel(QWidget):
                     return
                 row = self.result["records"][index]["metadata"]
                 cached = next(c for c in self.result["cell_analyses"] if (c["metadata"]["path"], c["metadata"]["raw_cell_id"]) == (row["path"], row["raw_cell_id"]))
-                self.host.task(lambda log, cancel: sweep_figure(row, key, cached["analysis"], cancel), lambda fig: self.display_figure(fig, kind))
+                mem_analysis = cached.get("membrane_analysis")
+                self.host.task(lambda log, cancel: sweep_figure(row, key, cached["analysis"], cancel, membrane_analysis=mem_analysis), lambda fig: self.display_figure(fig, kind))
                 return
             selector = {"group": self.group, "individual": self.record, "comparison": self.comparisons}[kind]
             index = selector.currentData()

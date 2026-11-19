@@ -14,7 +14,7 @@ from sippylab_analysis.infusion_dataset import _read_node
 from sippylab_analysis.infusion_group import (
     GroupParameters, analyze_recording, build_groups, attach_followup_groups)
 from sippylab_analysis.infusion_group_gui import InfusionGroupWindow
-from sippylab_analysis.infusion_group_membership import GroupExclusions, cell_identity
+from sippylab_analysis.infusion_group_membership import GroupExclusions, cell_identity, lfp_identity
 from sippylab_analysis.infusion_group_movement import (
     MovementGroupParameters, build_movement_groups, build_movement_bin_groups,
     attach_followup_movement_groups)
@@ -219,7 +219,7 @@ def test_movement_ds_followups_respect_excluded_units(movement_template):
         later["linked_followup"] = True
         later["metadata"]["baseline_reference"] = dict(role="followup", session_id=source["metadata"]["session_id"])
         for info in later["movement"]["types"].values():
-            info["periods"]["followup"] = info["periods"]["post"]
+            info["periods"]["followup"] = info["periods"]["early"]
         records.append(later)
     ex = GroupExclusions(excluded_cells=[cell_identity(excluded["metadata"])])
     groups = build_movement_groups(records[:2], MovementGroupParameters(1), ex)
@@ -323,5 +323,81 @@ def test_gui_movement_threshold_rebuild_uses_exclusions(app, movement_template, 
         window.apply_movement_group_minimum()
         ds = find_group(result["movement_groups"], movement_type="whisker")
         assert {u["mouse_id"] for u in ds["units"]} == {"M2"}
+    finally:
+        dispose(window)
+
+
+def test_lfp_exclusions_separate_by_mouse_and_treatment_preserve_vm_and_other_treatments(
+        app, template, movement_template, tmp_path):
+    m1_sal = recording(template, mouse="M1", cell="1", region="DLS", ordinal=1)
+    m1_sal["metadata"].update(treatment="Saline", dose_mg_kg="0", lfp_region="RSC")
+    m1_coc = recording(template, mouse="M1", cell="2", region="DLS", ordinal=2)
+    m1_coc["metadata"].update(treatment="Cocaine", dose_mg_kg="10", lfp_region="RSC")
+    m2_sal = recording(template, mouse="M2", cell="3", region="DLS", ordinal=1)
+    m2_sal["metadata"].update(treatment="Saline", dose_mg_kg="0", lfp_region="RSC")
+
+    records = [m1_sal, m1_coc, m2_sal]
+    exclusions = GroupExclusions(excluded_lfp=[lfp_identity(m1_sal["metadata"])])
+    assert exclusions.excluded_lfp == (("M1", "Saline"),)
+    assert exclusions.reason(m1_sal["metadata"], "lfp") == "LFP excluded from LFP groups"
+    assert exclusions.reason(m1_sal["metadata"], "vm") == ""
+    assert exclusions.reason(m1_coc["metadata"], "lfp") == ""
+
+    groups = build_groups(records, exclusions)
+    sal_lfp = find_group(groups, signal="lfp", region="RSC", treatment="Saline")
+    coc_lfp = find_group(groups, signal="lfp", region="RSC", treatment="Cocaine")
+    sal_vm = find_group(groups, signal="vm", region="DLS", treatment="Saline")
+    assert [u["mouse_id"] for u in sal_lfp["units"]] == ["M2"]
+    assert [u["mouse_id"] for u in coc_lfp["units"]] == ["M1"]
+    assert sorted(u["mouse_id"] for u in sal_vm["units"]) == ["M1", "M2"]
+
+    # Movement groups also exclude M1 Saline LFP while keeping M1 Cocaine LFP and M1 Saline Vm/rate
+    mv_sal = recording(movement_template, mouse="M1", cell="1", region="DLS", ordinal=1)
+    mv_sal["metadata"].update(treatment="Saline", dose_mg_kg="0", lfp_region="RSC")
+    mv_coc = recording(movement_template, mouse="M1", cell="2", region="DLS", ordinal=2)
+    mv_coc["metadata"].update(treatment="Cocaine", dose_mg_kg="10", lfp_region="RSC")
+    mv_groups = build_movement_groups([mv_sal, mv_coc], MovementGroupParameters(1), exclusions)
+    assert not any(g["signal"] == "lfp" and g["treatment"] == "Saline" for g in mv_groups)
+    assert any(g["signal"] == "lfp" and g["treatment"] == "Cocaine" for g in mv_groups)
+    assert any(g["signal"] == "vm" and g["treatment"] == "Saline" for g in mv_groups)
+    assert any(g["signal"] == "rate" and g["treatment"] == "Saline" for g in mv_groups)
+
+    # Exports & JSON/HDF5 round-trip
+    result = dict(
+        records=records,
+        selection=[r["metadata"] for r in records],
+        parameters=asdict(GroupParameters()),
+        skipped=[],
+        groups=groups,
+        group_exclusions=asdict(exclusions),
+    )
+    folder = save_group_results(result, tmp_path, save_figures=False)
+    loaded_json = json.loads((folder / "group_exclusions.json").read_text())
+    assert loaded_json["excluded_lfp"] == [["M1", "Saline"]]
+    assert GroupExclusions.from_value(loaded_json) == exclusions
+    audit = pd.read_csv(folder / "group_exclusions.csv")
+    assert list(audit["signal"]) == ["lfp"] and list(audit["treatment"]) == ["Saline"]
+
+    # GUI checklist separated by mouse / treatment, persists across reload, updates table & clears
+    window = InfusionGroupWindow()
+    try:
+        rows = [dict(r["metadata"], include_ramp=False, include_movement=False, version_conflict=False,
+                     ramp_pre="not_recorded", ramp_post="not_recorded") for r in records]
+        window.catalog_ready(deepcopy(rows))
+        items = [window.excluded_lfp.item(i).data(Qt.UserRole) for i in range(window.excluded_lfp.count())]
+        assert items == [("M1", "Cocaine"), ("M1", "Saline"), ("M2", "Saline")]
+        sal_idx = items.index(("M1", "Saline"))
+        window.excluded_lfp.item(sal_idx).setCheckState(Qt.Checked)
+        assert window._group_exclusions.excluded_lfp == (("M1", "Saline"),)
+        assert window.table.item(0, 15).text() == "LFP groups: mouse / treatment"
+        assert window.table.item(1, 15).text() == "Included"
+        assert "1 LFP" in window.exclusion_summary.text()
+
+        # Reloading retains checked LFP exclusion
+        window.catalog_ready(deepcopy(rows))
+        assert window._group_exclusions.excluded_lfp == (("M1", "Saline"),)
+        window.clear_group_exclusions()
+        assert window._group_exclusions.excluded_lfp == ()
+        assert window.table.item(0, 15).text() == "Included"
     finally:
         dispose(window)

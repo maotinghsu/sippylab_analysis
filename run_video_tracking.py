@@ -80,7 +80,9 @@ def track_video(request):
         raise ValueError(f"Expected one raw tracking file; found {len(raw)}.")
     cleaned = output / "cleaned.h5"
     shutil.copy2(filtered[0], cleaned)
-    clean_dlc_tracking(str(cleaned), bounds=request["bounds"])
+    pupil_close_p = float(request.get("pupil_close_p", config.PUPIL_CLOSE_P))
+    clean_dlc_tracking(str(cleaned), bounds=request["bounds"],
+                       pupil_close_p=pupil_close_p, mask_low_p_coords=False)
     data = pd.read_hdf(cleaned)
     expected_n = request["frames"]
     if len(data) != expected_n or not np.array_equal(data.index, np.arange(expected_n)):
@@ -103,9 +105,11 @@ def track_video(request):
                     snapshotindex=project.get("snapshotindex"),
                     deeplabcut_version=deeplabcut.__version__, bounds=request["bounds"],
                     cleanup=dict(p_cutoff=config.P_CUTOFF, jump_threshold=config.JUMP_THRESHOLD,
-                                 pupil_close_p=config.PUPIL_CLOSE_P,
+                                 pupil_close_p=pupil_close_p,
                                  pupil_min_open=config.PUPIL_MIN_OPEN_POINTS,
-                                 pupil_close_min_frames=config.PUPIL_CLOSE_MIN_FRAMES))
+                                 pupil_close_min_frames=config.PUPIL_CLOSE_MIN_FRAMES,
+                                 pupil_geometry_fix=bool(request.get("pupil_geometry_fix", True)),
+                                 pupil_axis_ratio_thresh=float(request.get("pupil_axis_ratio_thresh", config.PUPIL_AXIS_RATIO_THRESH))))
     # Keep the exact inference configuration as provenance without modifying the model.
     (output / "model_config.yaml").write_text(model_text, encoding="utf-8")
     temp = output / "complete.json.tmp"

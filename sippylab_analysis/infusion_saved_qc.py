@@ -15,7 +15,12 @@ class SavedInfusionQC(InfusionQC):
         original = get_session(dataset, cell_id, session_id)
         # Raw arrays are read-only inputs. Only derived keys are replaced during
         # editing; do not deepcopy several gigabytes of native recording data.
-        session = dict(original, alignment=deepcopy(original["alignment"]))
+        cam0 = dict(original["video"]["cam0"])
+        cam0["metrics"] = original["video"]["cam0"]["metrics"].copy()
+        cam0["baseline_statistics"] = deepcopy(original["video"]["cam0"]["baseline_statistics"])
+        if "pupil_settings" in original["video"]["cam0"]:
+            cam0["pupil_settings"] = deepcopy(original["video"]["cam0"]["pupil_settings"])
+        session = dict(original, alignment=deepcopy(original["alignment"]), video=dict(original["video"], cam0=cam0))
         if "qc_exclusions" in original:
             session["qc_exclusions"] = deepcopy(original["qc_exclusions"])
         self.cache_context = None
@@ -42,6 +47,7 @@ class SavedInfusionQC(InfusionQC):
         self.save_message.setWordWrap(True)
         self.layout().addWidget(self.save_message)
         self.trim_editor.applied.connect(lambda: self.save_revision_button.setEnabled(True))
+        self.pupil_settings_changed.connect(lambda *_: self.save_revision_button.setEnabled(True))
 
     def release_cache(self):
         if self.cache_context is not None:
@@ -96,6 +102,7 @@ class SavedInfusionQC(InfusionQC):
             self.saved_dataset = edited
             self.source_path = outcome["path"]
             self.trim_editor.changed_since_save = False
+            self.pupil_settings_modified = False
             self.save_message.setText(f"Saved NEW version: {self.source_path}\nAll other cells/sessions retained. No DLC or alignment rerun.")
 
         job.finished.connect(finished)

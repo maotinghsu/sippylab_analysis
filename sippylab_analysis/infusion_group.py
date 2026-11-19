@@ -6,6 +6,7 @@ files; raw inputs are read-only.
 """
 from collections import defaultdict
 from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timedelta
 from pathlib import Path
 import re
 
@@ -25,7 +26,8 @@ from .infusion_group_power import power_series, build_power_groups
 from .infusion_group_identity import (group_unit, unit_type, trial_fields,
                                      resolve_lfp_regions, contributing_mice, select_lfp_trials, lfp_group_records)
 from .infusion_linked import session_start
-from .infusion_group_membership import GroupExclusions, group_regions, matches_group, exclusion_audit
+from .infusion_group_membership import (GroupExclusions, group_regions, matches_group, exclusion_audit,
+                                        has_valid_group_metadata, is_explicit_none_value)
 from .infusion_group_ramp_exclusions import RampGroupExclusions, ramp_exclusion_audit
 from .infusion_group_ramp_comparison import build_ramp_comparisons
 from .infusion_group_movement import (MOVEMENT_TYPES, MovementParameters, MovementGroupParameters,
@@ -180,16 +182,16 @@ def read_catalog(paths, log=lambda message: None, cancel=lambda: False):
                         ramp = session.get(f"ramps/{period}")
                         row[f"ramp_{period}"] = ("not_applicable" if raw is None else "not_recorded" if ramp is None
                             else _read_node(ramp["status"]) if "status" in ramp else "recorded")
-                    row["include_vm"] = raw is not None
-                    row["include_lfp"] = True
-                    row["include_ramp"] = raw is not None and any(row["ramp_"+p] == "recorded" for p in ("pre", "post"))
-                    row["include_movement"] = False
+                    row["include_vm"] = raw is not None and not (bool(str(row["treatment"] or "").strip()) and is_explicit_none_value(row["treatment"])) and not (bool(str(row["vm_region"] or "").strip()) and is_explicit_none_value(row["vm_region"])) and not (bool(str(row["cell_type"] or "").strip()) and is_explicit_none_value(row["cell_type"]))
+                    row["include_lfp"] = not (bool(str(row["treatment"] or "").strip()) and is_explicit_none_value(row["treatment"])) and not (bool(str(row["lfp_region"] or "").strip()) and is_explicit_none_value(row["lfp_region"]))
+                    row["include_ramp"] = row["include_vm"] and any(row["ramp_"+p] == "recorded" for p in ("pre", "post"))
+                    row["include_movement"] = not (bool(str(row["treatment"] or "").strip()) and is_explicit_none_value(row["treatment"]))
                     if not np.isfinite(float(row["dose_mg_kg"])) or float(row["dose_mg_kg"]) < 0:
                         raise ValueError(f"Invalid treatment dose in {path}: {session_id}")
                     row.update(trial_fields(row))
                     stamp = (_read_node(session["wavesurfer/acquisition_timestamp"])
                              if "wavesurfer/acquisition_timestamp" in session else np.nan)
-                    start = session_start(dict(metadata=info, wavesurfer=dict(acquisition_timestamp=stamp)))
+                    start = recording_sweep_start(dict(metadata=info, wavesurfer=dict(acquisition_timestamp=stamp)), row)
                     row["acquisition_start"] = start.isoformat() if start is not None else ""
                     rows.append(row)
     counts = defaultdict(int)
@@ -251,7 +253,18 @@ def validate_source_revisions(rows):
 
 def validate_selection(rows):
     validate_source_revisions(rows)
-    selected = [dict(r) for r in rows if any(r.get("include_"+s) for s in ("vm", "lfp", "ramp", "movement"))]
+    selected = []
+    for source in rows:
+        row = dict(source)
+        if str(row.get("treatment") or "").strip() and is_explicit_none_value(row.get("treatment")):
+            row["include_vm"] = row["include_lfp"] = row["include_ramp"] = row["include_movement"] = False
+        if ((str(row.get("vm_region") or "").strip() and is_explicit_none_value(row.get("vm_region")))
+                or (str(row.get("cell_type") or "").strip() and is_explicit_none_value(row.get("cell_type")))):
+            row["include_vm"] = row["include_ramp"] = False
+        if str(row.get("lfp_region") or "").strip() and is_explicit_none_value(row.get("lfp_region")):
+            row["include_lfp"] = False
+        if any(row.get("include_" + s) for s in ("vm", "lfp", "ramp", "movement")):
+            selected.append(row)
     if not selected:
         raise ValueError("Select at least one recording/signal")
     resolve_lfp_regions(selected)
@@ -502,33 +515,12 @@ def moving_windows(values, fs, onset, intervals, spectrum, parameters, raw_vm=No
         result["infusion_fraction"][i] = sum(max(0., min(stop, b)-max(start, a))
                                              for a, b in intervals)/width
 
-    peak_samples = np.unique(np.asarray(peaks if peaks is not None else [], dtype=np.int64))
-    if raw_vm is not None:
-        _, raw_valid_s, raw_coverage, lo, hi = native_summary(raw_vm)
-        spike_count = np.searchsorted(peak_samples, hi, side="left") - np.searchsorted(peak_samples, lo, side="left")
-        rate = np.divide(spike_count, raw_valid_s, out=np.full(count, np.nan), where=raw_valid_s > 0)
-        rate[(raw_coverage+1e-12 < parameters.min_coverage) | excluded] = np.nan
-        result.update(spike_count=spike_count, vm_valid_duration_s=raw_valid_s,
-                      firing_rate_coverage=raw_coverage, firing_rate=rate,
-                      firing_rate_reason=["Overlaps QC exclusion" if bad else
-                          "" if np.isfinite(value) else "Insufficient valid window coverage"
-                          for bad, value in zip(excluded, rate)])
 
     baseline_bounds = (onset+parameters.pre_start_s, onset+parameters.pre_end_s)
     baseline = window_summary(values, fs, baseline_bounds, parameters.min_coverage)
     result.update({"baseline_"+key: value for key, value in baseline.items() if key != "sd"})
     result["baseline_mean_reason"] = baseline["reason"]
     metrics = ["mean"]
-    if raw_vm is not None:
-        raw = window_summary(raw_vm, fs, baseline_bounds, parameters.min_coverage)
-        lo, hi = (sample_ceiling(t, fs) for t in baseline_bounds)
-        baseline_count = int(np.count_nonzero((peak_samples >= lo) & (peak_samples < hi)))
-        result.update(baseline_spike_count=baseline_count,
-                      baseline_vm_valid_duration_s=raw["valid_duration_s"],
-                      baseline_firing_rate_coverage=raw["coverage"],
-                      baseline_firing_rate_reason=raw["reason"],
-                      baseline_firing_rate=baseline_count/raw["valid_duration_s"] if not raw["reason"] else np.nan)
-        metrics.append("firing_rate")
     for metric in metrics:
         result[metric+"_delta"] = result[metric]-result["baseline_"+metric]
         result[metric+"_delta_reason"] = ["Baseline: "+result["baseline_"+metric+"_reason"]
@@ -538,6 +530,121 @@ def moving_windows(values, fs, onset, intervals, spectrum, parameters, raw_vm=No
 
 # Backward-compatible entry point; duration now comes from GroupParameters.
 ten_second_bins = interval_bins
+
+
+def recording_sweep_start(session, row=None):
+    """Resolve WaveSurfer sweep start datetime from run clock, catalog metadata, or session ID."""
+    row = row or {}
+    if isinstance(session, dict) and "wavesurfer" in session:
+        start = session_start(dict(session, metadata=session.get("metadata", {})))
+        if start is not None:
+            return start
+    acq = str(row.get("acquisition_start") or "").strip()
+    if acq:
+        try:
+            return datetime.fromisoformat(acq)
+        except ValueError:
+            pass
+    meta = session.get("metadata", {}) if isinstance(session, dict) else {}
+    pairing = meta.get("source_pairing", {}) if isinstance(meta, dict) else {}
+    for candidate in (
+        row.get("session_id", ""),
+        meta.get("session_id", ""),
+        row.get("source_recording_id", ""),
+        pairing.get("video", ""),
+    ):
+        match = re.search(r"(\d{4}-\d{2}-\d{2})T(\d{2})[-:](\d{2})[-:](\d{2}(?:\.\d+)?)", str(candidate))
+        if match:
+            date_part, hh, mm, ss = match.groups()
+            try:
+                base = datetime.fromisoformat(f"{date_part}T{hh}:{mm}:00")
+                return base + timedelta(seconds=float(ss))
+            except ValueError:
+                pass
+    rec_date = str(row.get("recording_date") or meta.get("recording_date") or "").strip()
+    ws = session.get("wavesurfer", {}) if isinstance(session, dict) else {}
+    stamp = float(ws.get("acquisition_timestamp", np.nan)) if isinstance(ws, dict) else np.nan
+    if rec_date and np.isfinite(stamp):
+        try:
+            return datetime.fromisoformat(rec_date) + timedelta(seconds=stamp)
+        except ValueError:
+            pass
+    return None
+
+
+def post_infusion_recording_interval(
+    raw_vm,
+    fs,
+    start_from_onset_s,
+    infusion_end_from_onset_s=0.0,
+    *,
+    sweep_start_iso="",
+    onset_from_sweep_start_s=None,
+    offset_from_sweep_start_s=None,
+):
+    """Compute post-infusion sweep bounds, valid Vm coverage, and infusion wall-clock timestamps."""
+    raw = np.asarray(raw_vm, dtype=float)
+    fs = float(fs)
+    start_s = float(start_from_onset_s)
+    end_s = start_s + len(raw) / fs
+    infusion_end_s = max(0.0, float(infusion_end_from_onset_s))
+    onset_s = float(-start_s) if onset_from_sweep_start_s is None else float(onset_from_sweep_start_s)
+    offset_s = float(onset_s + infusion_end_s) if offset_from_sweep_start_s is None else float(offset_from_sweep_start_s)
+    sweep_start_iso = str(sweep_start_iso or "").strip()
+    infusion_onset_iso = ""
+    infusion_offset_iso = ""
+    if sweep_start_iso:
+        try:
+            sweep_dt = datetime.fromisoformat(sweep_start_iso)
+            infusion_onset_iso = (sweep_dt + timedelta(seconds=onset_s)).isoformat()
+            infusion_offset_iso = (sweep_dt + timedelta(seconds=offset_s)).isoformat()
+        except ValueError:
+            pass
+    finite = np.isfinite(raw)
+    edges = np.flatnonzero(np.diff(np.r_[False, finite, False])).reshape(-1, 2)
+    runs_s = start_s + edges / fs if len(edges) else np.empty((0, 2), dtype=float)
+
+    def clip_after(reference_s):
+        clipped = [
+            [max(0.0, float(s0 - reference_s)), float(s1 - reference_s)]
+            for s0, s1 in runs_s if s1 > reference_s
+        ]
+        segments = np.asarray(clipped, dtype=float) if clipped else np.empty((0, 2), dtype=float)
+        duration = float(np.sum(segments[:, 1] - segments[:, 0])) if len(segments) else 0.0
+        first_valid = float(segments[0, 0]) if len(segments) else np.nan
+        last_valid = float(segments[-1, 1]) if len(segments) else np.nan
+        return segments, first_valid, last_valid, duration
+
+    seg_onset, onset_valid_start, onset_valid_end, onset_valid_dur = clip_after(0.0)
+    seg_after_end, end_valid_start, end_valid_end, end_valid_dur = clip_after(infusion_end_s)
+    post_onset_start = max(0.0, start_s)
+    post_onset_end = max(0.0, end_s)
+    post_end_start = max(0.0, start_s - infusion_end_s)
+    post_end_end = max(0.0, end_s - infusion_end_s)
+    return dict(
+        sweep_start_iso=sweep_start_iso,
+        infusion_onset_iso=infusion_onset_iso,
+        infusion_offset_iso=infusion_offset_iso,
+        onset_from_sweep_start_s=onset_s,
+        offset_from_sweep_start_s=offset_s,
+        recording_start_from_onset_s=start_s,
+        recording_end_from_onset_s=end_s,
+        infusion_duration_s=infusion_end_s,
+        post_onset_start_s=post_onset_start,
+        post_onset_end_s=post_onset_end,
+        post_onset_span_s=max(0.0, post_onset_end - post_onset_start),
+        valid_post_onset_start_s=onset_valid_start,
+        valid_post_onset_end_s=onset_valid_end,
+        valid_post_onset_duration_s=onset_valid_dur,
+        valid_segments_from_onset_s=seg_onset,
+        post_end_start_s=post_end_start,
+        post_end_end_s=post_end_end,
+        post_end_span_s=max(0.0, post_end_end - post_end_start),
+        valid_post_end_start_s=end_valid_start,
+        valid_post_end_end_s=end_valid_end,
+        valid_post_end_duration_s=end_valid_dur,
+        valid_segments_after_end_s=seg_after_end,
+    )
 
 
 from .infusion_group_ramps import summarize_ramps as ramp_summary, build_ramp_groups
@@ -561,7 +668,7 @@ def analyze_recording(session, row, parameters, cancel=lambda: False,
                       movement_parameters=None):
     parameters.validate()
     row = dict(row)
-    start = session_start(dict(session, metadata=session.get("metadata", {}))) if "wavesurfer" in session else None
+    start = recording_sweep_start(session, row)
     if start is not None:
         row["acquisition_start"] = start.isoformat()
     if row.get("include_vm") or row.get("include_movement") and row["raw_cell_id"] is not None:
@@ -645,6 +752,12 @@ def analyze_recording(session, row, parameters, cancel=lambda: False,
             power_series=raw_power, filter=filter_info, moving=moving, bins=bins)
         if signal == "vm":
             result["signals"][signal]["ap_removal"] = ap_info
+            result["signals"][signal]["post_infusion_interval"] = post_infusion_recording_interval(
+                raw_vm, fs, -onset, float(stops[-1]) - onset,
+                sweep_start_iso=row.get("acquisition_start", ""),
+                onset_from_sweep_start_s=onset,
+                offset_from_sweep_start_s=float(stops[-1]),
+            )
     if row.get("include_movement"):
         for signal, field in (("vm", "vm_mV"), ("lfp", "lfp_uV")):
             if signal in processed or field not in ws:
@@ -719,7 +832,7 @@ def analyze_followup(session, row, parameters, reference, reference_session,
         source = reference["signals"][signal]["moving"]
         moving.update({k: v for k, v in source.items() if k.startswith("baseline_")})
         moving["baseline_reference_session_id"] = reference["metadata"]["session_id"]
-        for metric in ("mean", "firing_rate") if signal == "vm" else ("mean",):
+        for metric in ("mean",):
             moving["baseline_" + metric] = source["baseline_" + metric]
             moving["baseline_" + metric + "_reason"] = source["baseline_" + metric + "_reason"]
             moving[metric + "_delta"] = moving[metric] - source["baseline_" + metric]
@@ -742,6 +855,12 @@ def analyze_followup(session, row, parameters, reference, reference_session,
         spectrum.pop("bin_psd")
         result["signals"][signal] = dict(windows=bounds, followup=summary, spectrum=spectrum,
             power_series=raw_power, moving=moving, bins=bins, filter=filter_info, ap_removal=ap)
+        if signal == "vm":
+            ref_intervals = np.asarray(reference.get("infusion_intervals_s", []), dtype=float)
+            infusion_dur = float(ref_intervals[-1, 1]) if len(ref_intervals) else 0.0
+            result["signals"][signal]["post_infusion_interval"] = post_infusion_recording_interval(
+                raw, fs, offset, infusion_dur
+            )
         processed[signal] = values
     if row.get("include_movement"):
         result["movement"] = analyze_movement(session, row, movement_parameters or MovementParameters(),
@@ -838,7 +957,7 @@ def build_moving_groups(units, signal):
            for r in members):
         raise ValueError("Cannot group different moving window settings")
     times = np.unique(np.concatenate([r["signals"][signal]["moving"]["time_s"] for r in members]))
-    absolute_metrics = ("mean", "firing_rate") if signal == "vm" else ("mean",)
+    absolute_metrics = ("mean",)
     metrics = absolute_metrics + tuple(name+"_delta" for name in absolute_metrics)
     results = []
     for unit, repeats in sorted(units.items()):
@@ -888,7 +1007,7 @@ def build_groups(records, group_exclusions=None):
             continue
         meta = record["metadata"]
         for signal in record["signals"]:
-            if not exclusions.includes(meta, signal):
+            if not exclusions.includes(meta, signal) or not has_valid_group_metadata(meta, signal):
                 continue
             if signal == "lfp" and id(record) not in lfp_members:
                 continue
@@ -1081,7 +1200,10 @@ def analyze_datasets(rows, parameters=None, log=lambda message: None, cancel=lam
     elif analysis_category == "infusion":
         validation = replace(parameters, ramp_min_accepted_sweeps=3, ramp_require_three=False, movement_interval_s=5.)
     validation.validate()
-    parameters = validation
+    try:
+        parameters.validate()
+    except ValueError:
+        parameters = validation
     movement_parameters = movement_parameters or MovementParameters()
     movement_group_parameters = movement_group_parameters or MovementGroupParameters()
     if analysis_category in {"all", "movement"}:
@@ -1095,7 +1217,12 @@ def analyze_datasets(rows, parameters=None, log=lambda message: None, cancel=lam
     for row in selected:
         row["lfp_group_selected"] = trial_fields(row)["trial_id"] in selected_lfp_ids
     for row in selected:
+        check_source(row)
+    for row in selected:
         if row.get("include_movement"):
+            if analysis_category == "all" and not row.get("movement_reviews"):
+                row["include_movement"] = False
+                continue
             signature = review_signature(row, movement_parameters)
             reviews = row.get("movement_reviews", {})
             pending = [name for name in MOVEMENT_TYPES if reviews.get(name, {}).get("signature") != signature
@@ -1178,7 +1305,7 @@ def analyze_datasets(rows, parameters=None, log=lambda message: None, cancel=lam
                     ramp_comparison="Independent cell changes; matching region/type/timepoint; two-sided Mann–Whitney U, unadjusted; complete pairs only",
                     lfp_grouping="Earliest selected infusion trial per mouse/treatment/dose; no replacement for missing metrics; equal mouse means/SEM; descriptive statistics only",
                     sd="Within-window population SD, ddof=0; Vm repeats averaged within cells, LFP uses first trials",
-                    movement="Reviewed pre-infusion-reference onset z-score; valid-camera-time event rates; complete, baseline-subtracted event-aligned epochs",
+                    movement="Reviewed pre-infusion-reference onset z-score; Early (0-1 min) vs Late (last 1 min) post-infusion event rates and complete, adjustable-baseline-subtracted event-aligned Vm/LFP epochs; first infusion per mouse/treatment (allowing first switched treatment) for interval rates",
                     power_normalization="Absolute PSD and power in mV²/Hz, mV² (Vm) and µV²/Hz, µV² (LFP); recorded Vm with APs retained and unfiltered LFP; no temporal smoothing.",
                     moving="Centered overlapping windows from first infusion onset; full window bounds; metric-specific equal-unit means/SEM",
                     baseline="Selected PRE window per recording; differences calculated before repeat/unit averaging; original units",

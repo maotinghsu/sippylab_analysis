@@ -488,3 +488,112 @@ print('Read-only validation and training import OK')
     assert result.returncode == 0, result.stdout + "\n" + result.stderr
     assert "Read-only validation and training import OK" in result.stdout
     assert {path.name: file_digest(path) for path in folder.iterdir()} == before
+
+
+def test_refinement_algorithms_uncertain_manual_and_axis_mismatch(tmp_path):
+    import run_video_refinement as worker
+    import yaml
+
+    assert worker.parse_frame_selection("5, 10-12, 5") == [5, 10, 11, 12]
+
+    video, _ = make_source(tmp_path)
+    project = tmp_path / "project"
+    project.mkdir()
+    config = project / "config.yaml"
+    config.write_text(yaml.safe_dump(dict(project_path=str(project), video_sets={}, iteration=27)))
+    track = tmp_path / "tracking"
+    track.mkdir()
+    (track / "model_config.yaml").write_text(config.read_text())
+
+    # Build a synthetic raw.h5 with 20 frames where frame 8 has nictitating-membrane axis mismatch
+    columns = pd.MultiIndex.from_product(
+        [["model"], ["Pupil_up", "Pupil_down", "Pupil_left", "Pupil_right", "Whisker_1", "face_2"], ["x", "y", "likelihood"]]
+    )
+    raw_df = pd.DataFrame(0.0, index=np.arange(20), columns=columns)
+    for bp in ("Pupil_up", "Pupil_down", "Pupil_left", "Pupil_right", "Whisker_1", "face_2"):
+        raw_df[("model", bp, "likelihood")] = 0.90
+    raw_df[("model", "Pupil_up", "x")] = 30.0
+    raw_df[("model", "Pupil_up", "y")] = 10.0
+    raw_df[("model", "Pupil_down", "x")] = 30.0
+    raw_df[("model", "Pupil_down", "y")] = 30.0
+    raw_df[("model", "Pupil_left", "x")] = 20.0
+    raw_df[("model", "Pupil_left", "y")] = 20.0
+    raw_df[("model", "Pupil_right", "x")] = 40.0
+    raw_df[("model", "Pupil_right", "y")] = 20.0
+    # Frame 8: horizontal compressed to 10 px vs vertical 20 px -> ratio = 0.50 < 0.80
+    raw_df.loc[8, ("model", "Pupil_left", "x")] = 25.0
+    raw_df.loc[8, ("model", "Pupil_right", "x")] = 35.0
+    raw_df.to_hdf(track / "raw.h5", key="df_with_missing", mode="w")
+    (track / "raw_meta.pickle").write_bytes(b"DLC metadata")
+    atomic_json(track / "complete.json", dict(
+        raw_file="raw.h5", config=str(config), shuffle=7, video_identity=video_identity(video)
+    ))
+
+    mismatch_frames = worker.select_axis_mismatch_frames(track / "raw.h5", p_thresh=0.50, axis_ratio_thresh=0.80)
+    assert mismatch_frames == [8]
+
+    labels = project / "labeled-data" / video.stem
+    labels.mkdir(parents=True)
+    recorded_calls = []
+
+    def fake_extract_outlier_frames(config_path, videos, **kwargs):
+        recorded_calls.append(("extract_outlier_frames", kwargs))
+        frames = tuple(kwargs.get("frames2use") or (8, 12))
+        save_test_labels(labels, "machinelabels-iter27.h5", frames=frames)
+
+    def fake_extract_frames(config_path, mode=None, algo=None, userfeedback=None, **kwargs):
+        recorded_calls.append(("extract_frames", dict(mode=mode, algo=algo)))
+        for f in (8,):
+            (labels / f"img{f:03d}.png").touch()
+
+    def fake_convert2_h5(config_path, userfeedback=None, **kwargs):
+        recorded_calls.append(("convert_machine_labels_to_h5", {}))
+        save_test_labels(labels, "machinelabels-iter27.h5", frames=(8,))
+
+    dlc = SimpleNamespace(
+        add_new_videos=lambda *a, **kw: None,
+        extract_outlier_frames=fake_extract_outlier_frames,
+        extract_frames=fake_extract_frames,
+        convert_machine_labels_to_h5=fake_convert2_h5,
+    )
+
+    # 1. Low likelihood ('uncertain') with pupil_only=True
+    dest1 = tmp_path / "refine_uncertain"
+    dest1.mkdir()
+    worker.prepare_refinement(
+        dict(
+            video=str(video),
+            tracking_run=str(track),
+            destination=str(dest1),
+            outlieralgorithm="uncertain",
+            pupil_only=True,
+            p_bound=0.45,
+            numframes2pick=15,
+            extract_new=True,
+        ),
+        dlc,
+        yaml,
+    )
+    assert recorded_calls[-1][0] == "extract_outlier_frames"
+    assert recorded_calls[-1][1]["outlieralgorithm"] == "uncertain"
+    assert recorded_calls[-1][1]["p_bound"] == pytest.approx(0.45)
+    assert recorded_calls[-1][1]["comparisonbodyparts"] == ["Pupil_up", "Pupil_down", "Pupil_left", "Pupil_right"]
+
+    # 2. Manual frame selection with existing CollectedData_MTH.h5 and extract_new=True
+    save_test_labels(labels, "CollectedData_MTH.h5", frames=(0, 1))
+    dest2 = tmp_path / "refine_manual"
+    dest2.mkdir()
+    worker.prepare_refinement(
+        dict(
+            video=str(video),
+            tracking_run=str(track),
+            destination=str(dest2),
+            outlieralgorithm="manual",
+            frames="8",
+            extract_new=True,
+        ),
+        dlc,
+        yaml,
+    )
+    collected = pd.read_hdf(labels / "CollectedData_MTH.h5")
+    assert len(collected) == 3  # original 2 + newly extracted frame 8 appended from machinelabels

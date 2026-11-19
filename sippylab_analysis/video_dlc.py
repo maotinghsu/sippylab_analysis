@@ -15,6 +15,66 @@ class DLCUnavailable(RuntimeError):
     """An optional tracking dependency is absent; saved analysis remains usable."""
 
 
+def model_selection(config_path, shuffle=None):
+    """Read inference settings without importing DLC or changing its config.
+
+    Missing local models must not prevent opening saved tracking on another PC.
+    Compare settings rather than scorer filenames: different iterations can use
+    identical scorer/snapshot names. Ignore unrelated config edits (e.g. videos).
+    """
+    try:
+        import yaml
+    except ImportError:
+        return None
+    try:
+        config = yaml.safe_load(Path(config_path).read_text(encoding="utf-8"))
+        return dict(project_folder=str(Path(config["project_path"]).resolve()),
+                    iteration=int(config["iteration"]), snapshotindex=config.get("snapshotindex", -1),
+                    shuffle=int(shuffle if shuffle is not None else os.environ.get("WHISKER_DLC_SHUFFLE", "7")))
+    except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError):
+        return None
+
+
+def tracking_matches_model(metadata, selection):
+    """True/False for recorded selections, None for unavailable/legacy metadata."""
+    if not selection or not metadata or metadata.get("iteration") is None:
+        return None
+    config_path = metadata.get("project_config") or metadata.get("config")
+    saved = model_selection(config_path, metadata.get("shuffle")) if config_path else None
+    if not saved:
+        return None
+    # The live config may have advanced since this run; its project path still
+    # identifies the project, but only the completion manifest records the run.
+    return (os.path.normcase(saved["project_folder"]) == os.path.normcase(selection["project_folder"])
+            and metadata["iteration"] == selection["iteration"]
+            and metadata.get("snapshotindex", -1) == selection["snapshotindex"]
+            and metadata.get("shuffle", selection["shuffle"]) == selection["shuffle"])
+
+
+def newer_trained_config(live_config, saved_config, shuffle=None):
+    """Release a failure fallback once a newer live PyTorch model is trained.
+
+    An unfinished iteration must not displace the last usable model. Inspect
+    checkpoints read-only; never select an arbitrary highest-numbered folder.
+    """
+    live = model_selection(live_config, shuffle)
+    saved = model_selection(saved_config, shuffle)
+    if (not live or not saved or os.path.normcase(live["project_folder"]) != os.path.normcase(saved["project_folder"])
+            or live["iteration"] <= saved["iteration"]):
+        return False
+    import yaml
+    try:
+        config = yaml.safe_load(Path(live_config).read_text(encoding="utf-8"))
+        if config.get("engine", "pytorch") != "pytorch":
+            return False
+        model = (Path(live["project_folder"]) / "dlc-models-pytorch" / f"iteration-{live['iteration']}"
+                 / f"{config['Task']}{config['date']}-trainset{int(config['TrainingFraction'][0]*100)}shuffle{live['shuffle']}"
+                 / "train")
+        return any(path.is_file() and path.stat().st_size > 0 for path in model.glob("snapshot*.pt"))
+    except (OSError, ValueError, TypeError, KeyError, IndexError, yaml.YAMLError):
+        return False
+
+
 def unavailable_message(detail):
     return ("DeepLabCut is unavailable. Existing analyzed data can still be opened and previewed.\n"
             "Select a valid DLC Python environment to run tracking, labeling, or training.\n\n" + detail)

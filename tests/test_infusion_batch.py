@@ -166,6 +166,47 @@ def test_characterization_peak_height_reaches_spike_count_and_ap_properties_not_
     assert ramp_rheobase({"a": ramp()})["sweeps"]["a"]["dvdt_threshold_mV_ms"] == 20.
 
 
+def test_characterization_dvdt_slope_threshold_during_injection_and_fi_coordinates():
+    fs = 20000
+    s25 = step(25, fs=fs)
+    times = np.arange(len(s25["vm_mV"])) / fs
+    # Two fast APs inside injection [0.5, 1.0) at 0.7 s and 0.85 s, plus one fast AP outside injection at 0.2 s
+    # and one slow depolarization bump inside injection at 0.6 s (high voltage but low dV/dt ~ 5 mV/ms).
+    s25["vm_mV"] = (
+        -70.
+        + 95. * np.exp(-((times - .2) / .0008) ** 2)
+        + 60. * np.exp(-((times - .6) / .015) ** 2)
+        + 95. * np.exp(-((times - .7) / .0008) ** 2)
+        + 95. * np.exp(-((times - .85) / .0008) ** 2)
+    )
+    s50 = step(50, fs=fs)
+    s50["vm_mV"] = s25["vm_mV"].copy()
+    s_neg = step(-200, fs=fs)
+    # Add a hyperpolarizing sag trough (-95 mV at 0.55 s) relaxing to steady state (-88 mV at 0.9–1.0 s)
+    s_neg["vm_mV"][int(.5 * fs):int(1. * fs)] = -88.
+    s_neg["vm_mV"][int(.54 * fs):int(.57 * fs)] = -95.
+    result = characterization({"s_neg": s_neg, "s25": s25, "s50": s50}, "MSN", dvdt_threshold_mV_ms=20.)
+    fi25 = result["F_I_curve"]["s25"]
+    # Outside-injection spike (0.2 s) and slow bump (0.6 s) are excluded; only the two fast injection APs are detected.
+    assert fi25["spike_count"] == 2
+    assert fi25["rate_Hz"] == pytest.approx(4.)
+    assert len(fi25["peak_samples"]) == len(fi25["threshold_samples"]) == len(fi25["trough_samples"]) == 2
+    assert np.all((fi25["peak_times_s"] >= .5) & (fi25["peak_times_s"] < 1.))
+    assert np.all((fi25["threshold_times_s"] >= .5) & (fi25["threshold_times_s"] < fi25["peak_times_s"]))
+    assert np.all((fi25["trough_times_s"] > fi25["peak_times_s"]) & (fi25["trough_times_s"] < 1.))
+    assert np.isfinite(fi25["trough_vm_mV_mean"])
+    assert np.isfinite(result["rheobase_AP_properties"]["trough_vm_mV_mean"])
+    assert result["sag"]["value_mV"] == pytest.approx(-7.)
+    assert result["sag"]["sag_amplitude_mV"] == pytest.approx(abs(result["sag"]["value_mV"]))
+    assert result["step_rheobase"]["Rheobase_pA"] == 25.
+    assert result["parameters"]["dvdt_threshold_mV_ms"] == 20.
+
+    # Raising slope threshold above the AP upstroke filters out all spikes.
+    strict = characterization({"s25": s25, "s50": s50}, "MSN", dvdt_threshold_mV_ms=250.)
+    assert strict["F_I_curve"]["s25"]["spike_count"] == 0
+    assert np.isnan(strict["step_rheobase"]["Rheobase_pA"])
+
+
 def test_sheet_reader_keeps_row_provenance_and_session_metadata_separate(tmp_path, monkeypatch):
     path = tmp_path / "recording.xlsx"
     path.touch()  # Reader is mocked; no workbook is authored or changed.
@@ -352,6 +393,183 @@ def test_overview_native_sampling_and_missing_region_validation(app, monkeypatch
     assert dialog.values()["whole_cell"] == "RSC"
     dialog.close()
     dialog.deleteLater()
+
+
+def test_overview_and_intrinsic_qc_spikes_fi_and_selective_resistance_preserves_raw_hdf5(
+        window, app, acquisition, tmp_path, monkeypatch):
+    firing_25 = step(25)
+    firing_25["vm_mV"] = ramp()["vm_mV"]
+    firing_50 = step(50)
+    firing_50["vm_mV"] = ramp()["vm_mV"]
+    firing_300 = step(300)
+    firing_300["vm_mV"] = ramp()["vm_mV"]
+    # Second characterization recording in the same cell has distinct resting Vm, sag, rheobase (50 pA),
+    # and distinct AP threshold, trough, amplitude, and 1/2 width to prove no cross-recording averaging occurs.
+    hyp_rec2 = step(-200, 300)
+    hyp_rec2["vm_mV"] = hyp_rec2["vm_mV"] + 6.  # resting Vm = -64 mV, steady during step = -124 mV
+    hyp_rec2["vm_mV"][round(.55 * 20000)] = -132.  # sag trough = -132 mV -> sag = -8 mV, |sag| = 8 mV
+    times = np.arange(len(firing_50["vm_mV"])) / 20000.
+    ap_rec2_vm = -64. + 120. * np.exp(-((times - .8) / .0011)**2) + 120. * np.exp(-((times - .9) / .0011)**2)
+    firing_50_rec2 = step(50)
+    firing_50_rec2["vm_mV"] = ap_rec2_vm.copy()
+    firing_75_rec2 = step(75)
+    firing_75_rec2["vm_mV"] = ap_rec2_vm.copy()
+    recordings = {
+        "MTH146_4_0001-0031": dict(
+            source=dict(path="MTH146_4_0001-0031.h5"),
+            sweeps={"sweep_0001": step(-200, 100), "sweep_0002": step(-25, 200),
+                    "sweep_0003": firing_25, "sweep_0004": firing_50,
+                    "sweep_0005": firing_300},
+        ),
+        "MTH146_4_0046-0076": dict(
+            source=dict(path="MTH146_4_0046-0076.h5"),
+            sweeps={"sweep_0001": hyp_rec2, "sweep_0002": step(-25, 400),
+                    "sweep_0003": firing_50_rec2, "sweep_0004": firing_75_rec2},
+        ),
+    }
+    monkeypatch.setattr(gui, "prepare_characterization", lambda *args: deepcopy(recordings))
+
+    def custom_review(dialog):
+        if isinstance(dialog, CellOverview):
+            # Verify separate F-I plots per characterization recording and legend items
+            assert set(dialog.fi_plots) == {"MTH146_4_0001-0031", "MTH146_4_0046-0076"}
+            legend_labels = [label.text for _, label in dialog.vm_legend.items]
+            assert "AP peak (red circle)" in legend_labels
+            assert "AP threshold dV/dt (yellow triangle)" in legend_labels
+            # Verify detected spikes and F-I curve are populated in CellOverview (5 sweeps * 2 spikes = 10)
+            px, py = dialog.spike_peaks.getData()
+            assert len(px) == 10
+            dialog.dvdt_threshold.setValue(300.)
+            px_strict, _ = dialog.spike_peaks.getData()
+            assert len(px_strict) == 0
+            dialog.dvdt_threshold.setValue(25.)
+            px_restored, _ = dialog.spike_peaks.getData()
+            assert len(px_restored) == 10
+            # Edit sag windows in CellOverview
+            dialog.sag_peak_start.setValue(.005)
+            dialog.sag_peak_end.setValue(.095)
+            dialog.sag_steady_start.setValue(.380)
+            dialog.sag_steady_end.setValue(.490)
+            # AP trough search window is editable in the overview
+            assert dialog.trough_window.value() == pytest.approx(15.)
+            dialog.trough_window.setValue(12.)
+            assert dialog.characterization_result["parameters"]["ap_trough_window_ms"] == pytest.approx(12.)
+            assert dialog.values()["ap_trough_window_ms"] == pytest.approx(12.)
+            summary_text = dialog.char_summary.text()
+            assert "[MTH146_4_0001-0031]" in summary_text
+            assert "[MTH146_4_0046-0076]" in summary_text
+            assert "Threshold:" in summary_text
+            assert "Amplitude:" in summary_text
+            assert "1/2 width:" in summary_text
+            dialog.region.setText("DLS")
+            dialog.confirm(True)
+            return True
+        if isinstance(dialog, gui.IntrinsicQC):
+            assert dialog.fi_plot is not None
+            assert set(dialog.fi_plots) == {"MTH146_4_0001-0031", "MTH146_4_0046-0076"}
+            legend_labels = [label.text for _, label in dialog.vm.plotItem.legend.items]
+            assert "AP peak (red circle)" in legend_labels
+            assert "AP threshold dV/dt (yellow triangle)" in legend_labels
+            assert "AP trough (green triangle)" in legend_labels
+            assert dialog.characterization_result["step_rheobase"]["Rheobase_pA"] == 25.
+            ap_props = dialog.characterization_result["rheobase_AP_properties"]
+            assert np.isfinite(ap_props["threshold_vm_mV_mean"])
+            assert np.isfinite(ap_props["trough_vm_mV_mean"])
+            assert np.isfinite(ap_props["amplitude_mV_mean"])
+            assert np.isfinite(ap_props["halfwidth_ms_mean"])
+            # Edit resistance timing and sag windows in IntrinsicQC
+            dialog.res_series_delay_s.setValue(.002)
+            dialog.res_total_start_s.setValue(.250)
+            dialog.res_total_end_s.setValue(.480)
+            dialog.sag_peak_start.setValue(.010)
+            dialog.sag_peak_end.setValue(.100)
+            # Overview value carries into IntrinsicQC and remains editable here
+            assert dialog.trough_window.value() == pytest.approx(12.)
+            dialog.trough_window.setValue(10.)
+            assert dialog.characterization_result["parameters"]["ap_trough_window_ms"] == pytest.approx(10.)
+            assert "[MTH146_4_0001-0031]" in dialog.ap_summary.text()
+            assert "[MTH146_4_0046-0076]" in dialog.ap_summary.text()
+            # Uncheck the second recording (post characterization) and sweep_0002 of the first recording
+            # so only MTH146_4_0001-0031__sweep_0001 (-200 pA, 100 MOhm) is used for the resistance average.
+            assert "MTH146_4_0046-0076" in dialog.recording_checks
+            dialog.recording_checks["MTH146_4_0046-0076"].setChecked(False)
+            dialog.table.item(1, 0).setCheckState(Qt.Unchecked)
+            assert dialog.calculation["mean_MOhm"] == pytest.approx(100.)
+            assert dialog.calculation["accepted_sweep_count"] == 1
+            dialog.accept_review()
+            return True
+        return accept_review(dialog)
+
+    monkeypatch.setattr(gui, "reviewed", custom_review)
+    paths = files(tmp_path, "MTH146_4_0001-0031.h5", "MTH146_4_0046-0076.h5")
+    window.char_files.setPlainText("\n".join(paths))
+    window.load_cells()
+    wait_until(app, lambda: window.queue.complete or bool(window.test_errors))
+    assert not window.test_errors
+    cell = window.dataset["cells"]["4"]
+    # Average resistance uses only the single chosen sweep (100 MOhm), while ALL recordings & raw sweeps remain stored!
+    assert cell["intrinsic_properties"]["membrane_resistance"]["mean_MOhm"] == pytest.approx(100.)
+    assert cell["intrinsic_properties"]["resistance_analysis"]["summary"]["total_MOhm"] == pytest.approx(100.)
+    assert cell["intrinsic_properties"]["resistance_analysis"]["parameters"]["series_delay_s"] == pytest.approx(.002)
+    assert cell["intrinsic_properties"]["resistance_analysis"]["parameters"]["total_start_s"] == pytest.approx(.25)
+    assert cell["intrinsic_properties"]["resistance_analysis"]["parameters"]["total_end_s"] == pytest.approx(.48)
+    assert cell["intrinsic_properties"]["characterization"]["parameters"]["dvdt_threshold_mV_ms"] == 25.
+    assert cell["intrinsic_properties"]["characterization"]["parameters"]["ap_trough_window_ms"] == pytest.approx(10.)
+    assert cell["metadata"]["ap_trough_window_ms"] == pytest.approx(10.)
+    np.testing.assert_allclose(
+        cell["intrinsic_properties"]["characterization"]["parameters"]["sag_peak_window_s"], [.01, .1]
+    )
+    per_rec = cell["intrinsic_properties"]["characterization"]["per_recording"]
+    assert set(per_rec) == {"MTH146_4_0001-0031", "MTH146_4_0046-0076"}
+    rec1 = per_rec["MTH146_4_0001-0031"]
+    rec2 = per_rec["MTH146_4_0046-0076"]
+    # Verify each characterization recording has its own independent rheobase, resting Vm, sag, and AP metrics (never averaged)
+    assert rec1["step_rheobase"]["Rheobase_pA"] == pytest.approx(25.)
+    assert rec2["step_rheobase"]["Rheobase_pA"] == pytest.approx(50.)
+    assert rec1["resting_Vm"]["value_mV"] == pytest.approx(-70.)
+    assert rec2["resting_Vm"]["value_mV"] == pytest.approx(-64.)
+    assert rec1["sag"]["value_mV"] == pytest.approx(0.)
+    assert rec2["sag"]["value_mV"] == pytest.approx(-8.)
+    assert rec2["sag"]["sag_amplitude_mV"] == pytest.approx(8.)
+    for metric in ("threshold_vm_mV_mean", "trough_vm_mV_mean", "amplitude_mV_mean", "halfwidth_ms_mean"):
+        assert rec1["rheobase_AP_properties"][metric] != pytest.approx(rec2["rheobase_AP_properties"][metric])
+    assert cell["intrinsic_properties"]["characterization"]["rheobase_AP_properties"]["sweep_count"] == 1
+    assert set(cell["characterization"]["recordings"]) == {"MTH146_4_0001-0031", "MTH146_4_0046-0076"}
+    assert len(cell["characterization"]["recordings"]["MTH146_4_0001-0031"]["sweeps"]) == 5
+    assert len(cell["characterization"]["recordings"]["MTH146_4_0046-0076"]["sweeps"]) == 4
+
+    # Roundtrip through HDF5 and verify all raw sweeps, AP threshold/amplitude/halfwidth, and spike coordinates survive.
+    session = aligned_session(acquisition)
+    session["alignment"]["QC_status"] = "accepted"
+    from sippylab_analysis.infusion_dataset import add_session
+    add_session(window.dataset, "4", "2026-09-14T15-03-20", session)
+    saved_path = save_dataset(window.dataset, tmp_path / "out")
+    reopened = load_dataset(saved_path)["cells"]["4"]
+    assert set(reopened["characterization"]["recordings"]) == {"MTH146_4_0001-0031", "MTH146_4_0046-0076"}
+    np.testing.assert_allclose(
+        reopened["characterization"]["recordings"]["MTH146_4_0046-0076"]["sweeps"]["sweep_0002"]["vm_mV"],
+        recordings["MTH146_4_0046-0076"]["sweeps"]["sweep_0002"]["vm_mV"],
+    )
+    fi_saved = reopened["intrinsic_properties"]["characterization"]["F_I_curve"]["MTH146_4_0001-0031__sweep_0003"]
+    assert fi_saved["spike_count"] == 2
+    assert len(fi_saved["peak_times_s"]) == 2
+    assert len(fi_saved["trough_times_s"]) == 2
+    assert np.isfinite(fi_saved["threshold_vm_mV_mean"])
+    assert np.isfinite(fi_saved["trough_vm_mV_mean"])
+    assert np.isfinite(fi_saved["amplitude_mV_mean"])
+    assert np.isfinite(fi_saved["halfwidth_ms_mean"])
+    summary_csv = pd.read_csv(saved_path.parent / "intrinsic_summary.csv")
+    assert "rheobase_AP_threshold_vm_mV_mean" in summary_csv.columns
+    assert "rheobase_AP_trough_vm_mV_mean" in summary_csv.columns
+    assert "sag_amplitude_mV" in summary_csv.columns
+    assert "rheobase_AP_amplitude_mV_mean" in summary_csv.columns
+    assert "rheobase_AP_halfwidth_ms_mean" in summary_csv.columns
+    char_csv = pd.read_csv(saved_path.parent / "characterization_recordings.csv")
+    assert list(char_csv["recording_id"]) == ["MTH146_4_0001-0031", "MTH146_4_0046-0076"]
+    assert list(char_csv["step_Rheobase_pA"]) == [25., 50.]
+    assert list(char_csv["resting_Vm_mV"]) == [-70., -64.]
+    assert list(char_csv["sag_mV"]) == [0., -8.]
+    assert list(char_csv["sag_amplitude_mV"]) == [0., 8.]
 
 
 def test_sheet_row_chooser_does_not_default_to_first_row(app):

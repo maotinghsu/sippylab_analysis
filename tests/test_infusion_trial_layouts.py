@@ -116,7 +116,7 @@ def test_lfp_followups_attach_to_their_original_trial():
 def movement_record(source, count, value):
     periods = {p: dict(count=count, valid_duration_s=10., rate_hz=count/10.,
                traces={s: dict(events=np.full((count, 3), value)) for s in ("vm", "lfp")})
-               for p in ("pre", "post")}
+               for p in ("early", "late")}
     return dict(metadata=metadata(source=source), movement=dict(trace_time_s=np.arange(3.),
         types=dict(whisker=dict(review="approved", periods=periods))))
 
@@ -127,15 +127,15 @@ def test_movement_trial_threshold_and_followup_association():
     lfp = next(g for g in groups if g["signal"] == "lfp")
     vm = next(g for g in groups if g["signal"] == "vm")
     rate = next(g for g in groups if g["signal"] == "rate")
-    assert np.isnan(lfp["pre_mean"]).all()
+    assert np.isnan(lfp["early_mean"]).all()
     assert lfp["included_event_counts"] == [0, 0]
     assert len(lfp["units"]) == 1 and len(vm["units"]) == len(rate["units"]) == 1
-    np.testing.assert_allclose(vm["pre_mean"], 6.)  # Event pooling within the cell remains.
+    np.testing.assert_allclose(vm["early_mean"], 6.)  # Event pooling within the cell remains.
     later = movement_record("later", 3, 11.)
     later["linked_followup"] = True
     later["metadata"]["baseline_reference"] = dict(session_id="M1_1_0063")
     info = later["movement"]["types"]["whisker"]
-    info["periods"] = dict(followup=info["periods"]["pre"])
+    info["periods"] = dict(followup=info["periods"]["early"])
     attach_followup_movement_groups(groups, records+[later], 3)
     assert np.isnan(lfp["units"][0]["followup"]).all()
     assert (lfp["followup"]["n"] == 0).all() and len(lfp["units"]) == 1
@@ -347,7 +347,7 @@ def test_all_steps_have_docks_and_popup_buttons_and_clear_stale_results(app, tmp
         window.show()
         window.analysis_ready(synthetic_result())
         app.processEvents()
-        assert len(window.dock_workspaces) == 17
+        assert len(window.dock_workspaces) == 18
         assert all(host.docks for host in window.dock_workspaces)
         assert set(window.preview_buttons) == set(window.preview_layouts)
         assert not window.popups  # Loading results does not force popup windows open.

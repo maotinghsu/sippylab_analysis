@@ -5,6 +5,8 @@ import numpy as np
 from matplotlib.figure import Figure
 from scipy.stats import mannwhitneyu
 
+from .infusion_figure_interactive import format_sample_size, format_unit_identity, tag_unit_scatter
+
 
 def compatible_ramp_groups(first, second):
     return (first.get("signal") == second.get("signal") == "ramp"
@@ -73,16 +75,33 @@ def ramp_comparison_figure(comparison):
     for index, (side, color) in enumerate((("first", "#377eb8"), ("second", "#e07b39"))):
         group = comparison[side]
         values = [cell["delta_pA"] for cell in group["cells"]]
+        sample_text = format_sample_size(group["n"], "cell", group["mouse_count"])
+        legend_lbl = f"{condition_label(group)} ({sample_text})"
         if values:
             offsets = np.linspace(-.08, .08, len(values)) if len(values) > 1 else [0.]
-            ax.scatter(index+np.asarray(offsets), values, c=color, alpha=.7, s=28)
+            sc = ax.scatter(index+np.asarray(offsets), values, c=color, alpha=.7, s=28, label=legend_lbl)
+            hover_labels = [
+                format_unit_identity(
+                    cell,
+                    "cell",
+                    extra=(
+                        f"{condition_label(group)} | PRE: {cell['pre_pA']:.4g} pA, "
+                        f"Comp: {cell['comparison_pA']:.4g} pA (Δ = {cell['delta_pA']:+.4g} pA)"
+                    ),
+                )
+                for cell in group["cells"]
+            ]
+            tag_unit_scatter(sc, hover_labels, individual=True, default_visible=True)
             ax.errorbar(index+.16, group["mean_pA"], yerr=group["sem_pA"] if group["n"] > 1 else None,
                         fmt="ko", capsize=5)
+        else:
+            ax.plot([], [], "o", color=color, label=legend_lbl)
     ax.axhline(0, color=".6", linewidth=.8, linestyle="--")
     labels = [condition_label(comparison[side])+f"\nN={comparison[side]['n']} cells; {comparison[side]['mouse_count']} mice"
               for side in ("first", "second")]
     ax.set(xticks=[0, 1], xticklabels=labels, xlim=(-.4, 1.4),
            ylabel=f"Change in ramp rheobase (pA)\n{comparison['change_label']}")
+    ax.legend(fontsize="small")
     test = (f"Two-sided Mann–Whitney U: p={comparison['p_value']:.4g} (unadjusted)"
             if np.isfinite(comparison["p_value"]) else comparison["test_status"])
     fig.suptitle(comparison_title(comparison)+"\nCell changes and mean ± SEM\n"+test)

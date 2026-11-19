@@ -89,10 +89,10 @@ def _sweep(sweep, decision, parameters, levels):
     return result
 
 
-def summarize_sweeps(results, levels, msn):
+def summarize_sweeps(results, levels, msn, custom_selection=False):
     """Identical accepted sweeps for all three metrics; equal available-level weights."""
     selected = [r for r in results.values() if r["accepted"]]
-    if not msn:
+    if not msn and not custom_selection:
         selected = selected[:1]
     valid_levels = [level for level in levels if any(r["current_level_pA"] == level for r in selected)]
     per_level = {str(float(level)): {metric: float(np.mean([r[metric] for r in selected
@@ -104,7 +104,7 @@ def summarize_sweeps(results, levels, msn):
                 valid_level_count=len(valid_levels), expected_level_count=len(levels),
                 accepted_sweep_count=len(selected), rejected_sweep_count=sum(not r["accepted"] for r in results.values()),
                 reason="" if selected else "No accepted complete resistance sweeps",
-                aggregation="equal_level_means" if msn else "first_accepted_selected_step")
+                aggregation="equal_level_means" if (msn or custom_selection) else "first_accepted_selected_step")
 
 
 def _json_value(value):
@@ -134,32 +134,40 @@ def analyze_resistance(recordings, cell_type, decisions=None, selected_current_p
     parameters = parameters_value(parameters)
     decisions = decisions or {}
     msn = cell_type.strip().lower() in MSN_TYPES
+    custom_selection = any(isinstance(d, dict) and d.get("user_selected") for d in decisions.values())
     sweeps = {f"{name}__{key}": sweep for name, entry in recordings.items() for key, sweep in entry.get("sweeps", {}).items()}
     available = set()
-    for sweep in sweeps.values():
+    chosen_levels = []
+    for full_key, sweep in sweeps.items():
         try:
-            available.add(step_level(sweep)[0])
+            lvl = step_level(sweep)[0]
+            available.add(lvl)
+            if custom_selection and decisions.get(full_key, {}).get("accepted", False) and lvl < 0 and lvl not in chosen_levels:
+                chosen_levels.append(lvl)
         except (ValueError, TypeError, KeyError, IndexError):
             pass
     selected = -200 if selected_current_pA not in available and -200 in available else selected_current_pA
-    levels = MSN_LEVELS_PA if msn else np.asarray([selected])
+    if custom_selection and chosen_levels:
+        levels = np.asarray(sorted(chosen_levels), dtype=float)
+    else:
+        levels = MSN_LEVELS_PA if msn else np.asarray([selected])
     results, per_recording = {}, {}
     for name, entry in recordings.items():
         local, used = {}, False
         for key, sweep in entry.get("sweeps", {}).items():
             full_key = f"{name}__{key}"
             value = _sweep(sweep, decisions.get(full_key, sweep.get("QC_decision", {})), parameters, levels)
-            if not msn and value["accepted"]:
+            if not msn and not custom_selection and value["accepted"]:
                 if used:
                     value.update(accepted=False, exclusion_reason="Selected-step method uses first accepted sweep per recording")
                 used = True
             results[full_key] = local[full_key] = value
-        per_recording[name] = dict(summarize_sweeps(local, levels, msn), source=deepcopy(entry.get("source", {})),
+        per_recording[name] = dict(summarize_sweeps(local, levels, msn, custom_selection), source=deepcopy(entry.get("source", {})),
                                   sweep_keys=list(local), clock_at_run_start=deepcopy(entry.get("clock_at_run_start", [])))
     return dict(method_version=METHOD_VERSION, parameters=asdict(parameters),
                 input_signature=analysis_signature(recordings, cell_type, decisions, selected_current_pA, parameters),
                 per_sweep_results=results, per_recording=per_recording,
-                summary=summarize_sweeps(results, levels, msn), QC_decisions=deepcopy(decisions),
+                summary=summarize_sweeps(results, levels, msn, custom_selection), QC_decisions=deepcopy(decisions),
                 assignments={}, units="MOhm", current_denominator="nominal_25pA_level",
                 cell_type=cell_type, requested_selected_current_pA=selected_current_pA)
 

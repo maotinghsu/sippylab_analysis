@@ -7,7 +7,9 @@ import json
 import numpy as np
 import pandas as pd
 from matplotlib.figure import Figure
+from scipy.stats import wilcoxon
 
+from .infusion_figure_interactive import format_sample_size, format_unit_identity, tag_unit_line
 from .infusion_figure_layout import save_exact_figure, set_default_figure_font
 from .infusion_group import validate_source_revisions
 from .infusion_group_membership import GroupExclusions
@@ -187,9 +189,31 @@ def group_pupil_pairs(pairs, interval_s):
     variance = np.divide(np.nansum((matrix-mean)**2, axis=0), count-1,
                          out=np.full(len(indices), np.nan), where=count > 1)
     sem = np.sqrt(np.divide(variance, count, out=np.full(len(indices), np.nan), where=count > 1))
-    return dict(index=indices, time_s=(indices+.5)*interval_s, start_s=indices*interval_s,
+    p_values = np.full(len(indices), np.nan)
+    for j in range(len(indices)):
+        col = matrix[:, j]
+        finite_col = col[np.isfinite(col)]
+        if len(finite_col) >= 2:
+            p_values[j] = 1. if np.all(finite_col == 0) else float(wilcoxon(finite_col, alternative='two-sided').pvalue)
+    time_s = (indices+.5)*interval_s
+    post_mask = time_s >= 0.
+    post_unit_means = np.asarray([
+        float(np.nanmean(row[post_mask])) if post_mask.any() and np.isfinite(row[post_mask]).any() else np.nan
+        for row in matrix
+    ], float)
+    valid_post = post_unit_means[np.isfinite(post_unit_means)]
+    post_stat, post_p, post_status = np.nan, np.nan, 'Insufficient paired mice (need at least 2)'
+    if len(valid_post) >= 2:
+        if np.all(valid_post == 0):
+            post_stat, post_p, post_status = 0., 1., 'All paired differences are zero'
+        else:
+            test_res = wilcoxon(valid_post, alternative='two-sided')
+            post_stat, post_p, post_status = float(test_res.statistic), float(test_res.pvalue), 'ok'
+    return dict(index=indices, time_s=time_s, start_s=indices*interval_s,
                 end_s=(indices+1)*interval_s, mean_difference_z=mean, sem_difference_z=sem,
-                n_mice=count, mouse_ids=[pair['mouse_id'] for pair in usable], differences_z=matrix)
+                n_mice=count, p_value=p_values, post_statistic=post_stat, post_p_value=post_p,
+                post_test_status=post_status, test='Two-sided paired Wilcoxon signed-rank',
+                mouse_ids=[pair['mouse_id'] for pair in usable], differences_z=matrix)
 
 
 def comparison_figure(result, mouse_id=None):
@@ -199,9 +223,20 @@ def comparison_figure(result, mouse_id=None):
     if mouse_id is None:
         ax, counts = fig.subplots(2, 1, sharex=True, gridspec_kw={'height_ratios': [4, 1]})
         group = result['group']
+        pair_by_mouse = {pair['mouse_id']: pair for pair in result.get('pairs', ())}
         for mouse, values in zip(group['mouse_ids'], group['differences_z']):
-            ax.plot(group['time_s'], values, alpha=.35, linewidth=.8, label=mouse)
-        ax.plot(group['time_s'], group['mean_difference_z'], color='black', linewidth=2, label='Mouse mean ± SEM')
+            u_line, = ax.plot(group['time_s'], values, alpha=.35, linewidth=.8)
+            sources = pair_by_mouse.get(mouse, {}).get('sources') or {}
+            coc = sources.get('cocaine', {}).get('session_id', '')
+            sal = sources.get('saline', {}).get('session_id', '')
+            extra = f"Cocaine: {coc} | Saline: {sal}" if (coc or sal) else None
+            tag_unit_line(u_line, format_unit_identity(mouse, 'mouse', extra=extra),
+                          individual=True, default_visible=True)
+        n_valid_mice = (int(np.sum(np.isfinite(group['differences_z']).any(axis=1)))
+                        if len(group['mouse_ids']) and np.ndim(group['differences_z']) == 2 else 0)
+        sample_text = format_sample_size(n_valid_mice, 'mouse')
+        ax.plot(group['time_s'], group['mean_difference_z'], color='black', linewidth=2,
+                label=f'Mouse mean ± SEM ({sample_text})')
         ax.fill_between(group['time_s'], group['mean_difference_z']-group['sem_difference_z'],
                         group['mean_difference_z']+group['sem_difference_z'], color='black', alpha=.15)
         counts.step(group['time_s'], group['n_mice'], where='mid', color='black')
@@ -210,7 +245,11 @@ def comparison_figure(result, mouse_id=None):
         counts.yaxis.set_major_locator(MaxNLocator(integer=True))
         if not np.any(group['n_mice']):
             ax.text(.5, .5, 'No eligible paired mouse bins', transform=ax.transAxes, ha='center')
-        fig.suptitle(title+'\nEqual mouse weights; positive = higher standardized pupil size under cocaine')
+        post_p = group.get('post_p_value', np.nan)
+        stat_note = (f"Two-sided paired Wilcoxon (post-onset mean): p={post_p:.4g}"
+                     if np.isfinite(post_p) else group.get('post_test_status', ''))
+        fig.suptitle(title+'\nEqual mouse weights; positive = higher standardized pupil size under cocaine'
+                     +(f' | {stat_note}' if stat_note else ''))
     else:
         pair = next(pair for pair in result['pairs'] if pair['mouse_id'] == mouse_id)
         top, ax = fig.subplots(2, 1, sharex=True)
@@ -275,7 +314,7 @@ def save_pupil_comparison(result, output_root, save_figures=True, cancel=lambda:
     pd.DataFrame(records, columns=columns).to_csv(folder/'pupil_mouse_bins.csv', index=False)
     group = result['group']
     pd.DataFrame({key: group[key] for key in ('start_s', 'end_s', 'time_s', 'mean_difference_z',
-                  'sem_difference_z', 'n_mice')}).to_csv(folder/'pupil_group_bins.csv', index=False)
+                  'sem_difference_z', 'n_mice', 'p_value')}).to_csv(folder/'pupil_group_bins.csv', index=False)
     audit = {key: result[key] for key in ('schema', 'parameters', 'selection', 'excluded_mouse_ids')}
     audit['pairs'] = [{key: value for key, value in pair.items() if key != 'bins'} for pair in result['pairs']]
     audit.update(formula='cocaine_z - saline_z within mouse, then equal mouse mean',

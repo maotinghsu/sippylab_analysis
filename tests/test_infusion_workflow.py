@@ -347,3 +347,25 @@ def test_closed_pending_qc_can_be_reopened_and_accepted(acquisition):
     bridge.deleteLater()
     QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
     app.processEvents()
+
+
+def test_editable_ap_trough_search_window():
+    from sippylab_analysis.infusion_intrinsic import characterization
+    fs = 20000
+    sweep = step(50, fs=fs)
+    times = np.arange(len(sweep["vm_mV"])) / fs
+    # One AP at 0.8 s, a shallow dip 10 ms later and a deeper dip 30 ms later.
+    sweep["vm_mV"] = (-70 + 100*np.exp(-((times-.8)/.0008)**2)
+                      - 10*np.exp(-((times-.81)/.002)**2) - 20*np.exp(-((times-.83)/.002)**2))
+    short = characterization({"rec__a": sweep}, "MSN", ap_trough_window_ms=15.)
+    long = characterization({"rec__a": sweep}, "MSN", ap_trough_window_ms=40.)
+    assert short["parameters"]["ap_trough_window_ms"] == 15.
+    assert long["parameters"]["ap_trough_window_ms"] == 40.
+    short_row, long_row = short["F_I_curve"]["rec__a"], long["F_I_curve"]["rec__a"]
+    assert short_row["spike_count"] == long_row["spike_count"] == 1
+    assert short_row["trough_times_s"][0] == pytest.approx(.81, abs=.001)
+    assert short_row["trough_vm_mV"][0] == pytest.approx(-80., abs=.5)
+    assert long_row["trough_times_s"][0] == pytest.approx(.83, abs=.001)
+    assert long_row["trough_vm_mV"][0] == pytest.approx(-90., abs=.5)
+    with pytest.raises(ValueError, match="trough search window"):
+        characterization({"rec__a": sweep}, "MSN", ap_trough_window_ms=0.)

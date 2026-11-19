@@ -4,7 +4,7 @@ import re
 from pathlib import Path
 
 import numpy as np
-from .infusion_group_membership import GroupExclusions
+from .infusion_group_membership import GroupExclusions, has_valid_group_metadata, is_explicit_none_value
 
 
 def trial_key(row):
@@ -46,6 +46,7 @@ def select_lfp_trials(rows, group_exclusions=None):
     exclusions = GroupExclusions.from_value(group_exclusions)
     for row in rows:
         if (not exclusions.includes(row, "lfp") or not row.get("include_lfp", True)
+                or not has_valid_group_metadata(row, "lfp")
                 or row.get("baseline_reference", {}).get("role") == "followup"):
             continue
         key = (str(row["mouse_id"]), str(row["treatment"]), format(float(row["dose_mg_kg"]), "g"))
@@ -94,7 +95,7 @@ def lfp_group_records(records, group_exclusions=None):
     if all("lfp_group_selected" in r["metadata"] for r in originals):
         return [r for r in originals if r["metadata"]["lfp_group_selected"]]
     candidates = [r["metadata"] for r in originals if r["metadata"].get("include_lfp", True)]
-    selected = {row["trial_id"] for row in select_lfp_trials(candidates) if row["included"]}
+    selected = {row["trial_id"] for row in select_lfp_trials(candidates, exclusions) if row["included"]}
     return [r for r in originals if trial_fields(r["metadata"])["trial_id"] in selected]
 
 
@@ -108,10 +109,16 @@ def contributing_mice(units, finite):
 def resolve_lfp_regions(rows):
     """Resolve one region per mouse on copied selections, never in source files."""
     regions = {}
-    for row in rows:
+    explicit_none = set()
+    for index, row in enumerate(rows):
         if not (row.get("include_lfp") or row.get("include_movement")):
             continue
-        region = str(row.get("lfp_region") or "").strip().upper()
+        raw_region = str(row.get("lfp_region") or "").strip()
+        if raw_region and is_explicit_none_value(raw_region):
+            row["lfp_region"] = ""
+            explicit_none.add(index)
+            continue
+        region = raw_region.upper()
         region = "RSC" if region == "RSP" else region
         row["lfp_region"] = region
         regions.setdefault(row["mouse_id"], set()).update([region] if region else [])
@@ -119,7 +126,10 @@ def resolve_lfp_regions(rows):
         if len(values) > 1:
             raise ValueError(f"Conflicting LFP regions for mouse {mouse}: {', '.join(sorted(values))}. "
                              "Select recordings with one region or correct their source metadata.")
-    for row in rows:
+    for index, row in enumerate(rows):
+        if index in explicit_none:
+            row.update(trial_fields(row))
+            continue
         values = regions.get(row["mouse_id"], set())
         if not row.get("lfp_region") and len(values) == 1:
             row["lfp_region"] = next(iter(values))

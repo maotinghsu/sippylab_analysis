@@ -31,13 +31,14 @@ class PupilComparisonPanel(QWidget):
         self.cocaine_dose, self.saline_dose = QComboBox(), QComboBox()
         form.addRow('Cocaine dose (mg/kg)', self.cocaine_dose)
         form.addRow('Saline dose (mg/kg)', self.saline_dose)
+        saved_pupil = host.settings.load_pupil_comparison()
         self.interval, self.coverage = QDoubleSpinBox(), QDoubleSpinBox()
         self.interval.setRange(.001, 3600)
         self.interval.setDecimals(3)
-        self.interval.setValue(1.)
+        self.interval.setValue(float(saved_pupil["interval_s"]))
         self.interval.setSuffix(' s')
         self.coverage.setRange(1., 100.)
-        self.coverage.setValue(80.)
+        self.coverage.setValue(float(saved_pupil["min_coverage"]) * 100.)
         self.coverage.setSuffix(' %')
         form.addRow('Bin width', self.interval)
         form.addRow('Minimum valid coverage per recording', self.coverage)
@@ -80,6 +81,7 @@ class PupilComparisonPanel(QWidget):
     def set_catalog(self, rows):
         self.rows = deepcopy(rows)
         self._loading = True
+        saved_pupil = self.host.settings.load_pupil_comparison()
         for side in ('cocaine', 'saline'):
             selector = getattr(self, side+'_dose')
             with QSignalBlocker(selector):
@@ -89,7 +91,11 @@ class PupilComparisonPanel(QWidget):
                                 if treatment(row) == side and eligible_recording(row)})
                 for dose in doses:
                     selector.addItem(f'{dose:g}', dose)
-                if len(doses) == 1:
+                saved_dose = saved_pupil.get(side + '_dose_mg_kg')
+                if saved_dose is not None and any(abs(dose - float(saved_dose)) <= 1e-12 for dose in doses):
+                    idx = next(i for i, dose in enumerate(doses, 1) if abs(dose - float(saved_dose)) <= 1e-12)
+                    selector.setCurrentIndex(idx)
+                elif len(doses) == 1:
                     selector.setCurrentIndex(1)
         self._loading = False
         self.populate_pairs()
@@ -191,6 +197,7 @@ class PupilComparisonPanel(QWidget):
         try:
             parameters, pairs = self.parameters(), self.selections()
             validate_pairs(pairs, parameters)
+            self.host.settings.save_pupil_comparison(asdict(parameters))
         except (ValueError, TypeError) as error:
             self.status.setText(str(error))
             return

@@ -251,7 +251,22 @@ def membrane_resistance(sweeps, cell_type, decisions=None, selected_current_pA=-
     """MSN: equal weight per available level, NOT per sweep or a pooled V–I fit."""
     decisions = decisions or {}
     msn = cell_type.strip().lower() in MSN_TYPES
-    levels = MSN_LEVELS_PA if msn else np.asarray([legacy_selected_level(sweeps, selected_current_pA)])
+    custom_selection = any(isinstance(d, dict) and d.get("user_selected") for d in decisions.values())
+    if custom_selection:
+        chosen_levels = []
+        for key, sweep in sweeps.items():
+            if not decisions.get(key, {}).get("accepted", False):
+                continue
+            try:
+                lvl, _ = step_level(sweep)
+                if lvl < 0 and lvl not in chosen_levels:
+                    chosen_levels.append(lvl)
+            except ValueError:
+                continue
+        levels = np.asarray(sorted(chosen_levels), dtype=float) if chosen_levels else (
+            MSN_LEVELS_PA if msn else np.asarray([legacy_selected_level(sweeps, selected_current_pA)]))
+    else:
+        levels = MSN_LEVELS_PA if msn else np.asarray([legacy_selected_level(sweeps, selected_current_pA)])
     results = {}
     non_msn_used = False
     for key, sweep in sweeps.items():
@@ -265,7 +280,7 @@ def membrane_resistance(sweeps, cell_type, decisions=None, selected_current_pA=-
             level, measured = step_level(sweep)
             result.update(current_level_pA=level, measured_step_pA=measured,
                           baseline_samples=np.asarray([first, start]), injection_samples=np.asarray([start, stop]))
-            if level not in levels:
+            if level >= 0 or level not in levels:
                 raise ValueError("Outside selected resistance levels")
             if not decision.get("accepted", True):
                 raise ValueError(decision.get("reason") or "Rejected in QC")
@@ -276,7 +291,7 @@ def membrane_resistance(sweeps, cell_type, decisions=None, selected_current_pA=-
             injection_mean = float(np.mean(vm[start:stop]))
             # mV / pA -> GOhm; multiply by 1000 for MOhm.
             resistance = 1000 * (injection_mean - baseline_mean) / level
-            if not msn:
+            if not msn and not custom_selection:
                 if non_msn_used:
                     raise ValueError("Legacy selected-step method uses first accepted sweep only")
                 if stop == len(vm):
@@ -294,7 +309,7 @@ def membrane_resistance(sweeps, cell_type, decisions=None, selected_current_pA=-
                            else np.nan for level in levels])
     valid = np.isfinite(by_level)
     return dict(mean_MOhm=float(np.mean(by_level[valid])) if valid.any() else np.nan,
-                method="equal_level_mean_full_500ms" if msn else "legacy_selected_step",
+                method="equal_level_mean_full_500ms" if (msn or custom_selection) else "legacy_selected_step",
                 requested_selected_current_pA=selected_current_pA,
                 current_levels_pA=levels.copy(), resistance_by_level_MOhm=by_level,
                 valid_level_count=int(valid.sum()), expected_level_count=len(levels),
@@ -304,22 +319,30 @@ def membrane_resistance(sweeps, cell_type, decisions=None, selected_current_pA=-
                 missing_levels_pA=levels[~valid], per_sweep_results=results, QC_decisions=decisions)
 
 
-def first_ap(sweep, dvdt_threshold=20., peak_height_mV=-15.):
+def first_ap(sweep, dvdt_threshold=20., peak_height_mV=-15., trough_window_ms=15.):
     """First AP in the injection window, threshold on smoothed dV/dt (mV/ms).
 
     Peak search identifies an AP neighborhood; the saved current/voltage are at
     its threshold sample in the ORIGINAL traces, not at the peak or an average.
     """
+    if not np.isfinite(trough_window_ms) or trough_window_ms <= 0:
+        raise ValueError("AP post-peak trough search window must be positive (ms)")
     _, start, stop = injection_samples(sweep)
     fs = sweep["sampling_rate_hz"]
     vm = np.asarray(sweep["vm_mV"])
     if not np.isfinite(vm[start:stop]).all():
         raise ValueError("Nonfinite Vm in ramp window")
     radius = max(3, round(.005 * fs))
+    trough_radius = max(1, round((float(trough_window_ms) / 1000.) * fs))
     smoothing = max(5, round(.00055 * fs))
     smoothing += smoothing % 2 == 0
-    peaks, _ = find_peaks(vm, height=peak_height_mV, distance=max(1, round(.002 * fs)), prominence=10)
-    for peak in peaks[(peaks >= start) & (peaks < stop)]:
+    if peak_height_mV is None:
+        candidate_peaks, _ = detect_step_aps(sweep, dvdt_threshold=dvdt_threshold,
+                                             peak_height_mV=None, trough_window_ms=trough_window_ms)
+    else:
+        peaks, _ = find_peaks(vm, height=peak_height_mV, distance=max(1, round(.002 * fs)), prominence=10)
+        candidate_peaks = peaks[(peaks >= start) & (peaks < stop)]
+    for peak in candidate_peaks:
         lo, hi = max(0, peak - radius), min(len(vm), peak + radius + 1)
         wave = vm[lo:hi]
         if len(wave) < smoothing:
@@ -335,28 +358,48 @@ def first_ap(sweep, dvdt_threshold=20., peak_height_mV=-15.):
         current = float(sweep["current_pA"][threshold])
         if not np.isfinite(current):
             raise ValueError("Nonfinite measured current at AP threshold")
+        trough_end = min(stop, int(peak) + trough_radius + 1)
+        post_seg = vm[int(peak):trough_end]
+        bad_post = np.flatnonzero(~np.isfinite(post_seg))
+        if len(bad_post):
+            post_seg = post_seg[:bad_post[0]]
+        trough_rel = int(np.argmin(post_seg)) if len(post_seg) > 1 else 0
+        trough_sample = int(peak) + trough_rel if trough_rel > 0 else -1
+        trough_vm = float(vm[trough_sample]) if trough_sample >= 0 else np.nan
         return dict(threshold_sample=threshold, threshold_time_s=threshold / fs,
                     threshold_vm_mV=float(vm[threshold]), rheobase_pA=current,
                     peak_sample=int(peak), peak_vm_mV=float(vm[peak]),
+                    trough_sample=trough_sample,
+                    trough_time_s=trough_sample / fs if trough_sample >= 0 else np.nan,
+                    trough_vm_mV=trough_vm,
+                    trough_window_ms=float(trough_window_ms),
+                    ahp_mV=float(vm[threshold] - trough_vm) if np.isfinite(trough_vm) else np.nan,
                     amplitude_mV=float(vm[peak] - vm[threshold]),
                     peak_upstroke_mV_ms=float(derivative[upstroke]),
                     peak_downstroke_mV_ms=float(np.min(derivative)), smoothing_samples=int(smoothing))
     raise ValueError("No AP meeting peak/prominence and dV/dt criteria in injection window")
 
 
-def ramp_rheobase(sweeps, decisions=None, dvdt_threshold=20.):
+def ramp_rheobase(sweeps, decisions=None, dvdt_threshold=20., trough_window_ms=15.):
     decisions = decisions or {}
     results = {}
     for key, sweep in sweeps.items():
         decision = decisions.get(key, {})
         threshold = float(decision.get("dvdt_threshold_mV_ms", dvdt_threshold))
+        trough_win = float(decision.get("ap_trough_window_ms",
+                           decision.get("trough_window_ms",
+                           sweep.get("ap_trough_window_ms", trough_window_ms))))
         entry = dict(sweep, accepted=False, exclusion_reason="", rheobase_pA=np.nan,
-                     threshold_sample=-1, threshold_vm_mV=np.nan, dvdt_threshold_mV_ms=threshold,
+                     threshold_sample=-1, threshold_vm_mV=np.nan,
+                     trough_sample=-1, trough_time_s=np.nan, trough_vm_mV=np.nan,
+                     trough_window_ms=trough_win, dvdt_threshold_mV_ms=threshold,
                      QC_decision=decision)
         try:
             if not np.isfinite(threshold) or threshold <= 0:
                 raise ValueError("dV/dt threshold must be positive")
-            entry.update(first_ap(sweep, threshold))
+            if not np.isfinite(trough_win) or trough_win <= 0:
+                raise ValueError("AP post-peak trough search window must be positive (ms)")
+            entry.update(first_ap(sweep, threshold, trough_window_ms=trough_win))
             entry["accepted"] = bool(decision.get("accepted", True))
             if not entry["accepted"]:
                 entry["exclusion_reason"] = decision.get("reason") or "Rejected in QC"
@@ -364,16 +407,24 @@ def ramp_rheobase(sweeps, decisions=None, dvdt_threshold=20.):
             entry["exclusion_reason"] = str(error)
         results[key] = entry
     valid = [r["rheobase_pA"] for r in results.values() if r["accepted"]]
+    valid_troughs = [r["trough_vm_mV"] for r in results.values()
+                     if r["accepted"] and np.isfinite(r.get("trough_vm_mV", np.nan))]
     return dict(mean_pA=float(np.mean(valid)) if valid else np.nan, valid_count=len(valid),
-                expected_count=len(results), sweeps=results,
+                expected_count=len(results),
+                trough_vm_mV_mean=float(np.mean(valid_troughs)) if valid_troughs else np.nan,
+                ap_trough_window_ms=float(trough_window_ms),
+                sweeps=results,
                 method="first_AP_dVdt_threshold_measured_current_no_holding_subtraction")
 
 
-def step_ap_properties(sweep, peaks, dvdt_threshold=20.):
+def step_ap_properties(sweep, peaks, dvdt_threshold=20., trough_window_ms=15.):
     """Measure every detected step AP without crossing gaps or neighboring peaks."""
+    if not np.isfinite(trough_window_ms) or trough_window_ms <= 0:
+        raise ValueError("AP post-peak trough search window must be positive (ms)")
     _, start, stop = injection_samples(sweep)
     fs, vm = float(sweep["sampling_rate_hz"]), np.asarray(sweep["vm_mV"], float)
     radius = max(3, round(.005 * fs))
+    trough_radius = max(1, round((float(trough_window_ms) / 1000.) * fs))
     smoothing = max(5, round(.00055 * fs))
     smoothing += smoothing % 2 == 0
     results = {}
@@ -383,25 +434,28 @@ def step_ap_properties(sweep, peaks, dvdt_threshold=20.):
         right = min(stop, int(peaks[index+1]) if index+1 < len(peaks) else stop)
         lo, hi = max(left, peak-radius), min(right, peak+radius+1)
         entry = dict(peak_sample=peak, peak_time_s=peak/fs, peak_vm_mV=float(vm[peak]),
-                     threshold_sample=-1, threshold_vm_mV=np.nan, amplitude_mV=np.nan,
-                     halfwidth_ms=np.nan, half_rise_time_s=np.nan, half_fall_time_s=np.nan,
-                     amplitude_reason="", halfwidth_reason="", dvdt_threshold_mV_ms=dvdt_threshold,
-                     smoothing_samples=int(smoothing))
+                     threshold_sample=-1, threshold_vm_mV=np.nan,
+                     trough_sample=-1, trough_time_s=np.nan, trough_vm_mV=np.nan, ahp_mV=np.nan,
+                     trough_window_ms=float(trough_window_ms),
+                     amplitude_mV=np.nan, halfwidth_ms=np.nan,
+                     half_rise_time_s=np.nan, half_fall_time_s=np.nan,
+                     amplitude_reason="", halfwidth_reason="", trough_reason="",
+                     dvdt_threshold_mV_ms=dvdt_threshold, smoothing_samples=int(smoothing))
         results[str(index)] = entry
         wave = vm[lo:hi]
         if len(wave) < smoothing or not np.isfinite(wave).all():
-            entry["amplitude_reason"] = entry["halfwidth_reason"] = "Incomplete/nonfinite AP neighborhood"
+            entry["amplitude_reason"] = entry["halfwidth_reason"] = entry["trough_reason"] = "Incomplete/nonfinite AP neighborhood"
             continue
         derivative = np.gradient(savgol_filter(wave, smoothing, 3), 1000/fs)
         upstroke = int(np.argmax(derivative[:peak-lo+1]))
         candidates = np.flatnonzero(derivative[:upstroke+1] >= dvdt_threshold)
         if not len(candidates) or candidates[0] == 0:
-            entry["amplitude_reason"] = entry["halfwidth_reason"] = "No complete AP threshold crossing"
+            entry["amplitude_reason"] = entry["halfwidth_reason"] = entry["trough_reason"] = "No complete AP threshold crossing"
             continue
         threshold = lo + int(candidates[0])
         amplitude = float(vm[peak]-vm[threshold])
         if amplitude <= 0 or threshold >= peak:
-            entry["amplitude_reason"] = entry["halfwidth_reason"] = "No positive threshold-to-peak amplitude"
+            entry["amplitude_reason"] = entry["halfwidth_reason"] = entry["trough_reason"] = "No positive threshold-to-peak amplitude"
             continue
         entry.update(threshold_sample=threshold, threshold_vm_mV=float(vm[threshold]), amplitude_mV=amplitude)
         half = vm[threshold] + amplitude/2
@@ -411,6 +465,18 @@ def step_ap_properties(sweep, peaks, dvdt_threshold=20.):
         bad = np.flatnonzero(~np.isfinite(tail))
         if len(bad):
             tail = tail[:bad[0]]
+        trough_tail = tail[:trough_radius + 1]
+        if len(trough_tail) > 1:
+            trough_rel = int(np.argmin(trough_tail))
+            if trough_rel > 0:
+                trough_sample = peak + trough_rel
+                trough_vm = float(vm[trough_sample])
+                entry.update(trough_sample=trough_sample, trough_time_s=trough_sample/fs,
+                             trough_vm_mV=trough_vm, ahp_mV=float(vm[threshold] - trough_vm))
+            else:
+                entry["trough_reason"] = "No post-peak repolarization trough"
+        else:
+            entry["trough_reason"] = "Insufficient samples after peak"
         fall = np.flatnonzero((tail[:-1] >= half) & (tail[1:] < half))
         if not len(rise) or not len(fall):
             entry["halfwidth_reason"] = "Missing half-amplitude crossing before injection/neighbor/gap boundary"
@@ -422,54 +488,246 @@ def step_ap_properties(sweep, peaks, dvdt_threshold=20.):
     return results
 
 
-def characterization(sweeps, cell_type, selected_current_pA=-200, peak_height_mV=-15.):
+def detect_step_aps(sweep, dvdt_threshold=20., peak_height_mV=None, trough_window_ms=15.):
+    """Detect step APs during the current injection period [start, stop) using slope threshold (dV/dt, mV/ms)."""
+    if not np.isfinite(dvdt_threshold) or dvdt_threshold <= 0:
+        raise ValueError("Characterization AP slope threshold (dV/dt) must be positive (mV/ms)")
+    if not np.isfinite(trough_window_ms) or trough_window_ms <= 0:
+        raise ValueError("AP post-peak trough search window must be positive (ms)")
+    _, start, stop = injection_samples(sweep)
+    fs = float(sweep["sampling_rate_hz"])
+    vm = np.asarray(sweep["vm_mV"], dtype=float)
+    min_dist = max(1, round(.002 * fs))
+    radius = max(3, round(.005 * fs))
+    smoothing = max(5, round(.00055 * fs))
+    smoothing += smoothing % 2 == 0
+    segment = vm[start:stop]
+    if peak_height_mV is not None:
+        if not np.isfinite(peak_height_mV):
+            raise ValueError("Characterization AP peak height must be finite (mV)")
+        peaks, _ = find_peaks(segment, height=peak_height_mV, distance=min_dist)
+        candidate_peaks = np.asarray(peaks + start, dtype=int)
+        ap_props = step_ap_properties(sweep, candidate_peaks, dvdt_threshold=dvdt_threshold,
+                                      trough_window_ms=trough_window_ms)
+        return candidate_peaks, ap_props
+
+    if len(segment) < 3:
+        return np.empty(0, dtype=int), {}
+    if np.isfinite(segment).all() and len(segment) >= smoothing:
+        dvdt = np.gradient(savgol_filter(segment, smoothing, 3), 1000. / fs)
+    else:
+        dvdt = np.gradient(segment, 1000. / fs)
+    dvdt_clean = np.where(np.isfinite(dvdt), dvdt, -np.inf)
+    upstrokes, _ = find_peaks(dvdt_clean, height=dvdt_threshold, distance=min_dist)
+    candidate_peaks = []
+    for up in upstrokes:
+        up_idx = start + int(up)
+        win_stop = min(stop, up_idx + radius + 1)
+        win = vm[up_idx:win_stop]
+        if not len(win) or not np.isfinite(win).any():
+            continue
+        local_peaks, _ = find_peaks(win)
+        peak = up_idx + (int(local_peaks[0]) if len(local_peaks) else int(np.nanargmax(win)))
+        if candidate_peaks and peak - candidate_peaks[-1] < min_dist:
+            if vm[peak] > vm[candidate_peaks[-1]]:
+                candidate_peaks[-1] = peak
+        else:
+            candidate_peaks.append(peak)
+    candidate_peaks = np.asarray(candidate_peaks, dtype=int)
+    raw_props = step_ap_properties(sweep, candidate_peaks, dvdt_threshold=dvdt_threshold,
+                                   trough_window_ms=trough_window_ms)
+    confirmed_peaks = np.asarray([entry["peak_sample"] for entry in raw_props.values()
+                                  if entry["threshold_sample"] >= start], dtype=int)
+    ap_props = step_ap_properties(sweep, confirmed_peaks, dvdt_threshold=dvdt_threshold,
+                                  trough_window_ms=trough_window_ms)
+    return confirmed_peaks, ap_props
+
+
+def calculate_sag_and_resting(sweep, level, cell_type, sag_peak_window_s=(0., .1), sag_steady_window_s=(.4, .5)):
+    """Compute resting Vm and voltage sag using configurable early-trough and steady-state windows."""
+    first, start, stop = injection_samples(sweep, baseline=True)
+    vm = np.asarray(sweep["vm_mV"], dtype=float)
+    fs = float(sweep["sampling_rate_hz"])
+    if cell_type == "CIN":
+        cleaned = remove_aps_and_interpolate_legacy(vm.copy(), sampling_rate=fs, peak_height=0, dvdt_threshold=20)
+        vm = np.asarray(cleaned[0] if isinstance(cleaned, tuple) else cleaned, dtype=float)
+    duration_s = (stop - start) / fs
+    p_start, p_end = float(sag_peak_window_s[0]), float(sag_peak_window_s[1])
+    s_start, s_end = float(sag_steady_window_s[0]), float(sag_steady_window_s[1])
+    if not (np.isfinite([p_start, p_end, s_start, s_end]).all()
+            and 0. <= p_start < p_end <= duration_s + 1e-9
+            and 0. <= s_start < s_end <= duration_s + 1e-9):
+        raise ValueError("Sag peak and steady-state windows must be within the injection duration (0 <= start < end <= duration)")
+    p0 = max(start, min(stop - 1, start + int(round(p_start * fs))))
+    p1 = max(p0 + 1, min(stop, start + int(round(p_end * fs)) + 1))
+    s0 = max(start, min(stop - 1, start + int(round(s_start * fs))))
+    s1 = max(s0 + 1, min(stop, start + int(round(s_end * fs))))
+    resting_vm = float(np.nanmean(vm[first:start])) if np.isfinite(vm[first:start]).any() else np.nan
+    early_seg = vm[p0:p1]
+    steady_seg = vm[s0:s1]
+    if not len(early_seg) or not np.isfinite(early_seg).any() or not len(steady_seg) or not np.isfinite(steady_seg).any():
+        return dict(resting_vm_mV=resting_vm, value_mV=np.nan, sag_amplitude_mV=np.nan,
+                    trough_vm_mV=np.nan, trough_sample=-1, trough_time_s=np.nan, steady_vm_mV=np.nan,
+                    peak_window_s=np.asarray([p_start, p_end], float),
+                    steady_window_s=np.asarray([s_start, s_end], float),
+                    peak_samples=np.asarray([p0, p1], int), steady_samples=np.asarray([s0, s1], int))
+    min_rel = int(np.nanargmin(early_seg))
+    trough_sample = p0 + min_rel
+    trough_vm = float(vm[trough_sample])
+    steady_vm = float(np.nanmean(steady_seg))
+    sag_val = float(trough_vm - steady_vm)
+    return dict(resting_vm_mV=resting_vm, value_mV=sag_val, sag_amplitude_mV=float(abs(sag_val)),
+                trough_vm_mV=trough_vm, trough_sample=trough_sample, trough_time_s=trough_sample / fs,
+                steady_vm_mV=steady_vm,
+                peak_window_s=np.asarray([p_start, p_end], float),
+                steady_window_s=np.asarray([s_start, s_end], float),
+                peak_samples=np.asarray([p0, p1], int), steady_samples=np.asarray([s0, s1], int))
+
+
+def _summarize_characterization_subset(rows, detected_props, selected_current_pA, resting, sag_info):
+    firing = sorted({r["current_pA"] for r in rows.values() if r["spike_count"] and r["current_pA"] > 0})
+    rheobase = next((i for i in firing if i + 25 in firing), np.nan)
+    reason = "" if np.isfinite(rheobase) else "No firing level confirmed by APs at the next 25 pA level"
+    per_sweep = {key: detected_props[key] for key, row in rows.items() if row["current_pA"] == rheobase}
+    aps = [ap for sweep in per_sweep.values() for ap in sweep.values()]
+    summary = dict(current_pA=rheobase, confirmation_current_pA=rheobase+25,
+                   detected_ap_count=len(aps), sweep_count=len(per_sweep), per_sweep=per_sweep,
+                   reason=reason, method="equal_AP_mean_at_confirmed_step_rheobase")
+    for field in ("threshold_vm_mV", "trough_vm_mV", "ahp_mV", "amplitude_mV", "halfwidth_ms", "peak_vm_mV"):
+        valid = [ap[field] for ap in aps if np.isfinite(ap.get(field, np.nan))]
+        summary[field+"_mean"] = float(np.mean(valid)) if valid else np.nan
+        summary[field+"_valid_count"] = len(valid)
+    return dict(
+        step_rheobase=dict(Rheobase_pA=rheobase, confirmation_current_pA=rheobase+25,
+                           reason=reason, method="consecutive_25pA_required"),
+        resting_Vm=dict(value_mV=resting, selected_current_pA=selected_current_pA),
+        sag=dict(sag_info, selected_current_pA=selected_current_pA),
+        rheobase_AP_properties=summary,
+        F_I_curve=rows,
+    )
+
+
+def characterization(sweeps, cell_type, selected_current_pA=-200, peak_height_mV=None,
+                     dvdt_threshold_mV_ms=20., decisions=None,
+                     sag_peak_window_s=(0., .1), sag_steady_window_s=(.4, .5),
+                     ap_trough_window_ms=15.):
     """Per-sweep step F-I, resting/sag and AP properties, separate from ramps.
 
-    Rest/sag retain the previous selected-step windows and convention. Step
-    rheobase requires confirmation at the next 25 pA level; unavailable stays NaN.
+    Rest/sag use configurable early-trough and steady-state windows on the
+    selected hyperpolarizing step. Step rheobase requires confirmation at the
+    next 25 pA level; unavailable stays NaN. Each AP trough is the minimum Vm
+    within ``ap_trough_window_ms`` after its peak (bounded by the next AP,
+    injection end, or a data gap).
     """
-    if not np.isfinite(peak_height_mV):
+    if peak_height_mV is not None and not np.isfinite(peak_height_mV):
         raise ValueError("Characterization AP peak height must be finite (mV)")
-    selected_current_pA = legacy_selected_level(sweeps, selected_current_pA)
-    rows, first_aps, detected, resting, sag = {}, {}, {}, np.nan, np.nan
-    rest_found = False
+    if not np.isfinite(dvdt_threshold_mV_ms) or dvdt_threshold_mV_ms <= 0:
+        raise ValueError("Characterization AP slope threshold (dV/dt) must be positive (mV/ms)")
+    ap_trough_window_ms = float(ap_trough_window_ms)
+    if not np.isfinite(ap_trough_window_ms) or ap_trough_window_ms <= 0:
+        raise ValueError("AP post-peak trough search window must be positive (ms)")
+    decisions = decisions or {}
+    rec_sweeps = {}
+    for key, sweep in sweeps.items():
+        rec_id = key.split("__", 1)[0] if "__" in key else "recording"
+        rec_sweeps.setdefault(rec_id, {})[key] = sweep
+    rec_selected_levels = {rec_id: legacy_selected_level(sub, selected_current_pA)
+                           for rec_id, sub in rec_sweeps.items()}
+    default_selected = legacy_selected_level(sweeps, selected_current_pA)
+    rows, first_aps, detected, detected_props = {}, {}, {}, {}
+    empty_sag = lambda: dict(
+        value_mV=np.nan, sag_amplitude_mV=np.nan, trough_vm_mV=np.nan,
+        trough_sample=-1, trough_time_s=np.nan, steady_vm_mV=np.nan,
+        peak_window_s=np.asarray(sag_peak_window_s, float),
+        steady_window_s=np.asarray(sag_steady_window_s, float),
+        peak_samples=np.asarray([0, 0], int), steady_samples=np.asarray([0, 0], int),
+        sweep_key="")
+    rec_rest_sag = {}
     for key, sweep in sweeps.items():
         try:
             first, start, stop = injection_samples(sweep, baseline=True)
             level, measured = step_level(sweep)
         except ValueError:
             continue
-        fs, vm = sweep["sampling_rate_hz"], sweep["vm_mV"]
-        peaks, _ = find_peaks(vm[start:stop], height=peak_height_mV, distance=max(1, round(.002 * fs)))
-        detected[key] = peaks + start
+        fs, vm = float(sweep["sampling_rate_hz"]), np.asarray(sweep["vm_mV"], dtype=float)
+        decision = decisions.get(key, sweep.get("QC_decision", {}))
+        sweep_dvdt = float(decision.get("dvdt_threshold_mV_ms", sweep.get("dvdt_threshold_mV_ms", dvdt_threshold_mV_ms)))
+        if not np.isfinite(sweep_dvdt) or sweep_dvdt <= 0:
+            raise ValueError(f"Sweep {key}: dV/dt slope threshold must be positive (mV/ms)")
+        peaks, ap_props = detect_step_aps(sweep, dvdt_threshold=sweep_dvdt, peak_height_mV=peak_height_mV,
+                                          trough_window_ms=ap_trough_window_ms)
+        detected[key] = peaks
+        detected_props[key] = ap_props
+        peak_samples = np.asarray(peaks, dtype=int)
+        peak_times_s = peak_samples / fs
+        peak_vm_mV = np.asarray(vm[peak_samples], dtype=float) if len(peak_samples) else np.empty(0, dtype=float)
+        threshold_samples = np.asarray([ap["threshold_sample"] for ap in ap_props.values()
+                                        if ap.get("threshold_sample", -1) >= 0], dtype=int)
+        threshold_times_s = threshold_samples / fs
+        threshold_vm_mV = (np.asarray(vm[threshold_samples], dtype=float)
+                           if len(threshold_samples) else np.empty(0, dtype=float))
+        trough_samples = np.asarray([ap["trough_sample"] for ap in ap_props.values()
+                                     if ap.get("trough_sample", -1) >= 0], dtype=int)
+        trough_times_s = trough_samples / fs
+        trough_vm_mV = (np.asarray(vm[trough_samples], dtype=float)
+                        if len(trough_samples) else np.empty(0, dtype=float))
+        sweep_ap_means = {}
+        for field in ("threshold_vm_mV", "trough_vm_mV", "ahp_mV", "amplitude_mV", "halfwidth_ms"):
+            vals = [ap[field] for ap in ap_props.values() if np.isfinite(ap.get(field, np.nan))]
+            sweep_ap_means[field+"_mean"] = float(np.mean(vals)) if vals else np.nan
+            sweep_ap_means[field+"_valid_count"] = len(vals)
         rows[key] = dict(current_pA=level, measured_step_pA=measured,
-                         spike_count=len(peaks), rate_Hz=len(peaks) / ((stop - start) / fs))
-        if not rest_found and level == selected_current_pA and stop < len(vm):
-            resting, _, sag = legacy_step_properties(sweep, level, cell_type)
-            rest_found = True
+                         spike_count=len(peak_samples), rate_Hz=len(peak_samples) / ((stop - start) / fs),
+                         dvdt_threshold_mV_ms=sweep_dvdt, ap_trough_window_ms=ap_trough_window_ms,
+                         peak_samples=peak_samples, peak_times_s=peak_times_s, peak_vm_mV=peak_vm_mV,
+                         threshold_samples=threshold_samples, threshold_times_s=threshold_times_s,
+                         threshold_vm_mV=threshold_vm_mV,
+                         trough_samples=trough_samples, trough_times_s=trough_times_s,
+                         trough_vm_mV=trough_vm_mV, **sweep_ap_means)
+        rec_id = key.split("__", 1)[0] if "__" in key else "recording"
+        rec_sel = rec_selected_levels.get(rec_id, default_selected)
+        if level == rec_sel and stop <= len(vm) and rec_id not in rec_rest_sag:
+            rs = calculate_sag_and_resting(sweep, level, cell_type,
+                                           sag_peak_window_s=sag_peak_window_s,
+                                           sag_steady_window_s=sag_steady_window_s)
+            rs_copy = dict(rs, sweep_key=key)
+            rs_copy.pop("resting_vm_mV", None)
+            rec_rest_sag[rec_id] = (rs["resting_vm_mV"], rs_copy)
         try:
-            first_aps[key] = dict(first_ap(sweep, peak_height_mV=peak_height_mV), step_current_pA=level)
+            first_aps[key] = dict(first_ap(sweep, dvdt_threshold=sweep_dvdt, peak_height_mV=peak_height_mV,
+                                           trough_window_ms=ap_trough_window_ms),
+                                  step_current_pA=level)
         except ValueError:
             pass
-    firing = sorted({r["current_pA"] for r in rows.values() if r["spike_count"] and r["current_pA"] > 0})
-    rheobase = next((i for i in firing if i + 25 in firing), np.nan)
-    reason = "" if np.isfinite(rheobase) else "No firing level confirmed by APs at the next 25 pA level"
-    per_sweep = {key: step_ap_properties(sweeps[key], detected[key])
-                 for key, row in rows.items() if row["current_pA"] == rheobase}
-    aps = [ap for sweep in per_sweep.values() for ap in sweep.values()]
-    summary = dict(current_pA=rheobase, confirmation_current_pA=rheobase+25,
-                   detected_ap_count=len(aps), sweep_count=len(per_sweep), per_sweep=per_sweep,
-                   reason=reason, method="equal_AP_mean_at_confirmed_step_rheobase")
-    for field in ("amplitude_mV", "halfwidth_ms"):
-        valid = [ap[field] for ap in aps if np.isfinite(ap[field])]
-        summary[field+"_mean"] = float(np.mean(valid)) if valid else np.nan
-        summary[field+"_valid_count"] = len(valid)
-    return dict(step_rheobase=dict(Rheobase_pA=rheobase, confirmation_current_pA=rheobase+25,
-                                  reason=reason, method="consecutive_25pA_required"),
-                resting_Vm=dict(value_mV=resting, selected_current_pA=selected_current_pA),
-                sag=dict(value_mV=sag, selected_current_pA=selected_current_pA),
-                AP_properties=first_aps, rheobase_AP_properties=summary, F_I_curve=rows,
-                parameters=dict(peak_height_mV=float(peak_height_mV)))
+    rec_ids = list(dict.fromkeys(k.split("__", 1)[0] if "__" in k else "recording" for k in rows))
+    per_recording = {}
+    for rec_id in rec_ids:
+        sub_rows = {k: v for k, v in rows.items() if (k.split("__", 1)[0] if "__" in k else "recording") == rec_id}
+        sub_props = {k: detected_props[k] for k in sub_rows}
+        rec_sel = rec_selected_levels.get(rec_id, default_selected)
+        r_rest, r_sag = rec_rest_sag.get(rec_id, (np.nan, empty_sag()))
+        per_recording[rec_id] = _summarize_characterization_subset(
+            sub_rows, sub_props, rec_sel, r_rest, r_sag)
+    if rec_ids:
+        primary_id = rec_ids[0]
+        primary = per_recording[primary_id]
+        overall = dict(
+            step_rheobase=dict(primary["step_rheobase"], recording_id=primary_id),
+            resting_Vm=dict(primary["resting_Vm"], recording_id=primary_id),
+            sag=dict(primary["sag"], recording_id=primary_id),
+            rheobase_AP_properties=dict(primary["rheobase_AP_properties"], recording_id=primary_id),
+            F_I_curve=rows,
+        )
+    else:
+        overall = _summarize_characterization_subset({}, {}, default_selected, np.nan, empty_sag())
+    parameters = dict(dvdt_threshold_mV_ms=float(dvdt_threshold_mV_ms),
+                      ap_trough_window_ms=ap_trough_window_ms,
+                      sag_peak_window_s=np.asarray(sag_peak_window_s, float),
+                      sag_steady_window_s=np.asarray(sag_steady_window_s, float),
+                      fi_current_range_pA=np.asarray([-200., 200.], float))
+    if peak_height_mV is not None:
+        parameters["peak_height_mV"] = float(peak_height_mV)
+    return dict(overall, AP_properties=first_aps, per_recording=per_recording, parameters=parameters)
 
 
 def classify_optopatch(recordings, initial_type, genotype, eligibility="unknown",

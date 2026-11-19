@@ -63,7 +63,7 @@ def test_movement_intervals_half_open_zero_and_missing_coverage():
 def test_movement_bins_pool_exposure_then_weight_mice_and_deduplicate_sources():
     first = movement()
     second, third, duplicate = deepcopy(first), deepcopy(first), deepcopy(first)
-    second["metadata"]["session_id"] = "R2"
+    second["metadata"].update(session_id="R2", source_recording_id="R2", acquisition_start="2026-09-24T11:00:00")
     third["metadata"]["mouse_id"] = "M2"
     duplicate["metadata"]["raw_cell_id"] = "5"
     for record, count, seconds in ((first, 1, 5), (second, 3, 4), (third, 0, 5)):
@@ -71,10 +71,39 @@ def test_movement_bins_pool_exposure_then_weight_mice_and_deduplicate_sources():
         bins["count"][0], bins["valid_duration_s"][0], bins["rate_hz"][0] = count, seconds, count/seconds
     groups = build_movement_bin_groups([first, second, third, duplicate])
     group = next(g for g in groups if g["movement_type"] == "whisker")
+    # First infusion only per mouse/treatment: M1 uses `first` (1/5=0.2), NOT `second` (later Cocaine) or `duplicate`
     assert len(group["units"]) == 2
-    assert group["units"][0]["rate_hz"][0] == pytest.approx(4/9)
-    assert group["mean"][0] == pytest.approx(2/9)
+    assert group["units"][0]["rate_hz"][0] == pytest.approx(0.2)
+    assert group["mean"][0] == pytest.approx(0.1)
     assert group["contributing_mice"][0] == 2
+
+    # Switching treatment in the same animal (Saline -> Cocaine -> Cocaine) allows the first Saline and first Cocaine
+    sal = movement()
+    sal["metadata"].update(session_id="R1", source_recording_id="R1", raw_cell_id="1",
+                           treatment="Saline", dose_mg_kg="0", acquisition_start="2026-09-24T09:00:00")
+    sal["movement"]["types"]["whisker"]["bins"]["count"][0] = 2
+    sal["movement"]["types"]["whisker"]["bins"]["valid_duration_s"][0] = 5.0
+    sal["movement"]["types"]["whisker"]["bins"]["rate_hz"][0] = 0.4
+
+    coc1 = deepcopy(first)
+    coc1["metadata"].update(session_id="R2", source_recording_id="R2", raw_cell_id="2",
+                            treatment="Cocaine", dose_mg_kg="10", acquisition_start="2026-09-24T10:00:00")
+    coc1["movement"]["types"]["whisker"]["bins"]["count"][0] = 4
+    coc1["movement"]["types"]["whisker"]["bins"]["valid_duration_s"][0] = 5.0
+    coc1["movement"]["types"]["whisker"]["bins"]["rate_hz"][0] = 0.8
+
+    coc2 = deepcopy(first)
+    coc2["metadata"].update(session_id="R3", source_recording_id="R3", raw_cell_id="3",
+                            treatment="Cocaine", dose_mg_kg="10", acquisition_start="2026-09-24T11:00:00")
+    coc2["movement"]["types"]["whisker"]["bins"]["count"][0] = 1
+    coc2["movement"]["types"]["whisker"]["bins"]["valid_duration_s"][0] = 5.0
+    coc2["movement"]["types"]["whisker"]["bins"]["rate_hz"][0] = 0.2
+
+    switched_groups = build_movement_bin_groups([coc2, sal, coc1])
+    sal_grp = next(g for g in switched_groups if g["movement_type"] == "whisker" and g["treatment"] == "Saline")
+    coc_grp = next(g for g in switched_groups if g["movement_type"] == "whisker" and g["treatment"] == "Cocaine")
+    assert len(sal_grp["units"]) == 1 and sal_grp["units"][0]["rate_hz"][0] == pytest.approx(0.4)
+    assert len(coc_grp["units"]) == 1 and coc_grp["units"][0]["rate_hz"][0] == pytest.approx(0.8)
 
 
 def ramp_record(session_id, pre, post, following=None, reject=()):
@@ -350,9 +379,9 @@ def test_category_exports_include_bins_and_correct_schema(tmp_path):
     assert folder.parent.name == "Movement"
     assert (folder/"movement_bins_recordings.csv").is_file()
     assert not (folder/"ramps.csv").exists() and not (folder/"moving_groups.csv").exists()
-    assert json.loads((folder/"complete.json").read_text())["schema"] == "infusion_group_v13"
+    assert json.loads((folder/"complete.json").read_text())["schema"] == "infusion_group_v14"
     with h5py.File(folder/"group_results.h5") as handle:
-        assert handle.attrs["schema_version"] == "infusion_group_v13"
+        assert handle.attrs["schema_version"] == "infusion_group_v14"
     assert list(folder.rglob("*.png")) and list(folder.rglob("*.svg"))
 
 

@@ -289,3 +289,61 @@ def test_source_revision_changes_block_apply_and_export(app, tmp_path, monkeypat
         assert not (tmp_path/'rejected.csv').exists()
     finally:
         dispose(editor, app)
+
+
+def test_intermediate_and_group_pupil_likelihood_and_geometry_controls(app, tmp_path, acquisition):
+    from sippylab_analysis.infusion_gui import InfusionQC
+    from sippylab_analysis.infusion_trimming import apply_exclusions, validate_exclusions
+
+    session = aligned_session(acquisition)
+    tracking = session['video']['cam0']['tracking']
+    scorer = tracking.columns[0][0]
+    # Frame 30: nictitating membrane compresses horizontal axis (10 px) vs vertical axis (20 px)
+    tracking.loc[30, (scorer, 'Pupil_up', 'x')] = 30.0
+    tracking.loc[30, (scorer, 'Pupil_up', 'y')] = 10.0
+    tracking.loc[30, (scorer, 'Pupil_down', 'x')] = 30.0
+    tracking.loc[30, (scorer, 'Pupil_down', 'y')] = 30.0
+    tracking.loc[30, (scorer, 'Pupil_left', 'x')] = 25.0
+    tracking.loc[30, (scorer, 'Pupil_left', 'y')] = 20.0
+    tracking.loc[30, (scorer, 'Pupil_right', 'x')] = 35.0
+    tracking.loc[30, (scorer, 'Pupil_right', 'y')] = 20.0
+    for bp in ('Pupil_up', 'Pupil_down', 'Pupil_left', 'Pupil_right'):
+        tracking.loc[30, (scorer, bp, 'likelihood')] = 0.85
+
+    # Frame 31: Pupil_left has likelihood 0.35 (between 0.25 and 0.50)
+    tracking.loc[31, (scorer, 'Pupil_left', 'likelihood')] = 0.35
+
+    apply_exclusions(session, [dict(start_s=0.1, end_s=0.2, scope='all', reason='artifact')], reviewed=True)
+    qc = InfusionQC(session, allow_accept=True)
+    try:
+        qc.apply_pupil_settings(dict(pupil_close_p=0.50, pupil_geometry_fix=True, pupil_axis_ratio_thresh=0.80))
+        assert session['video']['cam0']['metrics'].loc[30, 'pupil_px'] == pytest.approx(20.0)
+        validate_exclusions(session)
+        qc.apply_pupil_settings(dict(pupil_close_p=0.50, pupil_geometry_fix=False, pupil_axis_ratio_thresh=0.80))
+        assert session['video']['cam0']['metrics'].loc[30, 'pupil_px'] == pytest.approx(15.0)
+        validate_exclusions(session)
+    finally:
+        dispose(qc, app)
+
+    # Group analysis viewer: adjust likelihood and geometry fix without mutating session
+    saved_metrics = session['video']['cam0']['metrics'].copy(deep=True)
+    store = settings(tmp_path)
+    viewer = GroupTrackingPreview(session, store, row=row())
+    try:
+        viewer.units.setCurrentIndex(1)  # Raw units (px)
+        editor = viewer.pupil_editor
+        editor.geometry_fix_check.setChecked(True)
+        editor.pupil_p_spin.setValue(0.50)
+        assert editor.preview()
+        assert editor.display_data['pupil_px'][30] == pytest.approx(20.0)
+        viewer.seek(31, force=True)
+        assert len(viewer.scatter.data) == 5  # Pupil_left (0.35 < 0.50) hidden
+        editor.pupil_p_spin.setValue(0.25)
+        editor.geometry_fix_check.setChecked(False)
+        assert editor.preview()
+        assert editor.display_data['pupil_px'][30] == pytest.approx(15.0)
+        viewer.seek(31, force=True)
+        assert len(viewer.scatter.data) == 6  # Pupil_left (0.35 >= 0.25) shown
+        pd.testing.assert_frame_equal(session['video']['cam0']['metrics'], saved_metrics)
+    finally:
+        dispose(viewer, app)

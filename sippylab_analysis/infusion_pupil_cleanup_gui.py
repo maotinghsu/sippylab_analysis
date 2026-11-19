@@ -7,7 +7,13 @@ from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
     QLabel, QCheckBox, QDoubleSpinBox, QPushButton, QTableWidget, QTableWidgetItem,
     QAbstractItemView, QHeaderView, QStyledItemDelegate)
 
-from .infusion_pupil_cleanup import PupilCleanupParameters, clean_pupil, detected_blinks
+from .dlc_kinematics import PUPIL_AXIS_RATIO_THRESH, PUPIL_CLOSE_P
+from .infusion_pupil_cleanup import (
+    PupilCleanupParameters,
+    clean_pupil,
+    detected_blinks,
+    raw_pupil_from_tracking,
+)
 from .infusion_trimming import analysis_view
 
 
@@ -33,6 +39,7 @@ class PupilBlinkEditor(QWidget):
         self.display_data = clean_pupil(session, self.applied_parameters)
         self.applied_parameters = PupilCleanupParameters(**deepcopy(self.display_data['parameters']))
         self.selection = None
+        self._custom_pupil_tracking = self.applied_parameters.pupil_close_p is not None
         self.setMinimumWidth(360)
         root = QVBoxLayout(self)
         help_text = QLabel('Remove blink dips, then linearly interpolate between valid samples. '
@@ -42,6 +49,28 @@ class PupilBlinkEditor(QWidget):
         self.enabled = QCheckBox('Enable pupil blink cleanup for this recording')
         root.addWidget(self.enabled)
         form = QFormLayout()
+        self.pupil_p_spin = QDoubleSpinBox()
+        self.pupil_p_spin.setRange(0.05, 0.99)
+        self.pupil_p_spin.setDecimals(2)
+        self.pupil_p_spin.setSingleStep(0.05)
+        self.pupil_p_spin.setToolTip('Per-keypoint DLC likelihood threshold for Pupil_up/down/left/right.')
+        form.addRow('Pupil likelihood threshold', self.pupil_p_spin)
+
+        self.geometry_fix_check = QCheckBox('Membrane geometry fix (rescue from valid axis)')
+        self.geometry_fix_check.setChecked(True)
+        form.addRow('', self.geometry_fix_check)
+
+        self.axis_ratio_spin = QDoubleSpinBox()
+        self.axis_ratio_spin.setRange(0.50, 0.98)
+        self.axis_ratio_spin.setDecimals(2)
+        self.axis_ratio_spin.setSingleStep(0.05)
+        self.axis_ratio_spin.setToolTip('Min/max pupil axis ratio threshold for nictitating-membrane detection.')
+        form.addRow('Axis ratio threshold', self.axis_ratio_spin)
+
+        self.detect_axis_mismatch_check = QCheckBox('Flag axis mismatch frames as blink intervals')
+        self.detect_axis_mismatch_check.setChecked(False)
+        form.addRow('', self.detect_axis_mismatch_check)
+
         self.pre, self.post, self.maximum = QDoubleSpinBox(), QDoubleSpinBox(), QDoubleSpinBox()
         for spin in (self.pre, self.post):
             spin.setRange(0, 60000)
@@ -101,12 +130,50 @@ class PupilBlinkEditor(QWidget):
         self.set_controls(self.applied_parameters)
         for spin in (self.pre, self.post, self.maximum):
             spin.valueChanged.connect(self.mark_draft)
+        self.pupil_p_spin.valueChanged.connect(self._on_pupil_tracking_control_changed)
+        self.geometry_fix_check.toggled.connect(self._on_pupil_tracking_control_changed)
+        self.axis_ratio_spin.valueChanged.connect(self._on_pupil_tracking_control_changed)
+        self.detect_axis_mismatch_check.toggled.connect(self._on_pupil_tracking_control_changed)
         self.enabled.toggled.connect(self.mark_draft)
         self.table.itemChanged.connect(self.table_changed)
         self.table.itemSelectionChanged.connect(self.select_row)
         self.describe('Applied')
 
+    def _session_pupil_defaults(self):
+        saved = self.session.get('video', {}).get('cam0', {}).get('pupil_settings', {}) or {}
+        return dict(
+            pupil_close_p=float(saved.get('pupil_close_p', PUPIL_CLOSE_P)),
+            geometry_fix=bool(saved.get('pupil_geometry_fix', True)),
+            axis_ratio_thresh=float(saved.get('pupil_axis_ratio_thresh', PUPIL_AXIS_RATIO_THRESH)),
+        )
+
+    def active_pupil_close_p(self):
+        return float(self.pupil_p_spin.value())
+
+    def _on_pupil_tracking_control_changed(self, *_):
+        self._custom_pupil_tracking = True
+        self.axis_ratio_spin.setEnabled(self.geometry_fix_check.isChecked() or self.detect_axis_mismatch_check.isChecked())
+        self.mark_draft()
+        self.overlay_changed.emit()
+
     def set_controls(self, parameters):
+        defaults = self._session_pupil_defaults()
+        self._custom_pupil_tracking = parameters.pupil_close_p is not None
+        for widget in (self.pupil_p_spin, self.geometry_fix_check, self.axis_ratio_spin, self.detect_axis_mismatch_check):
+            widget.blockSignals(True)
+        self.pupil_p_spin.setValue(
+            float(parameters.pupil_close_p) if parameters.pupil_close_p is not None else defaults['pupil_close_p']
+        )
+        self.geometry_fix_check.setChecked(
+            bool(parameters.geometry_fix) if parameters.pupil_close_p is not None else defaults['geometry_fix']
+        )
+        self.axis_ratio_spin.setValue(
+            float(parameters.axis_ratio_thresh) if parameters.pupil_close_p is not None else defaults['axis_ratio_thresh']
+        )
+        self.detect_axis_mismatch_check.setChecked(bool(parameters.detect_axis_mismatch))
+        for widget in (self.pupil_p_spin, self.geometry_fix_check, self.axis_ratio_spin, self.detect_axis_mismatch_check):
+            widget.blockSignals(False)
+        self.axis_ratio_spin.setEnabled(self.geometry_fix_check.isChecked() or self.detect_axis_mismatch_check.isChecked())
         self.enabled.setChecked(parameters.enabled)
         self.pre.setValue(parameters.pre_s * 1000)
         self.post.setValue(parameters.post_s * 1000)
@@ -138,6 +205,18 @@ class PupilBlinkEditor(QWidget):
                           end_s=float(self.table.item(i, 2).text()),
                           enabled=self.table.item(i, 0).checkState() == Qt.Checked,
                           source=self.table.item(i, 3).text()) for i in range(self.table.rowCount())]
+        if self._custom_pupil_tracking:
+            return PupilCleanupParameters(
+                self.enabled.isChecked(),
+                self.pre.value()/1000,
+                self.post.value()/1000,
+                self.maximum.value(),
+                intervals,
+                pupil_close_p=float(self.pupil_p_spin.value()),
+                geometry_fix=bool(self.geometry_fix_check.isChecked()),
+                axis_ratio_thresh=float(self.axis_ratio_spin.value()),
+                detect_axis_mismatch=bool(self.detect_axis_mismatch_check.isChecked()),
+            ).validate()
         return PupilCleanupParameters(self.enabled.isChecked(), self.pre.value()/1000,
             self.post.value()/1000, self.maximum.value(), intervals).validate()
 
@@ -217,7 +296,29 @@ class PupilBlinkEditor(QWidget):
         self.preview()
 
     def restore_detected(self):
-        defaults = PupilCleanupParameters(enabled=self.enabled.isChecked(),
-            intervals=detected_blinks(analysis_view(self.session)['video_metrics']))
+        if self._custom_pupil_tracking and self.session.get('video', {}).get('cam0', {}).get('tracking') is not None:
+            metrics = raw_pupil_from_tracking(
+                self.session,
+                pupil_close_p=float(self.pupil_p_spin.value()),
+                geometry_fix=bool(self.geometry_fix_check.isChecked()),
+                axis_ratio_thresh=float(self.axis_ratio_spin.value()),
+            )
+            intervals = detected_blinks(
+                metrics,
+                include_axis_mismatch=bool(self.detect_axis_mismatch_check.isChecked()),
+            )
+            defaults = PupilCleanupParameters(
+                enabled=self.enabled.isChecked(),
+                intervals=intervals,
+                pupil_close_p=float(self.pupil_p_spin.value()),
+                geometry_fix=bool(self.geometry_fix_check.isChecked()),
+                axis_ratio_thresh=float(self.axis_ratio_spin.value()),
+                detect_axis_mismatch=bool(self.detect_axis_mismatch_check.isChecked()),
+            )
+        else:
+            defaults = PupilCleanupParameters(
+                enabled=self.enabled.isChecked(),
+                intervals=detected_blinks(analysis_view(self.session)['video_metrics']),
+            )
         self.set_controls(defaults)
         self.mark_draft()

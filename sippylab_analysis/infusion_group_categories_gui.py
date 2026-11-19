@@ -6,7 +6,7 @@ from pathlib import Path
 from PyQt5.QtCore import Qt, QSignalBlocker
 from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QTabWidget, QGroupBox,
                             QLabel, QComboBox, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView,
-                            QFileDialog)
+                            QFileDialog, QCheckBox)
 
 from .infusion_group import GroupParameters
 from .infusion_group_ramps import row_identity
@@ -24,9 +24,10 @@ CATEGORIES = {
                     ("movement_rates", "Whisker / face intervals"), ("movement_results", "Movement groups"))),
     "infusion": ("Infusion-aligned Vm/LFP analysis", (("intervals", "Vm / firing-rate intervals"),
                     ("vm", "Moving summaries / compare"), ("power", "Power / heatmaps"),
-                    ("variability", "PRE / POST SD"))),
+                    ("variability", "PRE / POST SD"),
+                    ("recording_intervals", "Post-infusion recording intervals"))),
     "intrinsic": ("Intrinsic property analysis", (("ramp", "Ramp rheobase"),
-                    ("resistance", "Resistance analysis"), ("intrinsic", "Intrinsic properties"), ("optopatch", "Optopatch"),
+                    ("resistance", "Passive membrane properties"), ("intrinsic", "Intrinsic properties"), ("optopatch", "Optopatch"),
                     ("traces", "Vm / LFP preview"))),
 }
 
@@ -100,7 +101,7 @@ class CategoryWorkflow:
         if hasattr(self, "save_button"):
             if self.resistance_active():
                 self.run_button.setEnabled(self.worker is None)
-                self.run_button.setText("Run resistance analysis")
+                self.run_button.setText("Run passive membrane analysis")
                 self.save_button.setText("Export resistance results…")
                 self.save_button.setEnabled(self.resistance_panel.result is not None and self.worker is None)
                 return
@@ -167,10 +168,20 @@ class CategoryWorkflow:
         self.trace_view.addItem("Recorded Vm / filtered LFP", "recorded")
         self.trace_view.addItem("LFP before / after filtering", "lfp_filter")
         self.pages["traces"].insertWidget(1, self.trace_view)
-        button = QPushButton("Edit LFP band-pass settings…")
-        button.clicked.connect(lambda: self.show_page("power"))
-        self.pages["traces"].insertWidget(2, button)
-        self.edit_controls.extend([self.trace_view, button])
+        trace_filter_bar = QWidget()
+        trace_filter_row = QHBoxLayout(trace_filter_bar)
+        trace_filter_row.setContentsMargins(0, 0, 0, 0)
+        self.trace_filter_enabled = QCheckBox("Band-pass LFP (zero phase)")
+        self.trace_filter_enabled.setChecked(self.filter_enabled.isChecked())
+        self.trace_filter_enabled.toggled.connect(self.sync_lfp_filter_enabled)
+        trace_filter_row.addWidget(self.trace_filter_enabled)
+        trace_filter_row.addWidget(QLabel("LFP low cutoff (Hz)"))
+        self.trace_lfp_low_spin = self.add_analysis_spin(trace_filter_row, "lfp_low_hz", .01, 10000, shared=True)
+        trace_filter_row.addWidget(QLabel("High cutoff (Hz)"))
+        self.trace_lfp_high_spin = self.add_analysis_spin(trace_filter_row, "lfp_high_hz", .02, 10000, shared=True)
+        trace_filter_row.addStretch(1)
+        self.pages["traces"].insertWidget(2, trace_filter_bar)
+        self.edit_controls.extend([self.trace_view, self.trace_filter_enabled])
         self.trace_view.currentIndexChanged.connect(lambda: self.clear_preview("traces"))
         self.selectors["traces"].currentIndexChanged.connect(lambda: self.clear_preview("traces"))
         self.build_ramp_link_controls()
@@ -262,8 +273,11 @@ class CategoryWorkflow:
             self.show_error("Trace start must be before trace end")
             return
         # A native preview depends only on filtering, not on unrelated analysis periods.
-        p = GroupParameters(lfp_filter_enabled=self.filter_enabled.isChecked(),
-            lfp_low_hz=self.spins["lfp_low_hz"].value(), lfp_high_hz=self.spins["lfp_high_hz"].value())
+        p = GroupParameters(lfp_filter_enabled=self.trace_filter_enabled.isChecked(),
+            lfp_low_hz=self.trace_lfp_low_spin.value(), lfp_high_hz=self.trace_lfp_high_spin.value())
+        if p.lfp_filter_enabled and (p.lfp_low_hz <= 0 or p.lfp_low_hz >= p.lfp_high_hz):
+            self.show_error("LFP bandpass cutoffs must satisfy 0 < low < high (Hz)")
+            return
         choice = dict(kind="trace", view=self.trace_view.currentData(), index=0, signal="vm",
                       title=row_label(row))
         def ready(data):

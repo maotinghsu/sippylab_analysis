@@ -18,17 +18,21 @@ from PyQt5.QtGui import QPainterPath, QColor
 from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
                             QLineEdit, QFileDialog, QInputDialog, QMessageBox,
                             QPlainTextEdit, QProgressBar, QDialog, QComboBox,
-                            QSplitter, QSlider, QGraphicsPathItem, QCheckBox, QFormLayout)
+                            QSplitter, QSlider, QGraphicsPathItem, QCheckBox, QFormLayout,
+                            QDoubleSpinBox, QSpinBox)
 
+from .dlc_kinematics import PUPIL_CLOSE_P, PUPIL_AXIS_RATIO_THRESH
 from .video_session import (load_session, tracking_candidates, validate_tracking,
-                            analyze_session, save_result, atomic_json, read_json,
+                            analyze_session, recompute_video_result_pupil,
+                            save_result, atomic_json, read_json,
                             video_identity, RISE, FALL)
 from .pupil_face_qc import DLC_QC_BODY_COLORS
 from .video_storage import (DEFAULT_CACHE_ROOT, RecordingInfo, parse_recording_info,
                             stage_recording, reserve_session_folder, reserve_run,
                             publish_tracking, copy_verified, cleanup_cache, cache_lock)
 
-from .video_dlc import check_dlc_environment, dlc_process_environment, DLCUnavailable, unavailable_message
+from .video_dlc import (check_dlc_environment, dlc_process_environment, DLCUnavailable, unavailable_message,
+                        model_selection, tracking_matches_model, newer_trained_config)
 
 COLORS = dict(pupil=(220, 130, 30), whisker=DLC_QC_BODY_COLORS["Whisker_1"],
               face=DLC_QC_BODY_COLORS["face_2"], piezo=(220, 130, 230))
@@ -84,6 +88,119 @@ class RecordingInfoDialog(QDialog):
             self.info = self.read_info()
         except ValueError as error:
             QMessageBox.warning(self, "Recording details", str(error))
+            return
+        self.accept()
+
+
+class RefinementOptionsDialog(QDialog):
+    """Configure outlier frame selection before launching DeepLabCut refinement."""
+    ALGORITHMS = (
+        ("Low likelihood (uncertain)", "uncertain"),
+        ("Manual (selected / marked frames)", "manual"),
+        ("Pupil axis mismatch (nictitating membrane)", "axis_mismatch"),
+        ("Coordinate jump (jump)", "jump"),
+        ("ARIMA model deviation (fitting)", "fitting"),
+    )
+
+    def __init__(
+        self,
+        parent=None,
+        *,
+        marked_frames=(),
+        pupil_close_p=PUPIL_CLOSE_P,
+        axis_ratio_thresh=PUPIL_AXIS_RATIO_THRESH,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle("Refinement frame selection")
+        self.options = {}
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(
+            "Choose how frames should be selected for DeepLabCut refinement.\n"
+            "• Low likelihood (uncertain): frames where keypoint likelihood < threshold.\n"
+            "• Manual: specific frame indices/ranges (or frames marked with '+ Mark frame' in QC).\n"
+            "• Pupil axis mismatch: frames where nictitating membrane compresses one pupil axis."
+        ))
+        form = QFormLayout()
+        self.algo_combo = QComboBox()
+        for label, value in self.ALGORITHMS:
+            self.algo_combo.addItem(label, value)
+        if marked_frames:
+            self.algo_combo.setCurrentIndex(1)
+        form.addRow("Selection method", self.algo_combo)
+
+        self.bodyparts_combo = QComboBox()
+        self.bodyparts_combo.addItems(["Pupil only", "All bodyparts"])
+        form.addRow("Target bodyparts", self.bodyparts_combo)
+
+        self.p_bound_spin = QDoubleSpinBox()
+        self.p_bound_spin.setRange(0.01, 0.99)
+        self.p_bound_spin.setSingleStep(0.05)
+        self.p_bound_spin.setDecimals(2)
+        self.p_bound_spin.setValue(float(pupil_close_p))
+        form.addRow("Likelihood threshold (p_bound)", self.p_bound_spin)
+
+        self.axis_ratio_spin = QDoubleSpinBox()
+        self.axis_ratio_spin.setRange(0.30, 0.98)
+        self.axis_ratio_spin.setSingleStep(0.05)
+        self.axis_ratio_spin.setDecimals(2)
+        self.axis_ratio_spin.setValue(float(axis_ratio_thresh))
+        form.addRow("Max min/max axis ratio", self.axis_ratio_spin)
+
+        self.numframes_spin = QSpinBox()
+        self.numframes_spin.setRange(1, 500)
+        self.numframes_spin.setValue(20)
+        form.addRow("Max frames to extract", self.numframes_spin)
+
+        marked_text = ", ".join(str(int(f)) for f in marked_frames)
+        self.frames_edit = QLineEdit(marked_text)
+        self.frames_edit.setPlaceholderText("e.g. 120, 450-460, 980")
+        form.addRow("Manual frames / ranges", self.frames_edit)
+
+        self.extract_new_check = QCheckBox("Extract newly selected frames even if labeled folder already exists")
+        self.extract_new_check.setChecked(True)
+        form.addRow("", self.extract_new_check)
+        layout.addLayout(form)
+
+        self.algo_combo.currentIndexChanged.connect(self._update_field_states)
+        self._update_field_states()
+
+        buttons = QHBoxLayout()
+        accept = QPushButton("Prepare refinement")
+        accept.clicked.connect(self.confirm)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        buttons.addWidget(accept)
+        buttons.addWidget(cancel)
+        layout.addLayout(buttons)
+        self.resize(520, 320)
+
+    def _update_field_states(self, *_):
+        algo = self.algo_combo.currentData()
+        self.frames_edit.setEnabled(algo == "manual")
+        self.axis_ratio_spin.setEnabled(algo == "axis_mismatch")
+        self.bodyparts_combo.setEnabled(algo in {"uncertain", "jump", "fitting"})
+        self.numframes_spin.setEnabled(algo != "manual")
+
+    def read_options(self):
+        algo = self.algo_combo.currentData()
+        frames_text = self.frames_edit.text().strip()
+        if algo == "manual" and not frames_text:
+            raise ValueError("Enter at least one frame index or range for manual selection, or mark frames in QC.")
+        return dict(
+            outlieralgorithm=algo,
+            pupil_only=(self.bodyparts_combo.currentIndex() == 0),
+            p_bound=float(self.p_bound_spin.value()),
+            axis_ratio_thresh=float(self.axis_ratio_spin.value()),
+            numframes2pick=int(self.numframes_spin.value()),
+            frames=frames_text,
+            extract_new=bool(self.extract_new_check.isChecked()),
+        )
+
+    def confirm(self):
+        try:
+            self.options = self.read_options()
+        except ValueError as error:
+            QMessageBox.warning(self, "Refinement options", str(error))
             return
         self.accept()
 
@@ -210,12 +327,14 @@ def infusion_label(seconds, infusions):
 
 class VideoQC(QWidget):
     refine_requested = pyqtSignal()
+    pupil_settings_changed = pyqtSignal(dict)
 
     def __init__(self, result, parent=None, embedded=False):
         super().__init__(parent, Qt.Widget if embedded else Qt.Window)
         self.result = result
         self.times = result.metrics.host_elapsed_s.to_numpy()
         self.frame = -1
+        self.marked_refinement_frames = []
         self.cap = cv2.VideoCapture(str(result.session.video))
         if not self.cap.isOpened():
             self.cap.release()
@@ -301,9 +420,8 @@ class VideoQC(QWidget):
         self.closure_shading.setPen(pg.mkPen(None))
         self.closure_shading.setZValue(-10)
         self.plots["pupil"].addItem(self.closure_shading, ignoreBounds=True)
-        closed = result.metrics.eye_closed.to_numpy(dtype=bool)
-        changes = np.diff(np.r_[False, closed, False].astype(int))
-        self.closed_spans = list(zip(np.flatnonzero(changes == 1), np.flatnonzero(changes == -1)))
+        self.closed_spans = []
+        self._refresh_closed_spans()
         self.plots["pupil"].getViewBox().sigYRangeChanged.connect(self.update_closure)
         self.video_canvas = pg.GraphicsLayoutWidget()
         self.bottom.addWidget(self.video_canvas)
@@ -342,6 +460,53 @@ class VideoQC(QWidget):
         self.units.addItems(["Baseline z-score", "Raw units"])
         self.units.currentIndexChanged.connect(self.draw_traces)
         controls.addWidget(self.units)
+
+        cleanup_cfg = dict(getattr(result, "pupil_settings", None) or {})
+        controls.addWidget(QLabel("Pupil likelihood:"))
+        self.pupil_p_spin = QDoubleSpinBox()
+        self.pupil_p_spin.setRange(0.05, 0.99)
+        self.pupil_p_spin.setSingleStep(0.05)
+        self.pupil_p_spin.setDecimals(2)
+        self.pupil_p_spin.setValue(float(cleanup_cfg.get("pupil_close_p", PUPIL_CLOSE_P)))
+        self.pupil_p_spin.setToolTip(
+            "Per-keypoint DLC likelihood threshold for Pupil_up/down/left/right.\n"
+            "Points below this threshold are hidden on the video and excluded from diameter computation."
+        )
+        self.pupil_p_spin.valueChanged.connect(self._on_pupil_controls_changed)
+        controls.addWidget(self.pupil_p_spin)
+
+        self.geometry_fix_check = QCheckBox("Membrane geometry fix")
+        self.geometry_fix_check.setChecked(bool(cleanup_cfg.get("pupil_geometry_fix", True)))
+        self.geometry_fix_check.setToolTip(
+            "Rescue pupil diameter from the unoccluded axis when the nictitating membrane "
+            "compresses one axis below the min/max axis ratio threshold."
+        )
+        self.geometry_fix_check.toggled.connect(self._on_pupil_controls_changed)
+        controls.addWidget(self.geometry_fix_check)
+
+        controls.addWidget(QLabel("Axis ratio:"))
+        self.axis_ratio_spin = QDoubleSpinBox()
+        self.axis_ratio_spin.setRange(0.50, 0.98)
+        self.axis_ratio_spin.setSingleStep(0.05)
+        self.axis_ratio_spin.setDecimals(2)
+        self.axis_ratio_spin.setValue(float(cleanup_cfg.get("pupil_axis_ratio_thresh", PUPIL_AXIS_RATIO_THRESH)))
+        self.axis_ratio_spin.setToolTip(
+            "Minimum min(pupil_h, pupil_v) / max(pupil_h, pupil_v) ratio before a 4-point frame "
+            "is flagged as nictitating-membrane axis mismatch."
+        )
+        self.axis_ratio_spin.valueChanged.connect(self._on_pupil_controls_changed)
+        controls.addWidget(self.axis_ratio_spin)
+
+        self.mark_frame_button = QPushButton("+ Mark frame")
+        self.mark_frame_button.setToolTip("Mark or unmark the current video frame for manual DLC refinement.")
+        self.mark_frame_button.clicked.connect(self.toggle_mark_current_frame)
+        controls.addWidget(self.mark_frame_button)
+
+        self.clear_marked_button = QPushButton("Clear marked")
+        self.clear_marked_button.setEnabled(False)
+        self.clear_marked_button.clicked.connect(self.clear_marked_frames)
+        controls.addWidget(self.clear_marked_button)
+
         self.refine_button = QPushButton("Refine tracking")
         self.refine_button.setEnabled(parent is not None and getattr(parent, "can_refine", False))
         self.refine_button.clicked.connect(self.refine_requested.emit)
@@ -355,6 +520,69 @@ class VideoQC(QWidget):
         self.draw_traces()
         self.plots["pupil"].setXRange(self.times[0], self.times[-1], padding=.01)
         self.seek(0)
+
+    def _refresh_closed_spans(self):
+        closed = self.result.metrics.eye_closed.to_numpy(dtype=bool)
+        changes = np.diff(np.r_[False, closed, False].astype(int))
+        self.closed_spans = list(zip(np.flatnonzero(changes == 1), np.flatnonzero(changes == -1)))
+
+    def current_pupil_settings(self):
+        return dict(
+            pupil_close_p=float(self.pupil_p_spin.value()),
+            pupil_geometry_fix=bool(self.geometry_fix_check.isChecked()),
+            pupil_axis_ratio_thresh=float(self.axis_ratio_spin.value()),
+        )
+
+    def _on_pupil_controls_changed(self, *_):
+        self.axis_ratio_spin.setEnabled(self.geometry_fix_check.isChecked())
+        self.apply_pupil_settings(self.current_pupil_settings())
+
+    def apply_pupil_settings(self, settings=None):
+        settings = dict(settings or self.current_pupil_settings())
+        for widget, key in (
+            (self.pupil_p_spin, "pupil_close_p"),
+            (self.geometry_fix_check, "pupil_geometry_fix"),
+            (self.axis_ratio_spin, "pupil_axis_ratio_thresh"),
+        ):
+            if key in settings:
+                widget.blockSignals(True)
+                if isinstance(widget, QCheckBox):
+                    widget.setChecked(bool(settings[key]))
+                else:
+                    widget.setValue(float(settings[key]))
+                widget.blockSignals(False)
+        self.axis_ratio_spin.setEnabled(self.geometry_fix_check.isChecked())
+        recompute_video_result_pupil(self.result, settings)
+        self._refresh_closed_spans()
+        self.draw_traces()
+        if self.frame >= 0:
+            self.seek(self.frame, force=True)
+        self.pupil_settings_changed.emit(dict(self.result.pupil_settings))
+
+    def _update_mark_buttons(self):
+        marked = self.frame in self.marked_refinement_frames
+        count = len(self.marked_refinement_frames)
+        if marked:
+            self.mark_frame_button.setText(f"Unmark frame ({count})")
+        elif count:
+            self.mark_frame_button.setText(f"+ Mark frame ({count})")
+        else:
+            self.mark_frame_button.setText("+ Mark frame")
+        self.clear_marked_button.setEnabled(bool(count))
+
+    def toggle_mark_current_frame(self):
+        if self.frame < 0:
+            return
+        if self.frame in self.marked_refinement_frames:
+            self.marked_refinement_frames.remove(self.frame)
+        else:
+            self.marked_refinement_frames.append(int(self.frame))
+            self.marked_refinement_frames.sort()
+        self._update_mark_buttons()
+
+    def clear_marked_frames(self):
+        self.marked_refinement_frames.clear()
+        self._update_mark_buttons()
 
     def draw_traces(self, *_):
         raw = self.units.currentIndex() == 1
@@ -399,12 +627,12 @@ class VideoQC(QWidget):
         self.pause()
         self.seek(frame_at_time(self.times, plot.getViewBox().mapSceneToView(event.scenePos()).x()))
 
-    def seek(self, frame):
+    def seek(self, frame, force=False):
         frame = int(np.clip(frame, 0, len(self.times) - 1))
-        if frame == self.frame:
+        if frame == self.frame and not force:
             return
         # A sequential read avoids codec seeks for stepping; otherwise explicitly seek.
-        if frame != self.frame + 1:
+        if frame != self.frame + 1 or force:
             self.cap.set(cv2.CAP_PROP_POS_FRAMES, frame)
         ok, image = self.cap.read()
         if not ok:
@@ -415,9 +643,14 @@ class VideoQC(QWidget):
         self.video_image.setImage(cv2.cvtColor(image, cv2.COLOR_BGR2RGB), autoLevels=False, levels=(0, 255))
         row = self.result.tracking.iloc[frame]
         scorer = self.result.tracking.columns[0][0]
+        p_thresh = float(self.pupil_p_spin.value()) if hasattr(self, "pupil_p_spin") else PUPIL_CLOSE_P
         spots = []
         for bp in QC_BODY_PARTS:
             x, y = row[(scorer, bp, "x")], row[(scorer, bp, "y")]
+            if bp.startswith("Pupil") and (scorer, bp, "likelihood") in row.index:
+                lik = float(row[(scorer, bp, "likelihood")])
+                if not np.isfinite(lik) or lik < p_thresh:
+                    continue
             if np.isfinite(x) and np.isfinite(y):
                 color = COLORS["pupil" if bp.startswith("Pupil") else "whisker" if bp.startswith("Whisker") else "face"]
                 spots.append(dict(pos=(x, y), brush=pg.mkBrush(color)))
@@ -430,6 +663,7 @@ class VideoQC(QWidget):
         self.slider.blockSignals(True)
         self.slider.setValue(frame)
         self.slider.blockSignals(False)
+        self._update_mark_buttons()
         self.readout.setText(f"Frame {frame:,} / {len(self.times) - 1:,} | Session {seconds:.6f} s")
 
     def scrub(self, frame):
@@ -484,6 +718,7 @@ class VideoWindow(QWidget):
         self.qc_cache_context = None
         self.napari_cache_context = None
         self.inference_config = None
+        self.refinement_options = None
         self._dlc_probe_pending = False
         self._operation_outcome = 0
         self._analysis_context = None
@@ -503,6 +738,29 @@ class VideoWindow(QWidget):
         self.model_config = self.path_row(layout, "Trained DLC config (tracking only)", self.select_model_config)
         self.model_config.setText(os.environ.get("WHISKER_DLC_CONFIG",
                                   r"C:\DLC\Pupil_Whisker_movement-MTH-2026-01-07\config.yaml"))
+        pupil_row = QHBoxLayout()
+        pupil_row.addWidget(QLabel("Pupil likelihood threshold:"))
+        self.pupil_p_spin = QDoubleSpinBox()
+        self.pupil_p_spin.setRange(0.05, 0.99)
+        self.pupil_p_spin.setSingleStep(0.05)
+        self.pupil_p_spin.setDecimals(2)
+        self.pupil_p_spin.setValue(float(PUPIL_CLOSE_P))
+        self.pupil_p_spin.valueChanged.connect(self._on_window_pupil_controls_changed)
+        pupil_row.addWidget(self.pupil_p_spin)
+        self.geometry_fix_check = QCheckBox("Membrane geometry fix")
+        self.geometry_fix_check.setChecked(True)
+        self.geometry_fix_check.toggled.connect(self._on_window_pupil_controls_changed)
+        pupil_row.addWidget(self.geometry_fix_check)
+        pupil_row.addWidget(QLabel("Axis ratio:"))
+        self.axis_ratio_spin = QDoubleSpinBox()
+        self.axis_ratio_spin.setRange(0.50, 0.98)
+        self.axis_ratio_spin.setSingleStep(0.05)
+        self.axis_ratio_spin.setDecimals(2)
+        self.axis_ratio_spin.setValue(float(PUPIL_AXIS_RATIO_THRESH))
+        self.axis_ratio_spin.valueChanged.connect(self._on_window_pupil_controls_changed)
+        pupil_row.addWidget(self.axis_ratio_spin)
+        pupil_row.addStretch(1)
+        layout.addLayout(pupil_row)
         buttons = QHBoxLayout()
         self.start_button = QPushButton("Analyze / reopen QC")
         self.start_button.clicked.connect(self.start)
@@ -531,6 +789,56 @@ class VideoWindow(QWidget):
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumBlockCount(3000)
         layout.addWidget(self.log_view, 1)
+
+    def current_pupil_settings(self):
+        return dict(
+            pupil_close_p=float(self.pupil_p_spin.value()),
+            pupil_geometry_fix=bool(self.geometry_fix_check.isChecked()),
+            pupil_axis_ratio_thresh=float(self.axis_ratio_spin.value()),
+        )
+
+    def _on_window_pupil_controls_changed(self, *_):
+        self.axis_ratio_spin.setEnabled(self.geometry_fix_check.isChecked())
+        settings = self.current_pupil_settings()
+        if self.qc_windows:
+            for qc in list(self.qc_windows):
+                qc.apply_pupil_settings(settings)
+        elif self.result is not None:
+            recompute_video_result_pupil(self.result, settings)
+            self._persist_current_result()
+
+    def _on_qc_pupil_settings_changed(self, settings):
+        for widget, key in (
+            (self.pupil_p_spin, "pupil_close_p"),
+            (self.geometry_fix_check, "pupil_geometry_fix"),
+            (self.axis_ratio_spin, "pupil_axis_ratio_thresh"),
+        ):
+            if key in settings:
+                widget.blockSignals(True)
+                if isinstance(widget, QCheckBox):
+                    widget.setChecked(bool(settings[key]))
+                else:
+                    widget.setValue(float(settings[key]))
+                widget.blockSignals(False)
+        self.axis_ratio_spin.setEnabled(self.geometry_fix_check.isChecked())
+        self._persist_current_result()
+
+    def _persist_current_result(self):
+        if (
+            self.result is not None
+            and hasattr(self, "output_dir")
+            and hasattr(self, "current_tracking_path")
+            and hasattr(self, "current_tracking_metadata")
+            and self.output_dir is not None
+        ):
+            try:
+                if isinstance(self.current_tracking_metadata, dict):
+                    cleanup_meta = dict(self.current_tracking_metadata.get("cleanup") or {})
+                    cleanup_meta.update(self.current_pupil_settings())
+                    self.current_tracking_metadata["cleanup"] = cleanup_meta
+                save_result(self.result, self.output_dir, self.current_tracking_path, self.current_tracking_metadata)
+            except Exception:
+                pass
 
     def path_row(self, layout, label, action):
         row = QHBoxLayout()
@@ -695,7 +1003,7 @@ class VideoWindow(QWidget):
             self.start_ready()
 
     def start_after_dlc_check(self):
-        configuration = self.inference_config or self.model_config.text()
+        configuration = self.tracking_config()
         if not Path(configuration).is_file():
             self.dlc_unavailable("track", f"Trained DLC config not found: {configuration}\nExisting analyzed data remains available.")
             return
@@ -756,6 +1064,23 @@ class VideoWindow(QWidget):
         self.log(f"Local video: {session.video}\nOutput: {self.output_dir}")
         self.session_ready(session)
 
+    def tracking_config(self):
+        """Use a saved failure fallback only until a newer live model is ready."""
+        live = self.model_config.text()
+        saved = self.saved_model_selection()
+        if self.inference_config and newer_trained_config(live, self.inference_config, saved.get("shuffle")):
+            self.log(f"A newer trained model is active: {live}. Releasing the previous training fallback.")
+            self.inference_config = live
+        return self.inference_config or live
+
+    def saved_model_selection(self):
+        if self.inference_config and hasattr(self, "output_dir"):
+            return read_json(self.output_dir / "inference_model.json", {})
+        return {}
+
+    def tracking_model_selection(self):
+        return model_selection(self.tracking_config(), self.saved_model_selection().get("shuffle"))
+
     def session_ready(self, session):
         self.session = session
         try:
@@ -768,21 +1093,38 @@ class VideoWindow(QWidget):
             if not candidates:
                 self.new_tracking()
                 return
+            selection = self.tracking_model_selection()
+            matches = {path: tracking_matches_model(meta, selection) for path, meta in candidates}
+            # Prefer the active iteration, then the newest saved iteration/run.
+            # Never default to run_001 merely because it sorts first by path.
+            candidates.sort(key=lambda item: (matches[item[0]] is True,
+                            int((item[1] or {}).get("iteration") or -1), str(item[0])), reverse=True)
             selected = 0
-            if len(candidates) > 1 or candidates[0][1] is None:
-                choices = [str(path) + (" [confirm already cleaned]" if meta is None else " [completed]")
-                           for path, meta in candidates]
-                choices.append("Run new tracking")
+            outdated = matches[candidates[0][0]] is False
+            if len(candidates) > 1 or candidates[0][1] is None or outdated:
+                choices = [str(path) + (" [confirm already cleaned]" if meta is None else
+                           f" [iteration {meta.get('iteration', 'unknown')}; shuffle {meta.get('shuffle', 'unknown')}; "
+                           f"{meta.get('scorer', 'completed')}]") for path, meta in candidates]
+                new_choice = (f"Run new tracking with iteration {selection['iteration']} (current model)"
+                              if selection else "Run new tracking")
+                if outdated:
+                    choices.insert(0, new_choice)
+                else:
+                    choices.append(new_choice)
                 label, ok = QInputDialog.getItem(self, "Existing tracking",
-                                                "Select matching CLEANED tracking, or run new tracking:", choices, 0, False)
+                    (f"Saved tracking uses a different model. Current iteration: {selection['iteration']}.\n"
+                     if outdated else "") + "Select CLEANED tracking, or run new tracking:", choices, 0, False)
                 if not ok:
                     self.tracking_cancelled()
                     return
-                selected = choices.index(label)
-                if selected == len(candidates):
+                if label == new_choice:
                     self.new_tracking()
                     return
+                selected = choices.index(label) - int(outdated)
             path, metadata = candidates[selected]
+            if metadata:
+                self.log(f"Opening saved tracking: iteration {metadata.get('iteration', 'unknown')}; "
+                         f"shuffle {metadata.get('shuffle', 'unknown')}; {path}")
             self.begin_analysis(path, metadata or dict(legacy_cleaned_selected=True, source=str(path)))
         except Exception:
             self.failed(traceback.format_exc())
@@ -791,7 +1133,7 @@ class VideoWindow(QWidget):
         self.require_dlc("track", self.new_tracking_ready)
 
     def new_tracking_ready(self):
-        configuration = self.inference_config or self.model_config.text()
+        configuration = self.tracking_config()
         if not Path(configuration).is_file():
             self.dlc_unavailable("track", f"Trained DLC config not found:\n{configuration}\n"
                         "Select the current model's config.yaml in the Trained DLC config field.")
@@ -811,10 +1153,14 @@ class VideoWindow(QWidget):
             atomic_json(roi_file, dict(video_identity=self.session.identity, bounds=bounds))
         self.close_qc_windows()
         self.tracking_destination = reserve_run(self.session.cache_dir / "tracking")
+        pupil_cfg = self.current_pupil_settings()
         request = dict(video=str(self.session.video), destination=str(self.tracking_destination),
                        cache_dir=str(self.session.cache_dir), video_identity=self.session.identity,
                        frames=len(self.session.frames), bounds=bounds, config=configuration,
-                       project_config=self.model_config.text())
+                       project_config=self.model_config.text(),
+                       pupil_close_p=pupil_cfg["pupil_close_p"],
+                       pupil_geometry_fix=pupil_cfg["pupil_geometry_fix"],
+                       pupil_axis_ratio_thresh=pupil_cfg["pupil_axis_ratio_thresh"])
         if self.inference_config:
             request["config"] = self.inference_config
             selected_model = read_json(self.output_dir / "inference_model.json", {})
@@ -944,15 +1290,48 @@ class VideoWindow(QWidget):
         """Prepare this QC's raw tracking for human correction in napari."""
         if self.busy or not self.can_refine:
             return
+        if self.refinement_options is None and self.isVisible():
+            marked = ()
+            if self.qc_windows:
+                marked = tuple(getattr(self.qc_windows[-1], "marked_refinement_frames", ()))
+            pupil_cfg = self.current_pupil_settings()
+            dialog = RefinementOptionsDialog(
+                self,
+                marked_frames=marked,
+                pupil_close_p=pupil_cfg["pupil_close_p"],
+                axis_ratio_thresh=pupil_cfg["pupil_axis_ratio_thresh"],
+            )
+            if dialog.exec_() != QDialog.Accepted:
+                return
+            self.refinement_options = dialog.options
         self.require_dlc("prepare", self.refine_tracking_ready)
 
     def refine_tracking_ready(self):
         metadata = read_json(self.current_tracking_path.parent / "complete.json", {})
         project = metadata.get("project_config") or metadata.get("config")
         if not project or not Path(project).is_file():
+            self.refinement_options = None
             self.dlc_unavailable("prepare", "Refinement requires the original DLC project config on this PC.\n"
                                  "Existing analyzed data can still be opened and previewed.")
             return
+        selection = self.tracking_model_selection()
+        if tracking_matches_model(metadata, selection) is False:
+            choices = [f"Run new tracking with iteration {selection['iteration']} first (recommended)",
+                       f"Refine saved iteration {metadata['iteration']} points"]
+            label, ok = QInputDialog.getItem(self, "Refinement model",
+                f"This preview uses iteration {metadata['iteration']}; the current model uses "
+                f"iteration {selection['iteration']}. Refinement uses the predictions shown in this preview.",
+                choices, 0, False)
+            if not ok:
+                self.refinement_options = None
+                self.set_busy(False)
+                return
+            if label == choices[0]:
+                self.refinement_options = None
+                self.new_tracking()
+                return
+        self.log(f"Refining saved predictions from iteration {metadata.get('iteration', 'unknown')}; "
+                 f"shuffle {metadata.get('shuffle', 'unknown')}.")
         self.close_qc_windows()
         self.cancelled = False
         self.set_busy(True)
@@ -961,8 +1340,12 @@ class VideoWindow(QWidget):
             request = dict(action="prepare", video=str(self.session.video),
                            tracking_run=str(self.current_tracking_path.parent),
                            destination=str(self.refinement_destination), cache_dir=str(self.session.cache_dir))
+            if self.refinement_options:
+                request.update(self.refinement_options)
+            self.refinement_options = None
             self.launch_worker("prepare", request)
         except Exception:
+            self.refinement_options = None
             self.failed(traceback.format_exc())
 
     def open_napari(self):
@@ -1024,13 +1407,16 @@ class VideoWindow(QWidget):
         self.current_tracking_metadata = metadata
         self.can_refine = bool(self.session.cache_dir and metadata.get("raw_file")
                                and (Path(path).parent / "model_config.yaml").is_file())
+        pupil_cfg = self.current_pupil_settings()
         def work(log, cancel):
             log(f"Validating and analyzing tracking: {path}")
             expected_local = self.session.local_identity or self.session.identity
             if video_identity(self.session.video) != expected_local:
                 raise ValueError("Local video changed after validation.")
             tracking = validate_tracking(path, self.session)
-            result = analyze_session(self.session, tracking, metadata.get("cleanup"))
+            cleanup_cfg = dict(metadata.get("cleanup") or {})
+            cleanup_cfg.update(pupil_cfg)
+            result = analyze_session(self.session, tracking, cleanup_cfg)
             self.output_dir.mkdir(parents=True, exist_ok=True)
             save_result(result, self.output_dir, path, metadata, cancel)
             return result
@@ -1057,6 +1443,7 @@ class VideoWindow(QWidget):
                 self.qc_cache_context = context
             qc = VideoQC(self.result, self)
             qc.refine_requested.connect(self.refine_tracking)
+            qc.pupil_settings_changed.connect(self._on_qc_pupil_settings_changed)
             self.qc_windows.append(qc)
             qc.setAttribute(Qt.WA_DeleteOnClose)
             qc.destroyed.connect(partial(self.forget_qc, qc))

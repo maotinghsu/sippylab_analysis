@@ -266,3 +266,62 @@ def test_gui_source_change_clears_cached_preview(app, preview_window, saved_test
     browser.sweep.setCurrentIndex(1)
     assert browser.data is None and browser.figure is None
     assert browser.summary.toPlainText() == "" and "changed" in window.test_errors[-1]
+
+
+def test_saved_test_figure_overlays_detected_ap_peaks_and_dvdt_summary(saved_tests):
+    row = read_catalog([saved_tests])[0]
+    data = load_saved_cell_test(row, "intrinsic")
+    data["properties"]["characterization"]["parameters"]["dvdt_threshold_mV_ms"] = 22.5
+    data["properties"]["characterization"]["rheobase_AP_properties"]["threshold_vm_mV_mean"] = -41.5
+    data["properties"]["characterization"]["rheobase_AP_properties"]["threshold_vm_mV_valid_count"] = 2
+    data["properties"]["characterization"]["rheobase_AP_properties"]["trough_vm_mV_mean"] = -68.5
+    data["properties"]["characterization"]["rheobase_AP_properties"]["trough_vm_mV_valid_count"] = 2
+    data["properties"]["characterization"]["sag"].update(
+        sweep_key="steps__sweep_0001",
+        sag_amplitude_mV=2.5,
+        peak_window_s=np.array([0., .1]),
+        steady_window_s=np.array([.4, .5]),
+        peak_samples=np.array([1000, 1200]),
+        steady_samples=np.array([1800, 2000]),
+        trough_time_s=.55,
+        trough_vm_mV=-82.5,
+    )
+    data["properties"]["characterization"]["F_I_curve"]["steps__sweep_0001"].update(
+        dvdt_threshold_mV_ms=22.5,
+        peak_times_s=np.array([.6, .75]),
+        peak_vm_mV=np.array([25., 22.]),
+        threshold_times_s=np.array([.599, .749]),
+        threshold_vm_mV=np.array([-42., -41.]),
+        trough_times_s=np.array([.604, .754]),
+        trough_vm_mV=np.array([-69., -68.]),
+        threshold_vm_mV_mean=-41.5,
+        trough_vm_mV_mean=-68.5,
+        amplitude_mV_mean=65.0,
+        halfwidth_ms_mean=0.85,
+    )
+    fig_spikes = saved_test_figure(data, "steps", "sweep_0001")
+    labels = [line.get_label() for line in fig_spikes.axes[0].lines]
+    assert "Saved detected AP peaks (red circle)" in labels
+    assert "Saved AP thresholds dV/dt (yellow triangle)" in labels
+    assert "Saved AP troughs (green triangle)" in labels
+    assert "Saved sag trough (cyan diamond)" in labels
+    fig_spikes.clear()
+    summary_text = saved_summary(data, "steps", "sweep_0001")
+    assert "Saved characterization dV/dt threshold (mV/ms): 22.5" in summary_text
+    assert "Sweep dV/dt threshold (mV/ms): 22.5" in summary_text
+    assert "Mean AP threshold at step rheobase (mV): -41.5" in summary_text
+    assert "Mean AP trough at step rheobase (mV): -68.5" in summary_text
+    assert "Sag amplitude |Sag| (mV): 2.5" in summary_text
+    assert "Sweep mean AP threshold (mV): -41.5" in summary_text
+    assert "Sweep mean AP trough (mV): -68.5" in summary_text
+
+    # Multiple characterization recordings produce separate F-I subplots filtered to [-200, +200] pA
+    data["recordings"]["steps_post"] = deepcopy(data["recordings"]["steps"])
+    data["properties"]["characterization"]["F_I_curve"]["steps__sweep_0003"] = dict(current_pA=300., rate_Hz=30.)
+    data["properties"]["characterization"]["F_I_curve"]["steps_post__sweep_0001"] = dict(current_pA=100., rate_Hz=6.)
+    data["properties"]["characterization"]["F_I_curve"]["steps_post__sweep_0002"] = dict(current_pA=250., rate_Hz=20.)
+    fig_fi = saved_test_figure(data, view="fi")
+    assert len(fig_fi.axes) == 2
+    np.testing.assert_equal(fig_fi.axes[0].collections[0].get_offsets(), [[125., 8.], [150., 12.]])
+    np.testing.assert_equal(fig_fi.axes[1].collections[0].get_offsets(), [[100., 6.]])
+    fig_fi.clear()

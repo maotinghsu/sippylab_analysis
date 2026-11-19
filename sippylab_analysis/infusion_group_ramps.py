@@ -3,7 +3,7 @@ from collections import defaultdict
 import json
 import numpy as np
 from .infusion_dataset import session_ramp
-from .infusion_group_membership import GroupExclusions, group_regions
+from .infusion_group_membership import GroupExclusions, group_regions, has_valid_group_metadata
 from .infusion_group_ramp_exclusions import RampGroupExclusions, annotate_ramp_group
 
 
@@ -120,7 +120,7 @@ def build_ramp_groups(records, group_exclusions=None, ramp_exclusions=None):
             following[reference_id].append(record)
         else:
             annotate_ramp_group(record, record, exclusions, ramp_exclusions)
-            if exclusions.includes(meta, "ramp"):
+            if exclusions.includes(meta, "ramp") and has_valid_group_metadata(meta, "ramp"):
                 for region in group_regions(meta, "ramp"):
                     grouped[(meta["treatment"], meta["dose_mg_kg"], region, meta["cell_type"], "post", 0)].append((record, record))
     for reference_id, later in following.items():
@@ -131,7 +131,8 @@ def build_ramp_groups(records, group_exclusions=None, ramp_exclusions=None):
             meta = source["metadata"]
             record["ramp"]["following_index"] = ordinal
             annotate_ramp_group(record, source, exclusions, ramp_exclusions)
-            if exclusions.includes(meta, "ramp") and exclusions.includes(record["metadata"], "ramp"):
+            if (exclusions.includes(meta, "ramp") and exclusions.includes(record["metadata"], "ramp")
+                    and has_valid_group_metadata(meta, "ramp")):
                 for region in group_regions(meta, "ramp"):
                     grouped[(meta["treatment"], meta["dose_mg_kg"], region, meta["cell_type"], "following", ordinal)].append((source, record))
     groups = []

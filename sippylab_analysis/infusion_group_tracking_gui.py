@@ -111,6 +111,19 @@ class GroupTrackingPreview(InfusionQC):
         draw(self.pupil_original, data['original_'+field])
         self.pupil_original.setVisible(self.pupil_editor.original.isChecked())
         draw(self.pupil_fill, interpolation_overlay(data[field], data['interpolated_'+field]))
+        if 'eye_closed' in data:
+            closed = np.asarray(data['eye_closed'], dtype=bool)
+            changes = np.diff(np.r_[False, closed, False].astype(int))
+            self.closed_spans = list(zip(np.flatnonzero(changes == 1), np.flatnonzero(changes == -1)))
+            self.update_closure()
+        if hasattr(self, 'pupil_p_spin'):
+            active_p = self.pupil_editor.active_pupil_close_p()
+            if abs(self.pupil_p_spin.value() - active_p) > 1e-6:
+                self.pupil_p_spin.blockSignals(True)
+                self.pupil_p_spin.setValue(active_p)
+                self.pupil_p_spin.blockSignals(False)
+                if self.frame >= 0:
+                    self.seek(self.frame, force=True)
         self.draw_pupil_removal()
 
     def draw_pupil_removal(self, *_):

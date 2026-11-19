@@ -33,11 +33,11 @@ def test_native_centered_windows_baseline_rate_and_qc_exclusion():
     assert moving["baseline_mean"] == -70
     assert moving["mean_delta"][index(-3)] == pytest.approx(0)
     assert moving["mean_delta"][index(0)] == pytest.approx(5)
-    assert moving["spike_count"][index(0)] == 2  # [8, 12) includes peaks at 9 and 10.
-    assert moving["firing_rate"][index(0)] == pytest.approx(.5)
+    assert "firing_rate" not in moving and "spike_count" not in moving
+
     assert moving["mean_reason"][index(2)] == "Overlaps QC exclusion"
     assert "power" not in moving
-    assert np.isnan(moving["firing_rate"][index(2)])
+
     assert moving["mean_delta"][index(5)] == pytest.approx(10)
 
 
@@ -79,7 +79,7 @@ def test_step_controls_and_shared_periods_are_synchronized(app):
     window = InfusionGroupWindow()
     try:
         pages = {key: layout.parentWidget() for key, layout in window.pages.items()}
-        assert not pages["datasets"].findChildren(QDoubleSpinBox)
+        assert not (set(window.spins.values()) & set(pages["datasets"].findChildren(QDoubleSpinBox)))
         for key in ("moving_window_s", "moving_step_s", "min_coverage", "lfp_low_hz", "lfp_high_hz"):
             assert pages["vm"].isAncestorOf(window.spins[key])
         for key in ("spectral_window_s", "spectral_step_s", "bin_power_low_hz", "bin_power_high_hz",

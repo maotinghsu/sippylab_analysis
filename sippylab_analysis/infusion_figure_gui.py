@@ -3,15 +3,19 @@ from copy import deepcopy
 from pathlib import Path
 import hashlib
 
+import numpy as np
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg, NavigationToolbar2QT
 from PyQt5.QtCore import Qt, QByteArray, QTimer
+from PyQt5.QtGui import QDoubleValidator
 from PyQt5.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
     QLabel, QPushButton, QDoubleSpinBox, QSpinBox, QComboBox, QCheckBox, QScrollArea,
     QFileDialog, QMessageBox, QDockWidget, QMenu, QGroupBox, QTableWidget, QPlainTextEdit,
-    QTabWidget)
+    QTabWidget, QLineEdit)
 
+from .infusion_figure_interactive import (FigureHoverController,
+    default_individual_traces_visible, has_individual_traces, set_individual_traces_visible)
 from .infusion_figure_layout import (prepare_figure, capture_layout, apply_layout,
-    figure_legends, save_exact_figure)
+    figure_legends, save_exact_figure, _axis_mappable, capture_scales, apply_scales)
 
 
 class DockWorkspace(QMainWindow):
@@ -157,6 +161,7 @@ class FigurePopup(QMainWindow):
         self.config = self.defaults = None
         self._updating = False
         self._drag = None
+        self.hover = None
         self._callback_ids = []
         self._window_key = None
         self.body = QWidget()
@@ -183,7 +188,7 @@ class FigurePopup(QMainWindow):
         form.addRow("Figure height (in)", self.height)
         form.addRow("Export DPI", self.dpi)
         self.zoom = QSpinBox()
-        self.zoom.setRange(20, 200)
+        self.zoom.setRange(20, 400)
         self.zoom.setValue(100)
         self.zoom.valueChanged.connect(self.resize_canvas)
         form.addRow("Preview zoom (%)", self.zoom)
@@ -202,7 +207,36 @@ class FigurePopup(QMainWindow):
             spin.valueChanged.connect(self.position_changed)
             self.geometry.append(spin)
             form.addRow(label, spin)
+        validator = QDoubleValidator(self)
+        validator.setNotation(QDoubleValidator.ScientificNotation)
+        self.xmin_edit, self.xmax_edit = QLineEdit(), QLineEdit()
+        self.ymin_edit, self.ymax_edit = QLineEdit(), QLineEdit()
+        self.cmin_edit, self.cmax_edit = QLineEdit(), QLineEdit()
+        self.auto_x_button = QPushButton("Auto X")
+        self.auto_y_button = QPushButton("Auto Y")
+        self.auto_c_button = QPushButton("Auto Color")
+        for edit in (self.xmin_edit, self.xmax_edit, self.ymin_edit, self.ymax_edit, self.cmin_edit, self.cmax_edit):
+            edit.setValidator(validator)
+            edit.returnPressed.connect(self.apply_scale_changed)
+        for label, lo_edit, hi_edit, reset_btn, axis_name in (
+            ("X scale (min / max)", self.xmin_edit, self.xmax_edit, self.auto_x_button, "xlim"),
+            ("Y scale (min / max)", self.ymin_edit, self.ymax_edit, self.auto_y_button, "ylim"),
+            ("Color scale (min / max)", self.cmin_edit, self.cmax_edit, self.auto_c_button, "clim"),
+        ):
+            row = QHBoxLayout()
+            row.addWidget(lo_edit)
+            row.addWidget(hi_edit)
+            row.addWidget(reset_btn)
+            reset_btn.clicked.connect(lambda checked=False, key=axis_name: self.reset_axis_scale(key))
+            form.addRow(label, row)
+        self.apply_scale_button = QPushButton("Apply axis scale")
+        self.apply_scale_button.clicked.connect(self.apply_scale_changed)
+        form.addRow(self.apply_scale_button)
+        self.show_individuals = QCheckBox("Show individual cell / mouse traces")
+        self.show_individuals.toggled.connect(self.toggle_individual_traces)
+        form.addRow(self.show_individuals)
         self.edit = QCheckBox("Drag selected panel / annotation")
+        self.edit.toggled.connect(self._edit_mode_toggled)
         form.addRow(self.edit)
         note = QLabel("Positions are fractions of the figure. Drag near a panel's lower-right corner to resize. "
                       "Window resizing leaves export dimensions unchanged. Layouts are remembered for this figure type.")
@@ -233,6 +267,7 @@ class FigurePopup(QMainWindow):
             prepare_figure(fig, family, self.settings.load_figure_layouts())
         else:
             apply_layout(fig, self.settings.load_figure_layouts().get(fig._layout_key))
+        saved_layout = self.settings.load_figure_layouts().get(fig._layout_key) or {}
         window_key = "figure_windows_v1/"+hashlib.sha256(fig._layout_key.encode()).hexdigest()
         if window_key != self._window_key:
             self._window_key = window_key
@@ -244,6 +279,8 @@ class FigurePopup(QMainWindow):
         self.defaults = deepcopy(fig._default_layout)
         self.config = capture_layout(fig, getattr(fig, "_export_dpi", 300))
         self.config["family"] = family
+        if saved_layout.get("scales"):
+            self.config["scales"] = deepcopy(saved_layout["scales"])
         self.setWindowTitle(title)
         self.identity.setText(title)
         self.scroll.setWidget(self.canvas)
@@ -266,8 +303,22 @@ class FigurePopup(QMainWindow):
         self.element_changed()
         self.save_button.setEnabled(True)
         self.editor_dock.widget().setEnabled(True)
+        has_indiv = has_individual_traces(fig)
+        default_vis = default_individual_traces_visible(fig)
+        self.show_individuals.blockSignals(True)
+        self.show_individuals.setEnabled(has_indiv)
+        self.show_individuals.setChecked(default_vis if has_indiv else False)
+        self.show_individuals.blockSignals(False)
+        if has_indiv:
+            set_individual_traces_visible(fig, default_vis)
+        self.hover = FigureHoverController(
+            fig,
+            self.canvas,
+            is_blocked=lambda: self.edit.isChecked() or bool(self.toolbar and self.toolbar.mode),
+        )
         for event, method in (("button_press_event", self.press), ("motion_notify_event", self.motion),
-                              ("button_release_event", self.release)):
+                              ("button_release_event", self.release), ("figure_leave_event", self.leave),
+                              ("axes_leave_event", self.leave)):
             self._callback_ids.append(self.canvas.mpl_connect(event, method))
         self.resize_canvas()
         QTimer.singleShot(0, self.fit_preview)
@@ -276,6 +327,9 @@ class FigurePopup(QMainWindow):
         self.save_button.setEnabled(False)
         self.editor_dock.widget().setEnabled(False)
         self.identity.setText("Preview unavailable. Load or recalculate the selected figure.")
+        if self.hover is not None:
+            self.hover.dispose()
+            self.hover = None
         if self.canvas is not None:
             for callback in self._callback_ids:
                 self.canvas.mpl_disconnect(callback)
@@ -334,6 +388,105 @@ class FigurePopup(QMainWindow):
             spin.setEnabled(i < len(values))
             spin.setValue(values[i] if i < len(values) else 0)
         self._updating = False
+        self._sync_scale_fields()
+
+    def _selected_scale_axis_index(self):
+        if self.figure is None or not self.figure.axes:
+            return None
+        selected = self.elements.currentData()
+        if selected and selected[0] == "axes" and 0 <= selected[1] < len(self.figure.axes):
+            return selected[1]
+        return 0
+
+    def _sync_scale_fields(self):
+        ax_idx = self._selected_scale_axis_index()
+        has_ax = ax_idx is not None
+        for w in (self.xmin_edit, self.xmax_edit, self.ymin_edit, self.ymax_edit,
+                  self.auto_x_button, self.auto_y_button, self.apply_scale_button):
+            w.setEnabled(has_ax)
+        if not has_ax:
+            for edit in (self.xmin_edit, self.xmax_edit, self.ymin_edit, self.ymax_edit, self.cmin_edit, self.cmax_edit):
+                edit.clear()
+            for w in (self.cmin_edit, self.cmax_edit, self.auto_c_button):
+                w.setEnabled(False)
+            return
+        ax = self.figure.axes[ax_idx]
+        x0, x1 = ax.get_xlim()
+        y0, y1 = ax.get_ylim()
+        self.xmin_edit.setText(f"{x0:.6g}")
+        self.xmax_edit.setText(f"{x1:.6g}")
+        self.ymin_edit.setText(f"{y0:.6g}")
+        self.ymax_edit.setText(f"{y1:.6g}")
+        mappable = _axis_mappable(ax)
+        has_clim = mappable is not None
+        for w in (self.cmin_edit, self.cmax_edit, self.auto_c_button):
+            w.setEnabled(has_clim)
+        if has_clim:
+            c0, c1 = mappable.get_clim()
+            self.cmin_edit.setText(f"{c0:.6g}")
+            self.cmax_edit.setText(f"{c1:.6g}")
+        else:
+            self.cmin_edit.clear()
+            self.cmax_edit.clear()
+
+    def apply_scale_changed(self, *_):
+        ax_idx = self._selected_scale_axis_index()
+        if self._updating or self.figure is None or self.config is None or ax_idx is None:
+            return
+        ax = self.figure.axes[ax_idx]
+        is_cbar = hasattr(ax, "_colorbar")
+        try:
+            x0, x1 = float(self.xmin_edit.text()), float(self.xmax_edit.text())
+            y0, y1 = float(self.ymin_edit.text()), float(self.ymax_edit.text())
+            if not is_cbar and not (np.isfinite([x0, x1, y0, y1]).all() and x0 != x1 and y0 != y1):
+                raise ValueError("Axis min and max must be finite and distinct")
+            mappable = _axis_mappable(ax)
+            c0 = c1 = None
+            if mappable is not None and self.cmin_edit.text().strip() and self.cmax_edit.text().strip():
+                c0, c1 = float(self.cmin_edit.text()), float(self.cmax_edit.text())
+                if not (np.isfinite([c0, c1]).all() and c0 < c1):
+                    raise ValueError("Color minimum must be strictly below maximum")
+        except ValueError as error:
+            QMessageBox.warning(self, "Figure scale", str(error))
+            self._sync_scale_fields()
+            return
+        if not is_cbar:
+            ax.set_xlim(x0, x1)
+            ax.set_ylim(y0, y1)
+        if mappable is not None and c0 is not None and c1 is not None:
+            mappable.set_clim(c0, c1)
+            if getattr(mappable, "colorbar", None) is not None:
+                mappable.colorbar.update_normal(mappable)
+        self.config["scales"] = capture_scales(self.figure)
+        self.commit()
+        self._sync_scale_fields()
+
+    def reset_axis_scale(self, axis_name):
+        ax_idx = self._selected_scale_axis_index()
+        if self.figure is None or self.config is None or ax_idx is None:
+            return
+        defaults = getattr(self.figure, "_default_scales", None)
+        if not defaults or ax_idx >= len(defaults):
+            return
+        entry = defaults[ax_idx]
+        scales = self.config.get("scales") or capture_scales(self.figure)
+        scales = deepcopy(scales)
+        if ax_idx < len(scales):
+            if axis_name == "clim":
+                target_map = _axis_mappable(self.figure.axes[ax_idx])
+                default_clim = deepcopy(entry.get("clim"))
+                for i, ax in enumerate(self.figure.axes):
+                    if _axis_mappable(ax) is target_map and i < len(scales):
+                        scales[i]["clim"] = deepcopy(default_clim)
+            else:
+                scales[ax_idx][axis_name] = deepcopy(entry.get(axis_name))
+            apply_scales(self.figure, scales)
+            if scales == defaults:
+                self.config.pop("scales", None)
+            else:
+                self.config["scales"] = scales
+            self.commit()
+            self._sync_scale_fields()
 
     def position_changed(self, *_):
         if self._updating or self.config is None:
@@ -349,8 +502,27 @@ class FigurePopup(QMainWindow):
         self.commit()
         self.element_changed()
 
+    def _edit_mode_toggled(self, checked):
+        if checked and self.hover is not None:
+            self.hover.clear(redraw=True)
+
+    def toggle_individual_traces(self, checked):
+        if self.figure is None:
+            return
+        set_individual_traces_visible(self.figure, checked)
+        if self.canvas is not None:
+            self.canvas.draw_idle()
+
+    def leave(self, event):
+        if self.hover is not None:
+            self.hover.on_leave(event)
+
     def press(self, event):
-        if not self.edit.isChecked() or self.figure is None or event.button != 1 or self.toolbar.mode:
+        if not self.edit.isChecked():
+            if self.hover is not None and self.figure is not None and not (self.toolbar and self.toolbar.mode):
+                self.hover.on_press(event)
+            return
+        if self.figure is None or event.button != 1 or self.toolbar.mode:
             return
         kind, index = self.elements.currentData()
         artist = (self.figure.axes[index] if kind == "axes" else
@@ -362,7 +534,12 @@ class FigurePopup(QMainWindow):
         self._drag = (event.x, event.y, deepcopy(self.config[kind][index]), resize)
 
     def motion(self, event):
-        if self._drag is None or self.figure is None:
+        if self._drag is None:
+            if (not self.edit.isChecked() and self.hover is not None
+                    and self.figure is not None and not (self.toolbar and self.toolbar.mode)):
+                self.hover.on_motion(event)
+            return
+        if self.figure is None:
             return
         kind, index = self.elements.currentData()
         x, y, values, resize = self._drag
@@ -385,11 +562,17 @@ class FigurePopup(QMainWindow):
         if self._drag is not None:
             self._drag = None
             self.commit()
+        elif self.toolbar and self.toolbar.mode:
+            QTimer.singleShot(0, self._sync_scale_fields)
 
     def reset_layout(self):
         if self.figure is None:
             return
         self.config = deepcopy(self.defaults)
+        self.config.pop("scales", None)
+        defaults = getattr(self.figure, "_default_scales", None)
+        if defaults:
+            apply_scales(self.figure, defaults)
         self._updating = True
         self.width.setValue(self.config["width"])
         self.height.setValue(self.config["height"])

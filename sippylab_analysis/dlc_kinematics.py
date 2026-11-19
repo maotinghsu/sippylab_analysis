@@ -19,9 +19,10 @@ from .config import (CAM0_FS, WS_FS, MOVEMENT_THRESHOLD_Z, MOVEMENT_MIN_ITI_SEC,
 # points have likelihood >= PUPIL_CLOSE_P, sustained for >= PUPIL_CLOSE_MIN_FRAMES
 # consecutive frames. Defaults match those validated in whisker_dlc/blinkcheck.
 PUPIL_PARTS = ('Pupil_up', 'Pupil_down', 'Pupil_left', 'Pupil_right')
-PUPIL_CLOSE_P = 0.25
+PUPIL_CLOSE_P = 0.5
 PUPIL_MIN_OPEN_POINTS = 3
 PUPIL_CLOSE_MIN_FRAMES = 2
+PUPIL_AXIS_RATIO_THRESH = 0.80
 
 
 @dataclass(frozen=True)
@@ -97,22 +98,28 @@ def _min_run(mask, min_len):
 
 def compute_pupil_diameter(df_dlc, parts=PUPIL_PARTS, fs=CAM0_FS,
                            p_thresh=PUPIL_CLOSE_P, min_open=PUPIL_MIN_OPEN_POINTS,
-                           min_close_frames=PUPIL_CLOSE_MIN_FRAMES):
+                           min_close_frames=PUPIL_CLOSE_MIN_FRAMES,
+                           geometry_fix=True,
+                           axis_ratio_thresh=PUPIL_AXIS_RATIO_THRESH):
     """Per-frame pupil diameter + ``eye_closed`` mask + diameter-change Z-score.
 
     Pupil geometry: vertical (Pupil_up<->Pupil_down) + horizontal (Pupil_left<->
-    Pupil_right) diameters; ``diameter`` is their mean. ``eye_closed`` is derived
-    from the pupil-point likelihoods (consensus across points + minimum duration,
-    so single-frame dropouts aren't called blinks). ``diameter`` is set to NaN on
-    closed frames so downstream stats automatically exclude them.
+    Pupil_right) diameters; ``diameter`` is their mean (or ``max(pupil_v, pupil_h)``
+    when ``geometry_fix=True`` detects a nictitating-membrane axis mismatch where
+    ``min(pupil_v, pupil_h) / max(pupil_v, pupil_h) < axis_ratio_thresh``).
+    Individual pupil points with ``likelihood < p_thresh`` have their coordinates
+    masked to NaN before axis calculation so single-point dropouts on open-eye
+    frames automatically fall back to the unoccluded axis.
 
-    ``Z-score_DiameterChange`` is the z-score of |diff(diameter)| computed over
-    open-eye frames only — the analogue of Z-score_Distance for whisker/face;
-    use it with ``detect_movement_onsets`` to find spontaneous pupil-change events.
+    ``eye_closed`` is derived from the pupil-point likelihoods (consensus across
+    points + minimum duration, so single-frame dropouts aren't called blinks).
+    ``diameter`` is set to NaN on closed frames so downstream stats automatically
+    exclude them.
 
     Returns a DataFrame indexed by camera frame with:
-        x_*, y_*, lik_* (per pupil point), pupil_v, pupil_h, diameter,
-        eye_closed, distance (pixels), Z-score_DiameterChange.
+        x_*, y_*, lik_* (per pupil point), pupil_v, pupil_h, axis_ratio,
+        axis_mismatch, n_visible, diameter, eye_closed, distance (pixels),
+        Z-score_DiameterChange, Z-score_DiameterChange_signed.
     """
     shuffle = df_dlc.columns[0][0]
     present = [p for p in parts if p in df_dlc[shuffle].columns.get_level_values(0)]
@@ -121,9 +128,16 @@ def compute_pupil_diameter(df_dlc, parts=PUPIL_PARTS, fs=CAM0_FS,
 
     out = pd.DataFrame(index=df_dlc.index)
     for p in present:
-        out[f"x_{p}"] = df_dlc[(shuffle, p, 'x')]
-        out[f"y_{p}"] = df_dlc[(shuffle, p, 'y')]
-        out[f"lik_{p}"] = df_dlc[(shuffle, p, 'likelihood')]
+        x_col = df_dlc[(shuffle, p, 'x')].astype(float).copy()
+        y_col = df_dlc[(shuffle, p, 'y')].astype(float).copy()
+        lik_col = df_dlc[(shuffle, p, 'likelihood')].astype(float).copy()
+        if p_thresh is not None:
+            low_pt = lik_col < float(p_thresh)
+            x_col.loc[low_pt] = np.nan
+            y_col.loc[low_pt] = np.nan
+        out[f"x_{p}"] = x_col
+        out[f"y_{p}"] = y_col
+        out[f"lik_{p}"] = lik_col
 
     def _diam(a, b, axis):
         if a in present and b in present:
@@ -136,11 +150,27 @@ def compute_pupil_diameter(df_dlc, parts=PUPIL_PARTS, fs=CAM0_FS,
     diam_cols = [c for c in ('pupil_v', 'pupil_h') if not np.all(np.isnan(out[c]))]
     out['diameter'] = out[diam_cols].mean(axis=1) if diam_cols else np.nan
 
+    # Nictitating-membrane / partial-occlusion geometry check:
+    # When both axes are finite but one axis is compressed relative to the other
+    # (min(v, h) / max(v, h) < axis_ratio_thresh), flag axis_mismatch and
+    # optionally rescue diameter from the unoccluded (larger) axis.
+    v_arr = out['pupil_v'].to_numpy(dtype=float)
+    h_arr = out['pupil_h'].to_numpy(dtype=float)
+    both_axes = np.isfinite(v_arr) & np.isfinite(h_arr) & (np.maximum(v_arr, h_arr) > 0)
+    axis_ratio = np.full(len(out), np.nan, dtype=float)
+    axis_ratio[both_axes] = np.minimum(v_arr[both_axes], h_arr[both_axes]) / np.maximum(v_arr[both_axes], h_arr[both_axes])
+    out['axis_ratio'] = axis_ratio
+    axis_mismatch = both_axes & (axis_ratio < float(axis_ratio_thresh))
+    if geometry_fix and np.any(axis_mismatch):
+        out.loc[axis_mismatch, 'diameter'] = np.maximum(v_arr[axis_mismatch], h_arr[axis_mismatch])
+
     # eye_closed: how many pupil points cleared p_thresh on each frame
     liks = out[[f"lik_{p}" for p in present]].to_numpy()
     n_visible = (liks >= p_thresh).sum(axis=1)
+    out['n_visible'] = n_visible
     closed_raw = n_visible < min_open
     out['eye_closed'] = _min_run(closed_raw, min_close_frames)
+    out['axis_mismatch'] = axis_mismatch & (~out['eye_closed'].to_numpy(dtype=bool))
     out.loc[out['eye_closed'], 'diameter'] = np.nan
     out.loc[out['eye_closed'], 'pupil_v'] = np.nan
     out.loc[out['eye_closed'], 'pupil_h'] = np.nan

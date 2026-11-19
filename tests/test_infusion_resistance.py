@@ -257,7 +257,7 @@ def test_export_group_and_comparison_data(source, tmp_path):
     assert len(tables["resistance_comparisons"]) == 1
     assert len(tables["resistance_pairs"]) == 1
     folder = save_resistance_results(result, tmp_path/"out", save_figures=False)
-    assert json.loads((folder/"complete.json").read_text())["schema"] == "infusion_group_v13"
+    assert json.loads((folder/"complete.json").read_text())["schema"] == "infusion_group_v14"
     assert (folder/"resistance_sweeps.csv").exists()
     assert (folder/"resistance_selection.json").exists()
     with h5py.File(folder/"group_results.h5", "r") as handle:
@@ -322,7 +322,7 @@ def test_resistance_gui_runs_without_ramps_and_invalidates(app, source, monkeypa
         panel.table.item(0, 5).setText("Later")
         assert panel.result is None
         assert not window.save_button.isEnabled()
-        assert window.run_button.text() == "Run resistance analysis"
+        assert window.run_button.text() == "Run passive membrane analysis"
     finally:
         window.close()
         window.deleteLater()

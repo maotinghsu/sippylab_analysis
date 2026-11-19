@@ -2,8 +2,10 @@
 from pathlib import Path
 from collections import defaultdict
 from dataclasses import dataclass, asdict
+from datetime import datetime, timedelta
 import csv
 import json
+import re
 
 import h5py
 import numpy as np
@@ -11,10 +13,14 @@ from matplotlib.figure import Figure
 from matplotlib.colors import LogNorm, Normalize
 from matplotlib.patches import Patch
 from matplotlib.ticker import ScalarFormatter
+from scipy.stats import mannwhitneyu, wilcoxon
 
+from .infusion_figure_interactive import (format_sample_size, format_unit_identity,
+    series_sample_counts, tag_unit_bars, tag_unit_heatmap, tag_unit_line, tag_unit_scatter)
 from .infusion_figure_layout import prepare_figure, save_exact_figure
 from .infusion_group_identity import group_unit, trial_fields, contributing_mice, select_lfp_trials
-from .infusion_group_membership import GroupExclusions, matches_group, exclusion_audit
+from .infusion_group_membership import (GroupExclusions, matches_group, exclusion_audit,
+                                        has_valid_group_metadata, is_none_group_value)
 from .infusion_group_ramp_exclusions import RampGroupExclusions, ramp_exclusion_audit
 from .infusion_group_ramp_comparison import (build_ramp_comparisons, compare_ramp_groups,
     comparison_title, ramp_comparison_figure, export_ramp_comparisons)
@@ -23,11 +29,11 @@ from .infusion_group import GroupParameters
 from .infusion_group_spectral import binned_heatmap, finite_mean
 from .infusion_group_power import export_power_tables
 from .infusion_group_traces import load_lfp_preview, load_ap_preview, load_ramp_preview
-from .infusion_group_movement import MovementParameters
+from .infusion_group_movement import MOVEMENT_PERIODS, MOVEMENT_PERIOD_LABELS, MovementParameters
 from .video_storage import atomic_json, reserve_run, check_cancel, safe_component
 
 
-GROUP_SCHEMA = "infusion_group_v13"
+GROUP_SCHEMA = "infusion_group_v14"
 
 
 @dataclass(frozen=True)
@@ -78,6 +84,119 @@ def group_title(group):
             + (f" | {group['mouse_count']} mice (first trials)" if group["signal"] == "lfp" else ""))
 
 
+def _group_for_choice(result, choice):
+    kind = choice.get("kind", "")
+    index = choice.get("index")
+    if index is None:
+        return None
+    if kind == "movement_bins":
+        groups = result.get("movement_bin_groups", ())
+        return groups[index] if 0 <= index < len(groups) else None
+    if kind.startswith("movement_"):
+        groups = result.get("movement_groups", ())
+        return groups[index] if 0 <= index < len(groups) else None
+    groups = result.get("groups", ())
+    return groups[index] if 0 <= index < len(groups) else None
+
+
+def _recording_type_label(signal):
+    if signal in {"vm", "ramp"}:
+        return "Vm"
+    if signal == "lfp":
+        return "LFP"
+    if signal == "rate":
+        return "Behavior"
+    return str(signal or "Vm").upper()
+
+
+def _analysis_label_for_choice(result, choice, group=None):
+    kind = choice.get("kind", "")
+    if kind == "bins":
+        return "Fixed-interval " + choice.get("metric", "mean").replace("_", " ")
+    if kind == "recording_intervals":
+        if choice.get("index") is None:
+            return "All groups summary (Mean ± SEM)"
+        sub = choice.get("subgroup")
+        if sub in {"first_drug", "subsequent_drug"}:
+            return f"Post-infusion recording intervals — {INFUSION_SUBGROUP_LABELS[sub]}"
+        return "Post-infusion recording intervals (Mean ± SEM)"
+    if kind == "mean":
+        return "Pre/post Vm"
+    if kind == "moving":
+        width = group["moving"]["window_s"] if group and group.get("moving") else result.get("parameters", {}).get("moving_window_s", 10)
+        return f"{width:g}-s moving Δ{choice.get('metric', 'mean').replace('_', ' ')}"
+    if kind == "linked_timepoints":
+        metric = choice.get("metric", "mean")
+        suffix = "Vm" if metric == "mean" else "SD" if metric == "sd" else "power"
+        return f"PRE / POST / follow-up ({suffix})"
+    if kind == "power_series":
+        return "Unsmoothed recorded-signal power"
+    if kind == "sd":
+        return "Pre/post trace SD"
+    if kind == "power":
+        low = group.get("comparison_power_low_hz", 1) if group else 1
+        high = group.get("comparison_power_high_hz", 4) if group else 4
+        return f"Pre/post {low:g}–{high:g} Hz power"
+    if kind == "psd":
+        return "Pre/post PSD"
+    if kind == "heatmap":
+        return "Group heatmap"
+    if kind == "rheobase":
+        labels = group.get("period_labels", ["PRE", "POST"]) if group else ["PRE", "POST"]
+        return " / ".join(labels) + " ramp rheobase"
+    if kind == "movement_rate":
+        return f"{choice.get('movement_type', '').replace('_', ' ').title()} | Early/Late event rate"
+    if kind == "movement_trace":
+        return f"{choice.get('movement_type', '').replace('_', ' ').title()} | Event-aligned mean ± SEM"
+    if kind == "movement_heatmap":
+        return f"{choice.get('movement_type', '').replace('_', ' ').title()} | Individual-unit heatmap"
+    if kind == "movement_bins":
+        return f"{choice.get('movement_type', '').replace('_', ' ').title()} | Interval rate"
+    return str(choice.get("title", kind))
+
+
+def annotate_choice_hierarchy(result, choice):
+    """Attach cascading categorization metadata to a choice dictionary."""
+    if choice_level(choice) != "group":
+        return choice
+    group = _group_for_choice(result, choice)
+    signal = choice.get("signal") or (group.get("signal") if group else "")
+    if not signal and choice.get("kind") == "recording_intervals":
+        signal = "vm"
+    rec_type = _recording_type_label(signal)
+    if group is not None:
+        region = str(group.get("region") or "").strip() or ("All" if signal == "rate" else "—")
+        cell_type = (str(group.get("cell_type") or "").strip() or "—") if rec_type == "Vm" else "—"
+        treatment = str(group.get("treatment") or "").strip()
+        dose = f"{group.get('dose_mg_kg', '')} mg/kg"
+    else:
+        region = "All"
+        cell_type = "All" if rec_type == "Vm" else "—"
+        treatment = "All"
+        dose = "All"
+    analysis_label = _analysis_label_for_choice(result, choice, group)
+    analysis_key = (
+        choice.get("kind", ""),
+        choice.get("metric", ""),
+        choice.get("movement_type", ""),
+        group.get("comparison", "") if group else "",
+        int(group.get("following_index", 0)) if group else 0,
+        choice.get("subgroup") or "",
+        choice.get("length_mode") or "",
+    )
+    choice.update(
+        signal=signal,
+        recording_type=rec_type,
+        region=region,
+        cell_type=cell_type,
+        treatment=treatment,
+        dose_mg_kg=dose,
+        analysis_label=analysis_label,
+        analysis_key=analysis_key,
+    )
+    return choice
+
+
 def figure_choices(result):
     """Stable figure descriptors shared by GUI previews and batch saving."""
     choices = []
@@ -86,6 +205,11 @@ def figure_choices(result):
             second_index=comparison["second_index"], title=comparison_title(comparison)))
     references = {(r["metadata"]["path"], r["metadata"]["raw_cell_id"], r["metadata"]["session_id"]): i
                   for i, r in enumerate(result["records"]) if not r.get("linked_followup")}
+    has_vm_intervals = any("post_infusion_interval" in r.get("signals", {}).get("vm", {}) for r in result["records"])
+    if has_vm_intervals:
+        choices.append(dict(tab="recording_intervals", kind="recording_intervals", index=None, signal="vm",
+                            subgroup=None,
+                            title="All whole-cell recordings | Post-infusion recording intervals"))
     for index, group in enumerate(result["groups"]):
         title = group_title(group)
         if group["signal"] == "ramp":
@@ -97,6 +221,34 @@ def figure_choices(result):
             for metric in ("mean", "firing_rate"):
                 choices.append(dict(tab="intervals", kind="bins", metric=metric, signal="vm", index=index,
                                     title=title+" | Fixed-interval "+metric.replace("_", " ")))
+        if group["signal"] == "vm" and has_vm_intervals:
+            if _is_saline_treatment(group.get("treatment")):
+                choices.append(dict(tab="recording_intervals", kind="recording_intervals", index=index, signal="vm",
+                                    subgroup="saline",
+                                    title=title + " | Post-infusion recording intervals"))
+            else:
+                subgroups = [
+                    ig.get("infusion_subgroup")
+                    for ig in build_recording_interval_groups(result, group_index=index)
+                    if ig.get("infusion_subgroup") in {"first_drug", "subsequent_drug"}
+                ]
+                if len(subgroups) == 1:
+                    sub = subgroups[0]
+                    choices.append(dict(tab="recording_intervals", kind="recording_intervals", index=index, signal="vm",
+                                        subgroup=sub,
+                                        title=f"{title} | Post-infusion recording intervals | {INFUSION_SUBGROUP_LABELS[sub]}"))
+                elif len(subgroups) > 1:
+                    choices.append(dict(tab="recording_intervals", kind="recording_intervals", index=index, signal="vm",
+                                        subgroup=None,
+                                        title=title + " | Post-infusion recording intervals"))
+                    for sub in subgroups:
+                        choices.append(dict(tab="recording_intervals", kind="recording_intervals", index=index, signal="vm",
+                                            subgroup=sub,
+                                            title=f"{title} | Post-infusion recording intervals | {INFUSION_SUBGROUP_LABELS[sub]}"))
+                else:
+                    choices.append(dict(tab="recording_intervals", kind="recording_intervals", index=index, signal="vm",
+                                        subgroup=None,
+                                        title=title + " | Post-infusion recording intervals"))
         if group["signal"] == "vm":
             choices.append(dict(tab="vm", kind="mean", index=index, title=title + " | Pre/post Vm"))
         if group.get("linked_timepoints"):
@@ -104,7 +256,7 @@ def figure_choices(result):
                 choices.append(dict(tab=tab, kind="linked_timepoints", metric=metric, index=index,
                     title=title + " | PRE / immediate POST / later follow-up"))
         if group.get("moving"):
-            for metric in ("mean", "firing_rate") if group["signal"] == "vm" else ("mean",):
+            for metric in ("mean",):
                 choices.append(dict(tab="vm", kind="moving", metric=metric, index=index, signal=group["signal"],
                     title=title + f" | {group['moving']['window_s']:g}-s moving Δ" + metric.replace("_", " ")))
         if group.get("power_series"):
@@ -125,7 +277,7 @@ def figure_choices(result):
                 label = f"{meta['mouse_id']} / {meta['session_id']} | {name.replace('_', ' ').title()}"
                 choices.append(dict(tab="movement_results", kind="movement_individual_rate",
                                     index=index, movement_type=name, signal="rate",
-                                    title=label+" | Recording PRE/POST event rate"))
+                                    title=label+" | Recording Early/Late event rate"))
                 for signal in ("vm", "lfp"):
                     if any(signal in period["traces"] for period in info["periods"].values()):
                         choices.append(dict(tab="movement_results", kind="movement_individual_trace",
@@ -154,7 +306,7 @@ def figure_choices(result):
                 title=f"{meta['mouse_id']} / {meta['session_id']} | {signal.upper()} | Individual heatmap"))
             moving = record["signals"][signal].get("moving")
             if moving is not None:
-                for metric in (("mean", "firing_rate") if signal == "vm" else ("mean",)):
+                for metric in ("mean",):
                     choices.append(dict(tab="vm", kind="individual_moving", metric=metric, index=index, signal=signal,
                         title=f"{meta['mouse_id']} / {meta['session_id']} | {signal.upper()} | {moving['window_s']:g}-s moving Δ{metric.replace('_', ' ')}"))
             if record["signals"][signal].get("power_series"):
@@ -182,7 +334,7 @@ def figure_choices(result):
         if group["signal"] == "rate":
             choices.append(dict(tab="movement_results", kind="movement_rate", index=index,
                                 movement_type=group["movement_type"],
-                                title=title+" | PRE/POST event rate"))
+                                title=title+" | Early/Late event rate"))
         else:
             title += f" | {group['signal'].upper()} {group['region']}"
             if group["cell_type"]:
@@ -205,13 +357,15 @@ def figure_choices(result):
                     title=f"{record['metadata']['mouse_id']} / {record['metadata']['session_id']} | {name.title()} interval rate"))
     category = result.get("analysis_category", "all")
     allowed = {"movement": {"movement_results", "movement_rates"},
-               "intrinsic": {"ramp"}, "infusion": {"vm", "power", "variability", "intervals"}}
+               "intrinsic": {"ramp"}, "infusion": {"vm", "power", "variability", "intervals", "recording_intervals"}}
     if category in allowed:
         choices = [choice for choice in choices if choice["tab"] in allowed[category]]
     for choice in choices:
         if choice_level(choice) == "individual":
             meta = result["records"][choice["index"]]["metadata"]
             choice["title"] = choice["title"].replace(f"{meta['mouse_id']} / {meta['session_id']}", trial_fields(meta)["trial_label"])
+        else:
+            annotate_choice_hierarchy(result, choice)
     return choices
 
 
@@ -270,64 +424,107 @@ def movement_detail_figure(data, title):
 
 def movement_group_figure(group, kind, title):
     fig = Figure(figsize=(10, 6), constrained_layout=True)
-    pre_events, post_events = group.get("included_event_counts", (0, 0))
+    early_events, late_events = group.get("included_event_counts", (0, 0))
     followup = group.get("followup")
-    count_title = f"{title} | included events PRE={pre_events}, POST={post_events}"
+    count_title = f"{title} | included events Early (0–1 min)={early_events}, Late (last 1 min)={late_events}"
     if followup:
         count_title += f", follow-up={followup['included_events']}"
     if kind == "movement_rate":
         ax = fig.subplots()
-        periods = ("pre", "post", "followup") if followup else ("pre", "post")
+        periods = ("early", "late", "followup") if followup else MOVEMENT_PERIODS
+        period_labels = [MOVEMENT_PERIOD_LABELS[p] for p in periods]
         for unit in group["units"]:
-            values = [unit[p] for p in periods]
-            if np.isfinite(values).all():
-                ax.plot(range(len(periods)), values, color=".75", marker="o", linewidth=.7)
+            values = [float(unit.get(p, np.nan)) for p in periods]
+            if np.isfinite(values).any():
+                line, = ax.plot(range(len(periods)), values, color=".75", marker="o", linewidth=.7)
+                parts = [f"{lbl}: {val:.4g} Hz" for lbl, val in zip(period_labels, values) if np.isfinite(val)]
+                if unit.get("raw_cell_id"):
+                    parts.insert(0, f"Cells: {unit['raw_cell_id']}")
+                tag_unit_line(line, format_unit_identity(unit, "mouse", extra=" | ".join(parts)),
+                              individual=True, default_visible=True)
         stats = group["statistics"]
-        if stats["n"] or followup:
-            means = list(stats["mean"])
-            sems = list(stats["sem"])
-            if followup:
-                means.append(followup["mean"])
-                sems.append(0.)
-            ax.errorbar(range(len(periods)), means, yerr=np.nan_to_num(sems), color="black", marker="o", linewidth=2)
+        n_any = len({u["mouse_id"] for u in group["units"] if any(np.isfinite(u.get(p, np.nan)) for p in periods)})
+        sample_text = format_sample_size(stats["n"] if stats["n"] else n_any, "mouse")
+        if followup:
+            sample_text += f"; follow-up n = {int(followup['n'])}"
+        means = [float(group.get(f"{p}_mean", stats["mean"][i] if i < len(stats["mean"]) else np.nan))
+                 for i, p in enumerate(MOVEMENT_PERIODS)]
+        sems = [float(group.get(f"{p}_sem", stats["sem"][i] if i < len(stats["sem"]) else np.nan))
+                for i, p in enumerate(MOVEMENT_PERIODS)]
+        if followup:
+            means.append(float(followup["mean"]))
+            sems.append(0.)
+        if np.isfinite(means).any():
+            ax.errorbar(range(len(periods)), means, yerr=np.nan_to_num(sems), color="black",
+                        marker="o", linewidth=2, capsize=4, label=f"Mouse mean ± SEM ({sample_text})", zorder=4)
         else:
+            ax.plot([], [], "ko-", linewidth=2, label=f"Mouse mean ± SEM ({sample_text})")
             ax.text(.5, .5, f"No paired mice meet the {group['min_events_per_unit_period']}-event minimum",
                     ha="center", va="center", transform=ax.transAxes)
-        ax.set(xticks=range(len(periods)), xticklabels=["PRE", "Immediate POST", "Later follow-up"] if followup else ["PRE", "POST"], ylabel="Events / valid camera second",
-               title=f"{count_title} | paired mice n={stats['n']}, p={stats['p_value']:.3g}")
+        p_str = f"p={stats['p_value']:.3g}" if np.isfinite(stats["p_value"]) else stats.get("test_status", "Unavailable")
+        ax.set(xticks=range(len(periods)), xticklabels=period_labels, ylabel="Events / valid camera second",
+               title=f"{count_title} | paired mice n={stats['n']}, {p_str}")
+        ax.legend(fontsize="small")
     elif kind == "movement_trace":
         ax = fig.subplots()
-        periods = [("pre", "black"), ("post", "red")] + ([("followup", "blue")] if followup else [])
+        periods = [("early", "#1766a1"), ("late", "#c45b20")] + ([("followup", "#2a9d8f")] if followup else [])
         for period, color in periods:
+            p_label = MOVEMENT_PERIOD_LABELS[period]
+            p_idx = 0 if period == "early" else 1
+            for unit in group["units"]:
+                u_trace = np.asarray(unit.get(period, []), dtype=float)
+                if u_trace.size and np.isfinite(u_trace).any():
+                    ev_count = (unit.get("followup_event_count", 0) if period == "followup"
+                                else unit.get("event_counts", (0, 0))[p_idx])
+                    u_line, = ax.plot(group["time_s"], u_trace, color=color, linewidth=.85, alpha=.45, zorder=1.5)
+                    tag_unit_line(u_line, format_unit_identity(unit, group["unit_type"],
+                                  extra=f"Period: {p_label} | Events: {ev_count}"),
+                                  individual=True, default_visible=True)
+        for period, color in periods:
+            p_label = MOVEMENT_PERIOD_LABELS[period]
             mean = followup["mean"] if period == "followup" else group[period+"_mean"]
             sem = followup["sem"] if period == "followup" else group[period+"_sem"]
-            n = followup["n"] if period == "followup" else group[period+"_n"]
-            mice = followup["mouse_count"] if period == "followup" else group[period+"_mice"]
-            ax.plot(group["time_s"], mean, color=color,
-                    label=f"{period.upper()} (max {np.max(n)} {group['unit_type']}s, {np.max(mice)} mice)")
-            ax.fill_between(group["time_s"], mean-sem, mean+sem, color=color, alpha=.2)
+            n = np.asarray(followup["n"] if period == "followup" else group[period+"_n"], int)
+            mice = np.asarray(followup["mouse_count"] if period == "followup" else group[period+"_mice"], int)
+            n_u = int(np.max(n)) if len(n) else 0
+            n_m = int(np.max(mice)) if len(mice) else 0
+            sample_text = format_sample_size(n_u, group["unit_type"], n_m)
+            ax.plot(group["time_s"], mean, color=color, linewidth=2.0, zorder=3,
+                    label=f"{p_label} mean ± SEM ({sample_text})")
+            ax.fill_between(group["time_s"], mean-sem, mean+sem, color=color, alpha=.2, zorder=2)
         ax.axvline(0, color="orange", linestyle="--")
-        if not pre_events and not post_events:
+        if not early_events and not late_events:
             ax.text(.5, .5, f"No units meet the {group['min_events_per_unit_period']}-event minimum",
                     ha="center", va="center", transform=ax.transAxes)
         ax.set(xlabel="Seconds from movement onset", ylabel="ΔVm (mV)" if group["signal"] == "vm" else "ΔLFP (µV)", title=count_title)
-        ax.legend()
+        ax.legend(fontsize="small")
     else:
-        periods = ("pre", "post", "followup") if followup else ("pre", "post")
+        periods = ("early", "late", "followup") if followup else MOVEMENT_PERIODS
         axes = fig.subplots(len(periods), 1, sharex=True)
+        val_unit = "mV" if group["signal"] == "vm" else "µV"
         for ax, period in zip(axes, periods):
-            matrix = np.asarray([unit[period] for unit in group["units"]], float)
+            p_label = MOVEMENT_PERIOD_LABELS[period]
+            matrix = np.asarray([unit.get(period, np.full_like(group["time_s"], np.nan)) for unit in group["units"]], float)
+            row_valid = np.isfinite(matrix).any(axis=1) if matrix.ndim == 2 and len(matrix) else np.zeros(0, dtype=bool)
+            n_u = int(row_valid.sum())
+            n_m = len({u["mouse_id"] for u, ok in zip(group["units"], row_valid) if ok})
+            sample_text = format_sample_size(n_u, group["unit_type"], n_m)
             if np.isfinite(matrix).any():
-                ax.imshow(matrix, aspect="auto", interpolation="none", origin="lower",
-                          extent=[group["time_s"][0], group["time_s"][-1], 0, len(matrix)], cmap="coolwarm")
+                img = ax.imshow(matrix, aspect="auto", interpolation="none", origin="lower",
+                                extent=[group["time_s"][0], group["time_s"][-1], 0, len(matrix)], cmap="coolwarm")
+                row_labels = [format_unit_identity(u, group["unit_type"], extra=f"Period: {p_label}")
+                              for u in group["units"]]
+                tag_unit_heatmap(img, row_labels, group["time_s"], matrix,
+                                 value_unit=val_unit, period_label=p_label)
             else:
                 ax.text(.5, .5, f"No units meet the {group['min_events_per_unit_period']}-event minimum",
                         ha="center", va="center", transform=ax.transAxes)
-            ax.axvline(0, color="black", linestyle="--")
-            ax.set_ylabel(f"{period.upper()} {group['unit_type']}s")
-            if group["signal"] == "lfp":
+            ax.axvline(0, color="black", linestyle="--", label=f"{p_label} eligible ({sample_text})")
+            ax.set_ylabel(f"{p_label}\n{group['unit_type']}s")
+            if len(matrix):
                 ax.set_yticks(np.arange(len(matrix))+.5,
-                              [u["trial_label"] for u in group["units"]], fontsize=7)
+                              [f"#{i+1}" for i in range(len(matrix))], fontsize=7.5)
+            ax.legend(loc="upper right", fontsize="x-small", framealpha=.85)
         axes[-1].set_xlabel("Seconds from movement onset")
         fig.suptitle(count_title)
     return fig
@@ -337,9 +534,9 @@ def movement_individual_figure(result, choice):
     record = result["records"][choice["index"]]
     name, signal = choice["movement_type"], choice["signal"]
     periods = record["movement"]["types"][name]["periods"]
-    shown_periods = ("followup",) if record.get("linked_followup") else ("pre", "post")
-    counts = [periods[p]["count"] if signal == "rate" else
-              periods[p]["traces"].get(signal, {}).get("count", 0) for p in shown_periods]
+    shown_periods = ("followup",) if record.get("linked_followup") else MOVEMENT_PERIODS
+    counts = [periods[p]["count"] if (p in periods and signal == "rate") else
+              periods.get(p, {}).get("traces", {}).get(signal, {}).get("count", 0) for p in shown_periods]
     minimum = result.get("movement_group_parameters", {}).get("min_events_per_unit_period", 5)
     group = next((g for g in result.get("movement_groups", []) if g["signal"] == signal
                   and g["movement_type"] == name
@@ -353,25 +550,28 @@ def movement_individual_figure(result, choice):
         key = list(group_unit(meta, signal))
         unit = next((u for u in group["units"] if u["unit"] == key), None)
     status = (f"minimum {minimum}" if record.get("linked_followup") else
-              f"unit eligible PRE={'yes' if unit and unit['eligible'][0] else 'no'}, "
-              f"POST={'yes' if unit and unit['eligible'][1] else 'no'}; minimum {minimum}")
+              f"unit eligible Early={'yes' if unit and unit['eligible'][0] else 'no'}, "
+              f"Late={'yes' if unit and unit['eligible'][1] else 'no'}; minimum {minimum}")
     if signal == "rate" and not record.get("linked_followup"):
         status += f"; paired={'yes' if unit and unit.get('paired_eligible') else 'no'}"
-    count_text = ", ".join(f"{p.upper()}={n}" for p, n in zip(shown_periods, counts))
+    count_text = ", ".join(f"{MOVEMENT_PERIOD_LABELS[p]}={n}" for p, n in zip(shown_periods, counts))
     title = f"{choice['title']} | recording events {count_text} | {status}"
     fig = Figure(figsize=(10, 6), constrained_layout=True)
     ax = fig.subplots()
     if signal == "rate":
-        values = [periods[p]["rate_hz"] for p in shown_periods]
+        values = [periods[p]["rate_hz"] if p in periods else np.nan for p in shown_periods]
         ax.plot(range(len(values)), values, "o-", color="black")
-        ax.set(xticks=range(len(values)), xticklabels=[p.upper() for p in shown_periods], ylabel="Events / valid camera second")
+        ax.set(xticks=range(len(values)), xticklabels=[MOVEMENT_PERIOD_LABELS[p] for p in shown_periods],
+               ylabel="Events / valid camera second")
     else:
         time = record["movement"]["trace_time_s"]
         shown = 0
-        for period, color in (("followup", "blue"),) if record.get("linked_followup") else (("pre", "black"), ("post", "red")):
-            trace = periods[period]["traces"].get(signal)
+        color_map = {"followup": "#2a9d8f", "early": "#1766a1", "late": "#c45b20"}
+        for period in shown_periods:
+            trace = periods.get(period, {}).get("traces", {}).get(signal)
             if trace:
-                ax.plot(time, trace["mean"], color=color, label=f"{period.upper()} ({trace['count']} events)")
+                ax.plot(time, trace["mean"], color=color_map[period],
+                        label=f"{MOVEMENT_PERIOD_LABELS[period]} ({trace['count']} events)")
                 shown += 1
         ax.axvline(0, color="orange", linestyle="--")
         ax.set(xlabel="Seconds from movement onset", ylabel="ΔVm (mV)" if signal == "vm" else "ΔLFP (µV)")
@@ -391,31 +591,46 @@ def _paired_figure(group, metric):
     pairs = np.asarray([u[metric + "_pair"] for u in group["units"]])
     valid = np.isfinite(pairs).all(axis=1)
     pairs = pairs[valid]
+    valid_units = [u for u, ok in zip(group["units"], valid) if ok]
+    mouse_count = len({u["mouse_id"] for u in valid_units})
+    sample_text = format_sample_size(len(pairs), group["unit_type"], mouse_count)
     stats = group[metric + "_statistics"]
-    for item, pair in zip([u for u, ok in zip(group["units"], valid) if ok], pairs):
-        line, = ax.plot([0, 1], pair, "o-", color="0.65", linewidth=.8, markersize=4)
-        line.set_gid(item.get("trial_id"))
-    if len(pairs):
-        ax.errorbar([0, 1], stats["mean"], yerr=stats["sem"] if len(pairs) > 1 else None,
-                    fmt="ko-", capsize=4, label="Mean ± SEM" if len(pairs) > 1 else "Mean (N=1)")
-        if delta_ax is not None:
-            delta = pairs[:, 1]-pairs[:, 0]
-            delta_ax.scatter(np.zeros(len(delta)), delta, c="0.55")
-            delta_ax.errorbar([.2], [stats["delta_mean"]], yerr=[stats["delta_sem"]] if len(pairs) > 1 else None,
-                              fmt="ko", capsize=4)
-        ax.legend()
     unit = "pA" if metric == "rheobase" else "mV" if group["signal"] == "vm" else "µV"
     if metric == "comparison_power":
         unit += "²"
+    labels = group.get("period_labels", ["PRE", "POST"])
+    for item, pair in zip(valid_units, pairs):
+        line, = ax.plot([0, 1], pair, "o-", color="0.65", linewidth=.8, markersize=4)
+        line.set_gid(item.get("trial_id"))
+        extra = f"{labels[0]}: {pair[0]:.4g} {unit}, {labels[1]}: {pair[1]:.4g} {unit} (Δ = {pair[1]-pair[0]:+.4g} {unit})"
+        tag_unit_line(line, format_unit_identity(item, group["unit_type"], extra=extra),
+                      individual=True, default_visible=True)
+    mean_lbl = f"Mean ± SEM ({sample_text})" if len(pairs) > 1 else f"Mean ({sample_text})"
+    if len(pairs):
+        ax.errorbar([0, 1], stats["mean"], yerr=stats["sem"] if len(pairs) > 1 else None,
+                    fmt="ko-", capsize=4, label=mean_lbl)
+        if delta_ax is not None:
+            delta = pairs[:, 1]-pairs[:, 0]
+            sc = delta_ax.scatter(np.zeros(len(delta)), delta, c="0.55")
+            scatter_labels = [format_unit_identity(item, group["unit_type"],
+                              extra=f"Δ ({labels[1]} − {labels[0]}): {d:+.4g} {unit}")
+                              for item, d in zip(valid_units, delta)]
+            tag_unit_scatter(sc, scatter_labels, individual=True, default_visible=True)
+            delta_lbl = f"Mean Δ ± SEM ({sample_text})" if len(pairs) > 1 else f"Mean Δ ({sample_text})"
+            delta_ax.errorbar([.2], [stats["delta_mean"]], yerr=[stats["delta_sem"]] if len(pairs) > 1 else None,
+                              fmt="ko", capsize=4, label=delta_lbl)
+            delta_ax.legend(fontsize="x-small")
+        ax.legend(fontsize="small")
+    else:
+        ax.plot([], [], "ko-", label=mean_lbl)
+        ax.legend(fontsize="small")
     band_label = f"{group.get('comparison_power_low_hz', 1):g}–{group.get('comparison_power_high_hz', 4):g} Hz power"
     label = dict(mean="Subthreshold Vm", comparison_power=band_label,
                  sd="Within-window SD (ddof=0)", rheobase="Reviewed ramp rheobase")[metric]
-    labels = group.get("period_labels", ["PRE", "POST"])
     ax.set(xticks=[0, 1], xticklabels=labels, ylabel=label + f" ({unit})")
     if delta_ax is not None:
         delta_ax.axhline(0, color="0.5", linestyle="--", linewidth=.7)
         delta_ax.set(xticks=[0], xticklabels=[labels[1]+" − "+labels[0]], ylabel=f"Change ({unit})", xlim=(-.4, .6))
-    mouse_count = len({u["mouse_id"] for u, accepted in zip(group["units"], valid) if accepted})
     p = f"p={stats['p_value']:.4g}" if np.isfinite(stats["p_value"]) else stats["test_status"]
     inference = "Descriptive; first trial per mouse; SEM across mice" if group["signal"] == "lfp" else f"Wilcoxon: {p}"
     fig.suptitle(f"{group_title(group)}\nPaired N={stats['n']} {group['unit_type']}s; {mouse_count} mice | {inference}")
@@ -458,6 +673,949 @@ def _heatmap(data, title, signal, intervals=None, display=None):
     return fig
 
 
+def bin_series(result, choice):
+    """Return one comparable fixed-interval curve without altering saved results."""
+    individual = choice["kind"] == "individual_bins"
+    if choice["kind"] not in {"bins", "individual_bins"}:
+        raise ValueError("Select a group or individual interval curve")
+    metric = choice["metric"]
+    signal = choice["signal"] if individual else result["groups"][choice["index"]]["signal"]
+    delta = result.get("display_settings", {}).get("interval_mode", "absolute") == "delta"
+    field = metric + "_delta" if delta else metric
+    if individual:
+        record = result["records"][choice["index"]]
+        data = record["signals"][signal]["bins"]
+        mean = np.asarray(data.get(field, np.full(len(data["time_s"]), np.nan)), float)
+        sem = None
+        count = np.isfinite(mean).astype(int)
+        label = f"Recording #{choice['index'] + 1} ({record['metadata']['treatment']} {record['metadata']['dose_mg_kg']} mg/kg)"
+        u_type = "trial" if signal == "lfp" else "cell"
+        sample_text = "n = 1 recording"
+        hover_label = format_unit_identity(record["metadata"], u_type)
+    else:
+        group = result["groups"][choice["index"]]
+        if group["signal"] != signal:
+            raise ValueError("Interval choice signal does not match its group")
+        data = group["bins"]
+        summary = data["metrics"][field]
+        mean, sem, count = summary["mean"], summary["sem"], summary["contributing_units"]
+        label = group_title(group)
+        u_type = group["unit_type"]
+        n_u, n_m = series_sample_counts(data["units"], lambda u: u["metrics"][field]["values"])
+        sample_text = format_sample_size(n_u, u_type, n_m)
+        hover_label = None
+    return dict(individual=individual, signal=signal, metric=metric, delta=delta, field=field, data=data,
+                time=data["time_s"], mean=mean, sem=sem, count=count, label=label,
+                unit_type=u_type, sample_text=sample_text, hover_label=hover_label)
+
+
+def bin_ylabel(series):
+    signal, metric, delta, data = series["signal"], series["metric"], series["delta"], series["data"]
+    units = "mV" if signal == "vm" else "µV"
+    label = f"Δ mean {'subthreshold Vm' if signal == 'vm' else 'LFP'} ({units})"
+    if metric == "power":
+        unit = "mV²" if signal == "vm" else "µV²"
+        label = f"Δ {data['power_low_hz']:g}–{data['power_high_hz']:g} Hz power ({unit})"
+    elif metric == "firing_rate":
+        label = "Δ Vm firing rate (Hz)"
+    return label if delta else label.removeprefix("Δ ")
+
+
+def _series_unit_matrix(result, choice, series):
+    times = np.asarray(series["time"], float)
+    if not series["individual"]:
+        units = list(series["data"].get("units", ()))
+        if not units:
+            return [], np.zeros((0, len(times)), float)
+        unit_ids = [tuple(u["unit"]) for u in units]
+        mat = np.asarray([u["metrics"][series["field"]]["values"] for u in units], float)
+        return unit_ids, mat
+    meta = result["records"][choice["index"]]["metadata"]
+    uid = (meta.get("mouse_id", ""), meta.get("recording_date", ""), meta.get("raw_cell_id", ""), meta.get("session_id", ""))
+    return [uid], np.asarray([series["mean"]], float)
+
+
+def _same_compare_curve(first, second):
+    return (
+        first.get("kind"),
+        first.get("index"),
+        first.get("signal"),
+        first.get("metric"),
+    ) == (
+        second.get("kind"),
+        second.get("index"),
+        second.get("signal"),
+        second.get("metric"),
+    )
+
+
+def _compare_length_mode(first, second, length_mode=None):
+    first_mode = first.get("length_mode")
+    second_mode = second.get("length_mode")
+    if length_mode is None:
+        if first_mode and second_mode and first_mode != second_mode:
+            raise ValueError("Compared curves must use the same analysis length mode")
+        mode = first_mode or second_mode or "full"
+    else:
+        if (first_mode and first_mode != length_mode) or (second_mode and second_mode != length_mode):
+            raise ValueError("Compared curves must use the same analysis length mode")
+        mode = length_mode
+    if mode not in {"full", "shortest"}:
+        raise ValueError(f"Unknown compare length mode: {mode}")
+    return mode
+
+
+def _side_post_onset_endpoints(result, choice, series, series_key):
+    """Return (last_center_s, last_end_s) for each contributing primary recording in one compare side."""
+    signal = series["signal"]
+    field = series["field"]
+
+    def _extract_endpoints(container):
+        t = np.asarray(container.get("time_s", ()), float)
+        ends = np.asarray(container.get("end_s", t), float)
+        vals = np.asarray(container.get(field, ()), float)
+        if not len(t) or len(vals) != len(t) or len(ends) != len(t):
+            return None
+        valid = (t >= -1e-9) & np.isfinite(vals)
+        if not valid.any():
+            return None
+        last_idx = int(np.flatnonzero(valid)[-1])
+        return (float(t[last_idx]), float(ends[last_idx]))
+
+    if series["individual"]:
+        records = result.get("records", ())
+        idx = choice.get("index")
+        if idx is not None and 0 <= idx < len(records):
+            container = records[idx].get("signals", {}).get(signal, {}).get(series_key) or series["data"]
+        else:
+            container = series["data"]
+        ep = _extract_endpoints(container)
+        return [ep] if ep is not None else []
+
+    group = result["groups"][choice["index"]]
+    units = series["data"].get("units", ())
+    included = {tuple(u["unit"]) for u in units}
+    exclusions = GroupExclusions.from_value(result.get("group_exclusions"))
+    endpoints = []
+    seen_units = set()
+    for record in result.get("records", ()):
+        if record.get("linked_followup"):
+            continue
+        meta = record.get("metadata", {})
+        if signal not in record.get("signals", {}):
+            continue
+        if not exclusions.includes(meta, signal) or not matches_group(meta, group):
+            continue
+        uid = group_unit(meta, signal)
+        if uid not in included:
+            continue
+        container = record["signals"][signal].get(series_key)
+        if container is None:
+            continue
+        ep = _extract_endpoints(container)
+        if ep is not None:
+            endpoints.append(ep)
+            seen_units.add(uid)
+    data_times = np.asarray(series["data"].get("time_s", ()), float)
+    data_ends = np.asarray(series["data"].get("end_s", data_times), float)
+    for u in units:
+        uid = tuple(u["unit"])
+        if uid in seen_units:
+            continue
+        u_vals = np.asarray(u.get("metrics", {}).get(field, {}).get("values", ()), float)
+        if len(u_vals) != len(data_times):
+            continue
+        valid = (data_times >= -1e-9) & np.isfinite(u_vals)
+        if valid.any():
+            last_idx = int(np.flatnonzero(valid)[-1])
+            endpoints.append((float(data_times[last_idx]), float(data_ends[last_idx])))
+    return endpoints
+
+
+def _shortest_recording_cutoff(result, first, left, second, right, series_key):
+    ep_a = _side_post_onset_endpoints(result, first, left, series_key)
+    ep_b = _side_post_onset_endpoints(result, second, right, series_key)
+    if not ep_a or not ep_b:
+        return None, None
+    return min(ep_a + ep_b, key=lambda pair: (pair[0], pair[1]))
+
+
+def _truncate_compare_series(series, cutoff_center_s):
+    times = np.asarray(series["time"], float)
+    mask = times < -1e-9 if cutoff_center_s is None else times <= cutoff_center_s + 1e-9
+    sliced = dict(series)
+    sliced["time"] = times[mask]
+    sliced["mean"] = np.asarray(series["mean"], float)[mask]
+    sliced["sem"] = np.asarray(series["sem"], float)[mask] if series["sem"] is not None else None
+    sliced["count"] = np.asarray(series["count"])[mask]
+    if not series["individual"]:
+        field = series["field"]
+        n_u, n_m = series_sample_counts(
+            series["data"].get("units", ()),
+            lambda u: np.asarray(u["metrics"][field]["values"], float)[mask],
+        )
+        sliced["sample_text"] = format_sample_size(n_u, series["unit_type"], n_m)
+    return sliced, mask
+
+
+def _prepare_compare_series_and_stats(result, first, left, second, right, series_key, length_mode=None):
+    mode = _compare_length_mode(first, second, length_mode)
+    ids_a, mat_a = _series_unit_matrix(result, first, left)
+    ids_b, mat_b = _series_unit_matrix(result, second, right)
+    if mode == "full":
+        mask_a = np.ones(len(left["time"]), dtype=bool)
+        mask_b = np.ones(len(right["time"]), dtype=bool)
+        stats = series_two_group_stats(
+            left["time"], ids_a, mat_a, right["time"], ids_b, mat_b, unit_type=left["unit_type"]
+        )
+        return left, mask_a, right, mask_b, stats, mode, None
+    cutoff_center_s, cutoff_end_s = _shortest_recording_cutoff(result, first, left, second, right, series_key)
+    left, mask_a = _truncate_compare_series(left, cutoff_center_s)
+    right, mask_b = _truncate_compare_series(right, cutoff_center_s)
+    mat_a = mat_a[:, mask_a]
+    mat_b = mat_b[:, mask_b]
+    bounds = (0.0, cutoff_center_s) if cutoff_center_s is not None else (1.0, -1.0)
+    stats = series_two_group_stats(
+        left["time"], ids_a, mat_a, right["time"], ids_b, mat_b,
+        unit_type=left["unit_type"], window_bounds=bounds, pointwise_window_bounds=bounds,
+    )
+    return left, mask_a, right, mask_b, stats, mode, cutoff_end_s
+
+
+def bin_compare_figure(result, first, second, length_mode=None):
+    left, right = bin_series(result, first), bin_series(result, second)
+    if (left["signal"], left["metric"]) != (right["signal"], right["metric"]):
+        raise ValueError("Comparison curves must have the same signal and metric")
+    if _same_compare_curve(first, second):
+        raise ValueError("Choose two different interval curves")
+    left, mask_a, right, mask_b, stats, mode, cutoff_end_s = _prepare_compare_series_and_stats(
+        result, first, left, second, right, "bins", length_mode=length_mode
+    )
+    fig = Figure(figsize=(11, 7), constrained_layout=True)
+    ax = fig.subplots()
+    for series, color in ((left, "#1766a1"), (right, "#c45b20")):
+        curve_line, = ax.plot(
+            series["time"],
+            series["mean"],
+            "o-",
+            color=color,
+            markersize=3,
+            linewidth=1.6,
+            zorder=3,
+            label=f"{series['label']} ({series['sample_text']})",
+        )
+        if series["individual"] and series.get("hover_label"):
+            tag_unit_line(curve_line, series["hover_label"], individual=False, default_visible=True)
+        if series["sem"] is not None:
+            ax.fill_between(series["time"], series["mean"]-series["sem"],
+                            series["mean"]+series["sem"], color=color, alpha=.15, zorder=2)
+    for series, mask, color in ((left, mask_a, "#1766a1"), (right, mask_b, "#c45b20")):
+        if not series["individual"]:
+            for unit in series["data"].get("units", ()):
+                u_vals = np.asarray(unit["metrics"][series["field"]]["values"], dtype=float)[mask]
+                if u_vals.size and np.isfinite(u_vals).any():
+                    u_line, = ax.plot(series["time"], u_vals, color=color, linewidth=.75, alpha=.32, zorder=1.5)
+                    tag_unit_line(u_line, format_unit_identity(unit, series["unit_type"], extra=series["label"]),
+                                  individual=True, default_visible=False)
+    ax.axvline(0, color=".5", linestyle="--", linewidth=.7)
+    if left["delta"] or left["metric"] != "mean":
+        ax.axhline(0, color=".5", linestyle=":", linewidth=.7)
+    stat_text = _format_nonparametric_stat_text(stats, label="Post-onset")
+    mode_label = "Δ from PRE baseline" if left["delta"] else "absolute"
+    length_suffix = (
+        f"; matched ≤ {cutoff_end_s:g} s" if cutoff_end_s is not None
+        else "; matched: no post-onset data"
+    ) if mode == "shortest" else ""
+    ax.set(xlabel="Seconds from first measured infusion onset", ylabel=bin_ylabel(left),
+           title=f"Fixed-interval {left['metric'].replace('_', ' ')} comparison ({mode_label}{length_suffix}) | {stat_text}")
+    ax.legend(fontsize="small")
+    return fig
+
+
+def _infusion_timing(meta, info):
+    sweep_iso = str(info.get("sweep_start_iso") or meta.get("acquisition_start") or "").strip()
+    if not sweep_iso:
+        for candidate in (meta.get("session_id", ""), meta.get("source_recording_id", "")):
+            match = re.search(r"(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})", str(candidate))
+            if match:
+                date_part, hh, mm, ss = match.groups()
+                sweep_iso = f"{date_part}T{hh}:{mm}:{ss}"
+                break
+    onset_iso = str(info.get("infusion_onset_iso") or "").strip()
+    offset_iso = str(info.get("infusion_offset_iso") or "").strip()
+    onset_dt = offset_dt = None
+    if onset_iso:
+        try:
+            onset_dt = datetime.fromisoformat(onset_iso)
+        except ValueError:
+            onset_dt = None
+    if offset_iso:
+        try:
+            offset_dt = datetime.fromisoformat(offset_iso)
+        except ValueError:
+            offset_dt = None
+    if (onset_dt is None or offset_dt is None) and sweep_iso:
+        try:
+            sweep_dt = datetime.fromisoformat(sweep_iso)
+            onset_s = float(info.get("onset_from_sweep_start_s", np.nan))
+            if not np.isfinite(onset_s):
+                onset_s = max(0.0, -float(info.get("recording_start_from_onset_s", 0.0)))
+            offset_s = float(info.get("offset_from_sweep_start_s", np.nan))
+            if not np.isfinite(offset_s):
+                offset_s = onset_s + max(0.0, float(info.get("infusion_duration_s", 0.0)))
+            if onset_dt is None and np.isfinite(onset_s):
+                onset_dt = sweep_dt + timedelta(seconds=onset_s)
+                onset_iso = onset_dt.isoformat()
+            if offset_dt is None and np.isfinite(offset_s):
+                offset_dt = sweep_dt + timedelta(seconds=offset_s)
+                offset_iso = offset_dt.isoformat()
+        except ValueError:
+            pass
+    return sweep_iso, onset_iso, offset_iso, onset_dt, offset_dt
+
+
+def _cell_sort_key(entry):
+    meta = entry["meta"]
+    rec_match = re.search(r"R(\d+)", str(meta.get("session_id", "")))
+    rec_num = int(rec_match.group(1)) if rec_match else 10**9
+    raw_id = str(meta.get("raw_cell_id", ""))
+    cell_num = int(raw_id) if raw_id.isdigit() else 10**9
+    return (
+        entry["onset_iso"] or entry["sweep_iso"] or "9999",
+        rec_num,
+        cell_num,
+        raw_id,
+        str(meta.get("session_id", "")),
+    )
+
+
+INTERVAL_GROUP_METRICS = (
+    ("interval_onset_to_onset_min", "Onset-to-onset"),
+    ("interval_prev_offset_to_onset_min", "Prev end-to-onset"),
+    ("valid_post_onset_duration_min", "Post-onset Vm"),
+)
+INTERVAL_METRIC_LABELS = {
+    "interval_onset_to_onset_min": "Onset-to-onset interval (min)",
+    "interval_prev_offset_to_onset_min": "Prev offset-to-onset interval (min)",
+    "valid_post_onset_duration_min": "Valid post-infusion Vm duration (min)",
+}
+INFUSION_SUBGROUP_LABELS = {
+    "first_drug": "First drug infusion",
+    "subsequent_drug": "Subsequent drug infusion",
+    "saline": "Saline",
+}
+INFUSION_SUBGROUP_ORDER = {
+    "first_drug": 0,
+    "subsequent_drug": 1,
+    "saline": 2,
+}
+
+
+def _is_saline_treatment(treatment):
+    return str(treatment or "").strip().casefold() == "saline"
+
+
+def nonparametric_two_group_stats(values_a, units_a, values_b, units_b, *, unit_type="cell", allow_paired=False):
+    """Compare two unit-level arrays using Mann-Whitney U (independent) or Wilcoxon (paired)."""
+    def _clean(values, units):
+        ordered, seen = [], {}
+        for val, unit in zip(values, units):
+            val = float(val)
+            if not np.isfinite(val):
+                continue
+            key = tuple(unit) if isinstance(unit, (list, tuple)) else (str(unit),)
+            if key in seen:
+                continue
+            seen[key] = val
+            ordered.append((key, val))
+        arr = np.asarray([v for _, v in ordered], float)
+        return dict(
+            keys=[k for k, _ in ordered],
+            by_key=seen,
+            values=arr,
+            n=len(arr),
+            mouse_count=len({k[0] for k in seen if k}),
+            mean=float(np.mean(arr)) if len(arr) else np.nan,
+            sem=float(np.std(arr, ddof=1) / np.sqrt(len(arr))) if len(arr) > 1 else np.nan,
+        )
+
+    a = _clean(values_a, units_a)
+    b = _clean(values_b, units_b)
+    shared = sorted(set(a["by_key"]) & set(b["by_key"]))
+    result = dict(
+        first=a,
+        second=b,
+        unit_type=unit_type,
+        shared_units=[list(u) for u in shared],
+        difference_second_minus_first=(b["mean"] - a["mean"]) if (a["n"] and b["n"]) else np.nan,
+        test="Two-sided Mann–Whitney U",
+        adjustment="none (unadjusted)",
+        statistic=np.nan,
+        p_value=np.nan,
+        test_status="Insufficient units (need at least 2 per group)",
+    )
+    if shared:
+        paired_possible = allow_paired or unit_type == "mouse"
+        if paired_possible and len(shared) >= 2 and (allow_paired or len(shared) == a["n"] == b["n"]):
+            left = np.asarray([a["by_key"][u] for u in shared], float)
+            right = np.asarray([b["by_key"][u] for u in shared], float)
+            delta = right - left
+            result["test"] = "Two-sided paired Wilcoxon signed-rank"
+            if np.all(delta == 0):
+                result.update(statistic=0.0, p_value=1.0, test_status="All paired differences are zero")
+            else:
+                res = wilcoxon(left, right, alternative="two-sided")
+                result.update(statistic=float(res.statistic), p_value=float(res.pvalue), test_status="ok")
+            return result
+        if unit_type == "cell":
+            result["test_status"] = "Groups share cells; independent test unavailable"
+            return result
+        if len(shared) >= 2 and unit_type in {"mouse", "trial"}:
+            left = np.asarray([a["by_key"][u] for u in shared], float)
+            right = np.asarray([b["by_key"][u] for u in shared], float)
+            delta = right - left
+            result["test"] = "Two-sided paired Wilcoxon signed-rank (shared mice)"
+            if np.all(delta == 0):
+                result.update(statistic=0.0, p_value=1.0, test_status="All paired differences are zero")
+            else:
+                res = wilcoxon(left, right, alternative="two-sided")
+                result.update(statistic=float(res.statistic), p_value=float(res.pvalue), test_status="ok")
+            return result
+        result["test_status"] = "Groups share biological units; independent test unavailable"
+        return result
+    if min(a["n"], b["n"]) >= 2:
+        res = mannwhitneyu(a["values"], b["values"], alternative="two-sided", method="auto")
+        result.update(statistic=float(res.statistic), p_value=float(res.pvalue), test_status="ok")
+    return result
+
+
+def series_two_group_stats(times_a, units_a_ids, mat_a, times_b, units_b_ids, mat_b,
+                           *, unit_type="cell", window_bounds=None, pointwise_window_bounds=None):
+    """Compare two time-series or spectral groups on post-onset summary means and per-bin points."""
+    times_a = np.asarray(times_a, float)
+    times_b = np.asarray(times_b, float)
+    mat_a = np.asarray(mat_a, float)
+    mat_b = np.asarray(mat_b, float)
+    if window_bounds is None:
+        mask_a = times_a >= 0.0
+        mask_b = times_b >= 0.0
+        if not mask_a.any():
+            mask_a = np.ones(len(times_a), dtype=bool)
+        if not mask_b.any():
+            mask_b = np.ones(len(times_b), dtype=bool)
+    else:
+        lo, hi = window_bounds
+        mask_a = (times_a >= lo - 1e-9) & (times_a <= hi + 1e-9)
+        mask_b = (times_b >= lo - 1e-9) & (times_b <= hi + 1e-9)
+    vals_a = [float(np.nanmean(row[mask_a])) if mask_a.any() and np.isfinite(row[mask_a]).any() else np.nan for row in mat_a]
+    vals_b = [float(np.nanmean(row[mask_b])) if mask_b.any() and np.isfinite(row[mask_b]).any() else np.nan for row in mat_b]
+    overall = nonparametric_two_group_stats(vals_a, units_a_ids, vals_b, units_b_ids, unit_type=unit_type)
+    # Pointwise Mann-Whitney U (or Wilcoxon if same units) across overlapping grid points.
+    common_t, ia, ib = np.intersect1d(np.round(times_a, 9), np.round(times_b, 9), return_indices=True)
+    if pointwise_window_bounds is not None:
+        pw_lo, pw_hi = pointwise_window_bounds
+        pw_mask = (common_t >= pw_lo - 1e-9) & (common_t <= pw_hi + 1e-9)
+        common_t, ia, ib = common_t[pw_mask], ia[pw_mask], ib[pw_mask]
+    point_p = np.full(len(common_t), np.nan)
+    sig_mask = np.zeros(len(common_t), dtype=bool)
+    for k, (idx_a, idx_b) in enumerate(zip(ia, ib)):
+        va = mat_a[:, idx_a] if len(mat_a) else np.array([])
+        vb = mat_b[:, idx_b] if len(mat_b) else np.array([])
+        pt = nonparametric_two_group_stats(va, units_a_ids, vb, units_b_ids, unit_type=unit_type)
+        point_p[k] = pt["p_value"]
+        sig_mask[k] = np.isfinite(point_p[k]) and point_p[k] < 0.05
+    tested = int(np.isfinite(point_p).sum())
+    overall["pointwise_times"] = common_t
+    overall["pointwise_p_values"] = point_p
+    overall["pointwise_tested"] = tested
+    overall["pointwise_sig_count"] = int(sig_mask.sum())
+    return overall
+
+
+def _format_nonparametric_stat_text(stats, label="Summary"):
+    if np.isfinite(stats.get("p_value", np.nan)):
+        text = f"{stats['test']}: p={stats['p_value']:.4g}"
+    else:
+        text = stats.get("test_status", "Unavailable")
+    tested = stats.get("pointwise_tested", 0)
+    if tested:
+        text += f" | sig. bins (p<0.05): {stats['pointwise_sig_count']}/{tested}"
+    return text
+
+
+def recording_interval_rows(result, group_index=None, *, include_segments=False, subgroup=None):
+    """Collect consecutive inter-cell infusion intervals and per-recording post-infusion Vm coverage."""
+    from .infusion_group_membership import cell_identity
+    exclusions = GroupExclusions.from_value(result.get("group_exclusions"))
+    group = result["groups"][group_index] if group_index is not None else None
+    by_mouse_date = defaultdict(list)
+    for record in result["records"]:
+        if record.get("linked_followup"):
+            continue
+        vm = record.get("signals", {}).get("vm")
+        if not vm or "post_infusion_interval" not in vm:
+            continue
+        meta = record["metadata"]
+        if not has_valid_group_metadata(meta, "vm"):
+            continue
+        info = vm["post_infusion_interval"]
+        sweep_iso, onset_iso, offset_iso, onset_dt, offset_dt = _infusion_timing(meta, info)
+        by_mouse_date[(meta.get("mouse_id", ""), meta.get("recording_date", ""))].append(
+            dict(
+                cell_key=cell_identity(meta),
+                meta=meta,
+                sweep_iso=sweep_iso,
+                onset_iso=onset_iso,
+                offset_iso=offset_iso,
+                onset_dt=onset_dt,
+                offset_dt=offset_dt,
+            )
+        )
+    consecutive_by_cell = {}
+    for _, entries in by_mouse_date.items():
+        ordered_cells = []
+        seen_cells = set()
+        for entry in sorted(entries, key=_cell_sort_key):
+            if entry["cell_key"] in seen_cells:
+                continue
+            seen_cells.add(entry["cell_key"])
+            ordered_cells.append(entry)
+        seen_prior_drug = False
+        for idx, curr in enumerate(ordered_cells):
+            curr_treatment = str(curr["meta"].get("treatment", ""))
+            if _is_saline_treatment(curr_treatment):
+                curr_subgroup = "saline"
+            elif idx == 0 or not seen_prior_drug:
+                curr_subgroup = "first_drug"
+                seen_prior_drug = True
+            else:
+                curr_subgroup = "subsequent_drug"
+                seen_prior_drug = True
+            if idx == 0:
+                consecutive_by_cell[curr["cell_key"]] = dict(
+                    infusion_order=1,
+                    infusion_subgroup=curr_subgroup,
+                    infusion_subgroup_label=INFUSION_SUBGROUP_LABELS[curr_subgroup],
+                    infusion_onset_iso=curr["onset_iso"],
+                    infusion_offset_iso=curr["offset_iso"],
+                    previous_cell_id="",
+                    previous_session_id="",
+                    previous_treatment="",
+                    previous_dose_mg_kg="",
+                    previous_infusion_onset_iso="",
+                    previous_infusion_offset_iso="",
+                    interval_onset_to_onset_s=np.nan,
+                    interval_onset_to_onset_min=np.nan,
+                    interval_prev_offset_to_onset_s=np.nan,
+                    interval_prev_offset_to_onset_min=np.nan,
+                )
+            else:
+                prev = ordered_cells[idx - 1]
+                onset_to_onset_s = (
+                    float((curr["onset_dt"] - prev["onset_dt"]).total_seconds())
+                    if curr["onset_dt"] is not None and prev["onset_dt"] is not None
+                    else np.nan
+                )
+                prev_offset_to_onset_s = (
+                    float((curr["onset_dt"] - prev["offset_dt"]).total_seconds())
+                    if curr["onset_dt"] is not None and prev["offset_dt"] is not None
+                    else np.nan
+                )
+                consecutive_by_cell[curr["cell_key"]] = dict(
+                    infusion_order=idx + 1,
+                    infusion_subgroup=curr_subgroup,
+                    infusion_subgroup_label=INFUSION_SUBGROUP_LABELS[curr_subgroup],
+                    infusion_onset_iso=curr["onset_iso"],
+                    infusion_offset_iso=curr["offset_iso"],
+                    previous_cell_id=str(prev["meta"].get("raw_cell_id", "")),
+                    previous_session_id=str(prev["meta"].get("session_id", "")),
+                    previous_treatment=str(prev["meta"].get("treatment", "")),
+                    previous_dose_mg_kg=prev["meta"].get("dose_mg_kg", ""),
+                    previous_infusion_onset_iso=prev["onset_iso"],
+                    previous_infusion_offset_iso=prev["offset_iso"],
+                    interval_onset_to_onset_s=onset_to_onset_s,
+                    interval_onset_to_onset_min=(
+                        onset_to_onset_s / 60.0 if np.isfinite(onset_to_onset_s) else np.nan
+                    ),
+                    interval_prev_offset_to_onset_s=prev_offset_to_onset_s,
+                    interval_prev_offset_to_onset_min=(
+                        prev_offset_to_onset_s / 60.0 if np.isfinite(prev_offset_to_onset_s) else np.nan
+                    ),
+                )
+    rows = []
+    for record in result["records"]:
+        vm = record.get("signals", {}).get("vm")
+        if not vm or "post_infusion_interval" not in vm:
+            continue
+        meta = record["metadata"]
+        if not has_valid_group_metadata(meta, "vm"):
+            continue
+        reason = exclusions.reason(meta, "vm")
+        if group is not None and (reason or not matches_group(meta, group)):
+            continue
+        info = vm["post_infusion_interval"]
+        _, onset_iso, offset_iso, _, _ = _infusion_timing(meta, info)
+        cell_key = cell_identity(meta)
+        fallback_sub = "saline" if _is_saline_treatment(meta.get("treatment")) else "first_drug"
+        inter_cell = consecutive_by_cell.get(
+            cell_key,
+            dict(
+                infusion_order=0,
+                infusion_subgroup=fallback_sub,
+                infusion_subgroup_label=INFUSION_SUBGROUP_LABELS[fallback_sub],
+                infusion_onset_iso=onset_iso,
+                infusion_offset_iso=offset_iso,
+                previous_cell_id="",
+                previous_session_id="",
+                previous_treatment="",
+                previous_dose_mg_kg="",
+                previous_infusion_onset_iso="",
+                previous_infusion_offset_iso="",
+                interval_onset_to_onset_s=np.nan,
+                interval_onset_to_onset_min=np.nan,
+                interval_prev_offset_to_onset_s=np.nan,
+                interval_prev_offset_to_onset_min=np.nan,
+            ),
+        )
+        if subgroup is not None and inter_cell.get("infusion_subgroup") != subgroup:
+            continue
+        seg_onset = np.asarray(info.get("valid_segments_from_onset_s", np.empty((0, 2))), float).reshape(-1, 2)
+        seg_end = np.asarray(info.get("valid_segments_after_end_s", np.empty((0, 2))), float).reshape(-1, 2)
+        row = dict(
+            path=meta.get("path", ""),
+            mouse_id=meta.get("mouse_id", ""),
+            recording_date=meta.get("recording_date", ""),
+            raw_cell_id=meta.get("raw_cell_id", ""),
+            session_id=meta.get("session_id", ""),
+            role="followup" if record.get("linked_followup") else "infusion",
+            treatment=meta.get("treatment", ""),
+            dose_mg_kg=meta.get("dose_mg_kg", ""),
+            cell_type=meta.get("cell_type", ""),
+            vm_region=meta.get("vm_region", ""),
+            trial_id=meta.get("trial_id", ""),
+            trial_label=meta.get("trial_label", ""),
+            group_included=not bool(reason),
+            group_exclusion_reason=reason,
+            **inter_cell,
+            infusion_duration_s=float(info["infusion_duration_s"]),
+            recording_start_from_onset_s=float(info["recording_start_from_onset_s"]),
+            recording_end_from_onset_s=float(info["recording_end_from_onset_s"]),
+            post_onset_start_s=float(info["post_onset_start_s"]),
+            post_onset_end_s=float(info["post_onset_end_s"]),
+            post_onset_span_s=float(info["post_onset_span_s"]),
+            valid_post_onset_start_s=float(info["valid_post_onset_start_s"]),
+            valid_post_onset_end_s=float(info["valid_post_onset_end_s"]),
+            valid_post_onset_duration_s=float(info["valid_post_onset_duration_s"]),
+            valid_post_onset_duration_min=float(info["valid_post_onset_duration_s"]) / 60.0,
+            post_end_start_s=float(info["post_end_start_s"]),
+            post_end_end_s=float(info["post_end_end_s"]),
+            post_end_span_s=float(info["post_end_span_s"]),
+            valid_post_end_start_s=float(info["valid_post_end_start_s"]),
+            valid_post_end_end_s=float(info["valid_post_end_end_s"]),
+            valid_post_end_duration_s=float(info["valid_post_end_duration_s"]),
+            valid_post_end_duration_min=float(info["valid_post_end_duration_s"]) / 60.0,
+            valid_segment_count=int(len(seg_onset)),
+            valid_segments_from_onset_json=json.dumps([[float(a), float(b)] for a, b in seg_onset]),
+        )
+        if include_segments:
+            row["_cell_key"] = cell_key
+            row["_segments_from_onset_s"] = seg_onset
+            row["_segments_after_end_s"] = seg_end
+        rows.append(row)
+    rows.sort(
+        key=lambda r: (
+            str(r["mouse_id"]),
+            str(r["recording_date"]),
+            int(r["infusion_order"]) if r["infusion_order"] else 10**9,
+            0 if r["role"] == "infusion" else 1,
+            str(r["session_id"]),
+        )
+    )
+    return rows
+
+
+def _interval_row_hover_text(row, metric_key):
+    status_suffix = "" if row["group_included"] else " [excluded]"
+    if row["previous_cell_id"]:
+        prev_trt = f" (prev: {row['previous_treatment']})" if row.get("previous_treatment") else ""
+        pair_desc = f"Cell {row['previous_cell_id']} → Cell {row['raw_cell_id']}{prev_trt}"
+    else:
+        pair_desc = f"Cell {row['raw_cell_id']} (1st infused cell on date)"
+    sub_suffix = (
+        f" | {row['infusion_subgroup_label']}"
+        if row.get("infusion_subgroup") in {"first_drug", "subsequent_drug"} and row.get("infusion_subgroup_label")
+        else ""
+    )
+    onset_min = row["interval_onset_to_onset_min"]
+    after_end_min = row["interval_prev_offset_to_onset_min"]
+    post_vm_min = row["valid_post_onset_duration_min"]
+    if metric_key == "valid_post_onset_duration_min":
+        metric_desc = f"Valid post-onset Vm: {post_vm_min:.2f} min ({row['valid_post_onset_duration_s']:.0f} s)"
+    elif metric_key == "interval_prev_offset_to_onset_min":
+        metric_desc = f"After prev end: {after_end_min:.2f} min ({row['interval_prev_offset_to_onset_s']:.0f} s)"
+    else:
+        metric_desc = f"Onset-to-onset: {onset_min:.2f} min ({row['interval_onset_to_onset_s']:.0f} s)"
+    return format_unit_identity(
+        row,
+        "cell",
+        extra=f"{pair_desc} | {row['treatment']} {row['dose_mg_kg']} mg/kg{sub_suffix}{status_suffix}\n{metric_desc}",
+    )
+
+
+def _interval_group_label(group):
+    cell = group["cell_type"] or "All"
+    sub = group.get("infusion_subgroup")
+    sub_label = group.get("infusion_subgroup_label") or INFUSION_SUBGROUP_LABELS.get(sub, "")
+    base = f"{group['region']} | {cell}\n{group['treatment']} {group['dose_mg_kg']} mg/kg"
+    if sub in {"first_drug", "subsequent_drug"} and sub_label:
+        return f"{base}\n{sub_label}"
+    return base
+
+
+def _interval_group_flat_label(group):
+    cell = f" | {group['cell_type']}" if group["cell_type"] else ""
+    sub = group.get("infusion_subgroup")
+    sub_label = group.get("infusion_subgroup_label") or INFUSION_SUBGROUP_LABELS.get(sub, "")
+    base = f"VM | {group['treatment']} {group['dose_mg_kg']} mg/kg | {group['region']}{cell}"
+    if sub in {"first_drug", "subsequent_drug"} and sub_label:
+        return f"{base} | {sub_label}"
+    return base
+
+
+def build_recording_interval_groups(result, group_index=None, *, subgroup=None, separate_drug_subgroups=True):
+    """Group post-infusion interval metrics by Vm -> region -> cell_type -> treatment -> dose -> drug subgroup."""
+    rows = recording_interval_rows(result, group_index, include_segments=True, subgroup=subgroup)
+    primary_rows = [r for r in rows if r["role"] == "infusion" and r["group_included"]]
+    if not primary_rows:
+        primary_rows = [r for r in rows if r["group_included"]]
+
+    def _row_subgroup(row):
+        if subgroup is not None:
+            return subgroup
+        if separate_drug_subgroups:
+            return row.get("infusion_subgroup") or ("saline" if _is_saline_treatment(row.get("treatment")) else "first_drug")
+        return "all"
+
+    buckets = defaultdict(list)
+    if group_index is not None:
+        group = result["groups"][group_index]
+        for row in primary_rows:
+            sub = _row_subgroup(row)
+            key = (group["region"], group["cell_type"], group["treatment"], str(group["dose_mg_kg"]), group["dose_mg_kg"], sub)
+            buckets[key].append(row)
+    else:
+        for row in primary_rows:
+            region = str(row.get("vm_region") or "").strip()
+            cell_type = str(row.get("cell_type") or "").strip()
+            treatment = str(row.get("treatment") or "").strip()
+            dose = row.get("dose_mg_kg", "")
+            sub = _row_subgroup(row)
+            buckets[(region, cell_type, treatment, str(dose), dose, sub)].append(row)
+    grouped = []
+    for (region, cell_type, treatment, _, dose, sub), g_rows in sorted(
+        buckets.items(),
+        key=lambda kv: (kv[0][0], kv[0][1], kv[0][2], kv[0][3], INFUSION_SUBGROUP_ORDER.get(kv[0][5], 99), kv[0][5]),
+    ):
+        metrics = {}
+        for metric_key, _ in INTERVAL_GROUP_METRICS:
+            valid_rows = [r for r in g_rows if np.isfinite(r[metric_key])]
+            values = [float(r[metric_key]) for r in valid_rows]
+            unit_ids = [
+                tuple(r.get("_cell_key") or (r["mouse_id"], r["recording_date"], r["raw_cell_id"], r["session_id"]))
+                for r in valid_rows
+            ]
+            n = len(values)
+            mouse_count = len({r["mouse_id"] for r in valid_rows if r.get("mouse_id")})
+            mean = float(np.mean(values)) if n else np.nan
+            sem = float(np.std(values, ddof=1) / np.sqrt(n)) if n > 1 else np.nan
+            metrics[metric_key] = dict(
+                rows=valid_rows,
+                values=values,
+                unit_ids=unit_ids,
+                n=n,
+                mouse_count=mouse_count,
+                mean=mean,
+                sem=sem,
+            )
+        grouped.append(
+            dict(
+                recording_type="Vm",
+                region=region,
+                cell_type=cell_type,
+                treatment=treatment,
+                dose_mg_kg=dose,
+                infusion_subgroup=sub,
+                infusion_subgroup_label=INFUSION_SUBGROUP_LABELS.get(sub, ""),
+                rows=g_rows,
+                metrics=metrics,
+            )
+        )
+    return grouped
+
+
+def export_recording_interval_group_tables(result):
+    rows = []
+    for group in build_recording_interval_groups(result, group_index=None):
+        base = dict(
+            recording_type=group["recording_type"],
+            region=group["region"],
+            cell_type=group["cell_type"],
+            treatment=group["treatment"],
+            dose_mg_kg=group["dose_mg_kg"],
+            infusion_subgroup=group["infusion_subgroup"],
+            infusion_subgroup_label=group["infusion_subgroup_label"],
+        )
+        for metric_key, _ in INTERVAL_GROUP_METRICS:
+            info = group["metrics"][metric_key]
+            rows.append(
+                dict(
+                    base,
+                    metric=metric_key,
+                    metric_label=INTERVAL_METRIC_LABELS[metric_key],
+                    n=info["n"],
+                    mouse_count=info["mouse_count"],
+                    mean=info["mean"],
+                    sem=info["sem"],
+                    values_json=json.dumps([float(v) for v in info["values"]]),
+                )
+            )
+    return rows
+
+
+def _plot_interval_metric_panel(ax, metric_key, groups_with_colors, *, stats=None):
+    xs = np.arange(len(groups_with_colors), dtype=float)
+    means = []
+    sems = []
+    all_n = 0
+    all_mice = set()
+    x_ticks = []
+    seen_legend = set()
+    for pos, (group, color, tick_label, legend_prefix) in zip(xs, groups_with_colors):
+        info = group["metrics"][metric_key]
+        means.append(info["mean"])
+        sems.append(info["sem"])
+        x_ticks.append(tick_label)
+        all_n += info["n"]
+        all_mice.update(r["mouse_id"] for r in info["rows"] if r.get("mouse_id"))
+        sample_text = format_sample_size(info["n"], "cell", info["mouse_count"])
+        mean_val = info["mean"]
+        sem_val = info["sem"]
+        if np.isfinite(mean_val):
+            bar_label = f"{legend_prefix} mean ± SEM ({sample_text})" if legend_prefix else (
+                f"Group mean ± SEM ({sample_text})" if "group_bar" not in seen_legend else None
+            )
+            if not legend_prefix:
+                seen_legend.add("group_bar")
+            ax.bar(pos, mean_val, width=0.52, color=color, alpha=0.28, edgecolor=color, linewidth=1.2,
+                   label=bar_label, zorder=2)
+            yerr = sem_val if np.isfinite(sem_val) else 0.0
+            ax.errorbar(pos, mean_val, yerr=yerr, fmt="none", ecolor="black", elinewidth=1.4, capsize=5, zorder=3)
+        if info["n"]:
+            offsets = np.linspace(-0.14, 0.14, info["n"]) if info["n"] > 1 else np.zeros(1)
+            dot_x = pos + offsets
+            dot_y = np.asarray(info["values"], float)
+            dot_label = None
+            if not legend_prefix and "group_pts" not in seen_legend:
+                seen_legend.add("group_pts")
+                dot_label = "Individual cells (hover for ID)"
+            sc = ax.scatter(dot_x, dot_y, s=36, facecolor="white", edgecolor=color, linewidth=1.3,
+                            label=dot_label, zorder=4)
+            scatter_labels = [_interval_row_hover_text(r, metric_key) for r in info["rows"]]
+            tag_unit_scatter(sc, scatter_labels, individual=True, default_visible=True)
+    if not seen_legend and not any(prefix for _, _, _, prefix in groups_with_colors):
+        summary_sample = format_sample_size(all_n, "cell", len(all_mice))
+        ax.plot([], [], "s", color="#1766a1", alpha=0.4, label=f"Group mean ± SEM ({summary_sample})")
+    ax.set_xticks(xs)
+    ax.set_xticklabels(x_ticks, fontsize=8.5)
+    ax.set_ylabel(INTERVAL_METRIC_LABELS[metric_key])
+    if stats is not None:
+        ax.set_title(f"{INTERVAL_METRIC_LABELS[metric_key]}\n{_format_nonparametric_stat_text(stats)}", fontsize=10)
+    else:
+        summary_sample = format_sample_size(all_n, "cell", len(all_mice))
+        ax.set_title(f"{INTERVAL_METRIC_LABELS[metric_key]} ({summary_sample})", fontsize=10)
+    handles, labels = ax.get_legend_handles_labels()
+    if handles:
+        ax.legend(fontsize="x-small", loc="best")
+
+
+def recording_intervals_figure(result, choice):
+    group_index = choice.get("index")
+    groups = build_recording_interval_groups(result, group_index=group_index, subgroup=choice.get("subgroup"))
+    if not groups:
+        fig = Figure(figsize=(10, 4.5), constrained_layout=True)
+        ax = fig.subplots()
+        ax.axis("off")
+        ax.text(.5, .5, "No whole-cell infusion recordings available for this selection.",
+                ha="center", va="center", transform=ax.transAxes)
+        return fig
+    active_metrics = [
+        metric_key for metric_key, _ in INTERVAL_GROUP_METRICS
+        if any(g["metrics"][metric_key]["n"] > 0 for g in groups)
+    ]
+    if not active_metrics:
+        active_metrics = ["valid_post_onset_duration_min"]
+    palette = ["#1766a1", "#c45b20", "#2a9d8f", "#7b2cbf", "#d95f02", "#3b7a57"]
+    groups_with_colors = [
+        (g, palette[i % len(palette)], _interval_group_label(g), "")
+        for i, g in enumerate(groups)
+    ]
+    width = max(8.5, 2.4 * len(groups) + 2.5)
+    height = max(4.8, 3.3 * len(active_metrics))
+    fig = Figure(figsize=(width, height), constrained_layout=True)
+    axes = np.atleast_1d(fig.subplots(len(active_metrics), 1, sharex=True))
+    for ax, metric_key in zip(axes, active_metrics):
+        _plot_interval_metric_panel(ax, metric_key, groups_with_colors)
+    axes[-1].set_xlabel("Categorization (Region | Cell type | Treatment & Dose)")
+    fig.suptitle(choice["title"])
+    return fig
+
+
+def recording_intervals_compare_figure(result, first, second):
+    idx_a, idx_b = first.get("index"), second.get("index")
+    sub_a, sub_b = first.get("subgroup"), second.get("subgroup")
+    if idx_a is None or idx_b is None:
+        raise ValueError("Select two specific whole-cell groups to compare")
+    if idx_a == idx_b and sub_a == sub_b:
+        raise ValueError("Choose two different whole-cell groups to compare")
+    groups_a = build_recording_interval_groups(
+        result, group_index=idx_a, subgroup=sub_a, separate_drug_subgroups=sub_a is not None
+    )
+    groups_b = build_recording_interval_groups(
+        result, group_index=idx_b, subgroup=sub_b, separate_drug_subgroups=sub_b is not None
+    )
+    if not groups_a or not groups_b:
+        fig = Figure(figsize=(10, 4.5), constrained_layout=True)
+        ax = fig.subplots()
+        ax.axis("off")
+        ax.text(.5, .5, "Insufficient whole-cell interval recordings for one or both groups.",
+                ha="center", va="center", transform=ax.transAxes)
+        return fig
+    ga, gb = groups_a[0], groups_b[0]
+    active_metrics = [
+        metric_key for metric_key, _ in INTERVAL_GROUP_METRICS
+        if ga["metrics"][metric_key]["n"] > 0 or gb["metrics"][metric_key]["n"] > 0
+    ]
+    if not active_metrics:
+        active_metrics = ["valid_post_onset_duration_min"]
+    fig = Figure(figsize=(9.5, max(5.0, 3.4 * len(active_metrics))), constrained_layout=True)
+    axes = np.atleast_1d(fig.subplots(len(active_metrics), 1, sharex=True))
+    label_a, label_b = _interval_group_flat_label(ga), _interval_group_flat_label(gb)
+    pair_spec = [
+        (ga, "#1766a1", _interval_group_label(ga), label_a),
+        (gb, "#c45b20", _interval_group_label(gb), label_b),
+    ]
+    for ax, metric_key in zip(axes, active_metrics):
+        ia, ib = ga["metrics"][metric_key], gb["metrics"][metric_key]
+        stats = nonparametric_two_group_stats(
+            ia["values"], ia["unit_ids"], ib["values"], ib["unit_ids"],
+            unit_type="cell", allow_paired=False,
+        )
+        _plot_interval_metric_panel(ax, metric_key, pair_spec, stats=stats)
+    axes[-1].set_xlabel("Compared whole-cell groups")
+    fig.suptitle("Post-infusion recording interval comparison")
+    return fig
+
+
 def bin_figure(result, choice):
     metric = choice["metric"]
     individual = choice["kind"] == "individual_bins"
@@ -481,9 +1639,15 @@ def bin_figure(result, choice):
     ax = fig.subplots()
     time = data["time_s"]
     if not individual:
+        n_u, n_m = series_sample_counts(data["units"], lambda u: u["metrics"][field]["values"])
+        sample_text = format_sample_size(n_u, group["unit_type"], n_m)
         for unit in data["units"]:
-            ax.plot(time, unit["metrics"][field]["values"], color=".7", linewidth=.8, alpha=.6)
-    label = "Recording" if individual else "Group mean ± SEM (N > 1)" if np.any(count > 1) else "Group mean (N ≤ 1)"
+            u_line, = ax.plot(time, unit["metrics"][field]["values"], color=".7", linewidth=.8, alpha=.6)
+            tag_unit_line(u_line, format_unit_identity(unit, group["unit_type"]),
+                          individual=True, default_visible=True)
+        label = f"Group mean ± SEM ({sample_text})" if np.any(count > 1) else f"Group mean ({sample_text})"
+    else:
+        label = "Recording"
     ax.plot(time, mean, "o-", color="black", markersize=3, label=label)
     if sem is not None:
         ax.fill_between(time, mean-sem, mean+sem, color="black", alpha=.15)
@@ -518,16 +1682,24 @@ def power_series_figure(result, choice):
         record = result["records"][choice["index"]]
         data = record["signals"][choice["signal"]]["power_series"]
         mean, sem = data["power"], None
+        mean_label = "Recording"
     else:
-        data = result["groups"][choice["index"]]["power_series"]
+        group = result["groups"][choice["index"]]
+        data = group["power_series"]
         mean, sem = data["mean"], data["sem"]
+        n_u, n_m = series_sample_counts(data["units"], lambda u: u["values"])
+        sample_text = format_sample_size(n_u, group["unit_type"], n_m)
+        has_sem = sem is not None and np.isfinite(sem).any()
+        mean_label = f"Group mean ± SEM ({sample_text})" if has_sem else f"Group mean ({sample_text})"
     fig = Figure(figsize=(11, 7), constrained_layout=True)
     ax = fig.subplots()
     if not individual:
         for unit in data["units"]:
             unit_line, = ax.plot(data["time_s"], unit["values"], color=".7", linewidth=.8, alpha=.6)
             unit_line.get_path().should_simplify = False
-    line, = ax.plot(data["time_s"], mean, color="black", label="Recording" if individual else "Group mean")
+            tag_unit_line(unit_line, format_unit_identity(unit, group["unit_type"]),
+                          individual=True, default_visible=True)
+    line, = ax.plot(data["time_s"], mean, color="black", label=mean_label)
     line.get_path().should_simplify = False
     if sem is not None:
         ax.fill_between(data["time_s"], mean-sem, mean+sem, color="black", alpha=.15)
@@ -574,16 +1746,34 @@ def individual_power_figure(result, choice):
 def psd_figure(data, signal, title, group=False):
     fig = Figure(figsize=(8, 5), constrained_layout=True)
     ax = fig.subplots()
+    u_type = data.get("unit_type", "cell" if signal == "vm" else "trial")
     for period, color in (("pre", "black"), ("post", "red")):
         values = data[period+"_psd"]
-        ax.plot(data["frequency_hz"], values, color=color, label=period.upper()+" mean" if group else period.upper())
+        if group:
+            n_arr = np.asarray(data.get(period+"_psd_n", []), dtype=int)
+            m_arr = np.asarray(data.get(period+"_psd_mice", []), dtype=int)
+            n_u = int(np.max(n_arr)) if len(n_arr) else 0
+            n_m = int(np.max(m_arr)) if len(m_arr) else 0
+            sample_text = format_sample_size(n_u, u_type, n_m)
+            lbl = f"{period.upper()} mean ± SEM ({sample_text})" if n_u > 1 else f"{period.upper()} mean ({sample_text})"
+        else:
+            lbl = period.upper()
+        ax.plot(data["frequency_hz"], values, color=color, zorder=3, label=lbl)
         sem = data.get(period+"_psd_sem") if group else None
         if sem is not None and np.isfinite(sem).any():
-            ax.fill_between(data["frequency_hz"], values-sem, values+sem, color=color, alpha=.18)
+            ax.fill_between(data["frequency_hz"], values-sem, values+sem, color=color, alpha=.18, zorder=2)
         if not group and not np.isfinite(values).any():
             ax.text(.02, .02 if period == "pre" else .08,
                 period.upper()+": "+(data.get(period+"_spectral_reason") or "Unavailable"),
                 transform=ax.transAxes, fontsize="small")
+    if group:
+        for period, color in (("pre", "0.45"), ("post", "#d95f5f")):
+            for unit in data.get("units", ()):
+                u_psd = np.asarray(unit.get(period+"_psd", []), dtype=float)
+                if u_psd.size and np.isfinite(u_psd).any():
+                    u_line, = ax.plot(data["frequency_hz"], u_psd, color=color, linewidth=.75, alpha=.35, zorder=1.5)
+                    tag_unit_line(u_line, format_unit_identity(unit, u_type, extra=f"Period: {period.upper()} PSD"),
+                                  individual=True, default_visible=False)
     units = "mV²/Hz" if signal == "vm" else "µV²/Hz"
     ax.axhline(0, color=".5", linestyle=":")
     ax.set(xlabel="Frequency (Hz)", ylabel=f"PSD ({units})",
@@ -611,7 +1801,10 @@ def moving_series(result, choice):
         mean = data[field]
         sem = None
         count = np.isfinite(mean).astype(int)
-        label = trial_fields(record["metadata"])["trial_label"]
+        label = f"Recording #{choice['index'] + 1} ({record['metadata']['treatment']} {record['metadata']['dose_mg_kg']} mg/kg)"
+        u_type = "trial" if signal == "lfp" else "cell"
+        sample_text = "n = 1 recording"
+        hover_label = format_unit_identity(record["metadata"], u_type)
     else:
         group = result["groups"][choice["index"]]
         if group["signal"] != signal:
@@ -620,8 +1813,13 @@ def moving_series(result, choice):
         summary = data["metrics"][field]
         mean, sem, count = summary["mean"], summary["sem"], summary["contributing_units"]
         label = group_title(group)
-    return dict(individual=individual, signal=signal, metric=metric, data=data,
-                time=data["time_s"], mean=mean, sem=sem, count=count, label=label)
+        u_type = group["unit_type"]
+        n_u, n_m = series_sample_counts(data["units"], lambda u: u["metrics"][field]["values"])
+        sample_text = format_sample_size(n_u, u_type, n_m)
+        hover_label = None
+    return dict(individual=individual, signal=signal, metric=metric, field=field, data=data,
+                time=data["time_s"], mean=mean, sem=sem, count=count, label=label,
+                unit_type=u_type, sample_text=sample_text, hover_label=hover_label)
 
 
 def moving_ylabel(series):
@@ -637,9 +1835,15 @@ def moving_figure(result, choice):
     ax = fig.subplots()
     if not series["individual"]:
         for unit in series["data"]["units"]:
-            ax.plot(series["time"], unit["metrics"][series["metric"]+"_delta"]["values"],
-                    color=".7", linewidth=.8, alpha=.6)
-    ax.plot(series["time"], series["mean"], color="black", label="Recording" if series["individual"] else "Group mean")
+            u_line, = ax.plot(series["time"], unit["metrics"][series["metric"]+"_delta"]["values"],
+                              color=".7", linewidth=.8, alpha=.6)
+            tag_unit_line(u_line, format_unit_identity(unit, series["unit_type"]),
+                          individual=True, default_visible=True)
+        has_sem = series["sem"] is not None and np.isfinite(series["sem"]).any()
+        mean_lbl = f"Group mean ± SEM ({series['sample_text']})" if has_sem else f"Group mean ({series['sample_text']})"
+    else:
+        mean_lbl = "Recording"
+    ax.plot(series["time"], series["mean"], color="black", label=mean_lbl)
     if series["sem"] is not None:
         ax.fill_between(series["time"], series["mean"]-series["sem"],
                         series["mean"]+series["sem"], color="black", alpha=.15)
@@ -655,25 +1859,494 @@ def moving_figure(result, choice):
     return fig
 
 
-def moving_compare_figure(result, first, second):
+def moving_compare_figure(result, first, second, length_mode=None):
     left, right = moving_series(result, first), moving_series(result, second)
     if (left["signal"], left["metric"]) != (right["signal"], right["metric"]):
         raise ValueError("Comparison curves must have the same signal and metric")
-    if first == second:
+    if _same_compare_curve(first, second):
         raise ValueError("Choose two different moving curves")
+    left, mask_a, right, mask_b, stats, mode, cutoff_end_s = _prepare_compare_series_and_stats(
+        result, first, left, second, right, "moving", length_mode=length_mode
+    )
     fig = Figure(figsize=(11, 7), constrained_layout=True)
     ax = fig.subplots()
     for series, color in ((left, "#1766a1"), (right, "#c45b20")):
-        ax.plot(series["time"], series["mean"], color=color, linewidth=1.6,
-                label=series["label"] + (" (group)" if not series["individual"] else " (individual)"))
+        curve_line, = ax.plot(series["time"], series["mean"], color=color, linewidth=1.6, zorder=3,
+                              label=f"{series['label']} ({series['sample_text']})")
+        if series["individual"] and series.get("hover_label"):
+            tag_unit_line(curve_line, series["hover_label"], individual=False, default_visible=True)
         if series["sem"] is not None:
             ax.fill_between(series["time"], series["mean"]-series["sem"],
-                            series["mean"]+series["sem"], color=color, alpha=.15)
+                            series["mean"]+series["sem"], color=color, alpha=.15, zorder=2)
+    for series, mask, color in ((left, mask_a, "#1766a1"), (right, mask_b, "#c45b20")):
+        if not series["individual"]:
+            for unit in series["data"].get("units", ()):
+                u_vals = np.asarray(unit["metrics"][series["field"]]["values"], dtype=float)[mask]
+                if u_vals.size and np.isfinite(u_vals).any():
+                    u_line, = ax.plot(series["time"], u_vals, color=color, linewidth=.75, alpha=.32, zorder=1.5)
+                    tag_unit_line(u_line, format_unit_identity(unit, series["unit_type"], extra=series["label"]),
+                                  individual=True, default_visible=False)
     ax.axvline(0, color=".5", linestyle="--", linewidth=.7)
     ax.axhline(0, color=".5", linestyle=":", linewidth=.7)
+    length_suffix = (
+        f" (matched ≤ {cutoff_end_s:g} s)" if cutoff_end_s is not None
+        else " (matched: no post-onset data)"
+    ) if mode == "shortest" else ""
     ax.set(xlabel="Seconds from first measured infusion onset", ylabel=moving_ylabel(left),
-           title=f"Moving {left['metric'].replace('_', ' ')} comparison")
+           title=f"Moving {left['metric'].replace('_', ' ')} comparison{length_suffix} | {_format_nonparametric_stat_text(stats)}")
     ax.legend(fontsize="small")
+    return fig
+
+
+def paired_metric_compare_figure(result, first, second):
+    group_a = result["groups"][first["index"]]
+    group_b = result["groups"][second["index"]]
+    if first["index"] == second["index"]:
+        raise ValueError("Choose two different groups to compare")
+    metric = "comparison_power" if first["kind"] == "power" else first["kind"]
+    other_metric = "comparison_power" if second["kind"] == "power" else second["kind"]
+    if metric != other_metric or group_a["signal"] != group_b["signal"]:
+        raise ValueError("Compared groups must have the same signal and metric")
+    unit = "mV" if group_a["signal"] == "vm" else "µV"
+    if metric == "comparison_power":
+        unit += "²"
+    def _extract(group):
+        rows = []
+        for item in group.get("units", ()):
+            pair = np.asarray(item.get(metric + "_pair", [np.nan, np.nan]), float)
+            if len(pair) == 2 and np.isfinite(pair).all():
+                rows.append((tuple(item["unit"]), item, float(pair[0]), float(pair[1]), float(pair[1] - pair[0])))
+        return rows
+    rows_a, rows_b = _extract(group_a), _extract(group_b)
+    pre_stats = nonparametric_two_group_stats(
+        [r[2] for r in rows_a], [r[0] for r in rows_a],
+        [r[2] for r in rows_b], [r[0] for r in rows_b], unit_type=group_a["unit_type"],
+    )
+    post_stats = nonparametric_two_group_stats(
+        [r[3] for r in rows_a], [r[0] for r in rows_a],
+        [r[3] for r in rows_b], [r[0] for r in rows_b], unit_type=group_a["unit_type"],
+    )
+    delta_stats = nonparametric_two_group_stats(
+        [r[4] for r in rows_a], [r[0] for r in rows_a],
+        [r[4] for r in rows_b], [r[0] for r in rows_b], unit_type=group_a["unit_type"],
+    )
+    fig = Figure(figsize=(11.5, 6), constrained_layout=True)
+    ax, delta_ax = fig.subplots(1, 2)
+    labels = group_a.get("period_labels", ["PRE", "POST"])
+    colors = ("#1766a1", "#c45b20")
+    x_offsets = (-0.12, 0.12)
+    for pos_idx, (group, rows, color, offset) in enumerate(((group_a, rows_a, colors[0], x_offsets[0]),
+                                                            (group_b, rows_b, colors[1], x_offsets[1]))):
+        mouse_count = len({r[1]["mouse_id"] for r in rows if r[1].get("mouse_id")})
+        sample_text = format_sample_size(len(rows), group["unit_type"], mouse_count)
+        grp_lbl = f"{group_title(group)} ({sample_text})"
+        for _, item, pre_v, post_v, d_v in rows:
+            line, = ax.plot([0 + offset, 1 + offset], [pre_v, post_v], "o-", color=color, linewidth=.75, alpha=.35, markersize=3.5)
+            extra = f"{labels[0]}: {pre_v:.4g} {unit}, {labels[1]}: {post_v:.4g} {unit} (Δ = {d_v:+.4g} {unit})"
+            tag_unit_line(line, format_unit_identity(item, group["unit_type"], extra=extra),
+                          individual=True, default_visible=True)
+        if rows:
+            pre_vals = np.asarray([r[2] for r in rows], float)
+            post_vals = np.asarray([r[3] for r in rows], float)
+            d_vals = np.asarray([r[4] for r in rows], float)
+            means = [float(np.mean(pre_vals)), float(np.mean(post_vals))]
+            sems = [float(np.std(pre_vals, ddof=1) / np.sqrt(len(rows))) if len(rows) > 1 else 0.0,
+                    float(np.std(post_vals, ddof=1) / np.sqrt(len(rows))) if len(rows) > 1 else 0.0]
+            ax.errorbar([0 + offset, 1 + offset], means, yerr=sems if len(rows) > 1 else None,
+                        fmt="o-", color=color, linewidth=2, capsize=4, label=grp_lbl, zorder=4)
+            jitter = np.linspace(-0.12, 0.12, len(rows)) if len(rows) > 1 else np.zeros(1)
+            sc = delta_ax.scatter(pos_idx + jitter, d_vals, s=34, facecolor="white", edgecolor=color, linewidth=1.2, zorder=3)
+            sc_labels = [format_unit_identity(item, group["unit_type"], extra=f"Δ: {d_v:+.4g} {unit}")
+                         for _, item, _, _, d_v in rows]
+            tag_unit_scatter(sc, sc_labels, individual=True, default_visible=True)
+            d_mean = float(np.mean(d_vals))
+            d_sem = float(np.std(d_vals, ddof=1) / np.sqrt(len(rows))) if len(rows) > 1 else 0.0
+            delta_ax.errorbar([pos_idx], [d_mean], yerr=[d_sem] if len(rows) > 1 else None,
+                              fmt="o", color=color, markersize=7, capsize=5, label=grp_lbl, zorder=4)
+        else:
+            ax.plot([], [], "o-", color=color, label=grp_lbl)
+            delta_ax.plot([], [], "o", color=color, label=grp_lbl)
+    band_label = f"{group_a.get('comparison_power_low_hz', 1):g}–{group_a.get('comparison_power_high_hz', 4):g} Hz power"
+    metric_label = dict(mean="Subthreshold Vm", comparison_power=band_label,
+                        sd="Within-window SD (ddof=0)").get(metric, metric)
+    pre_p = f"p={pre_stats['p_value']:.3g}" if np.isfinite(pre_stats["p_value"]) else pre_stats["test_status"]
+    post_p = f"p={post_stats['p_value']:.3g}" if np.isfinite(post_stats["p_value"]) else post_stats["test_status"]
+    ax.set(xticks=[0, 1], xticklabels=labels, ylabel=f"{metric_label} ({unit})",
+           title=f"PRE/POST comparison\nPRE {pre_p} | POST {post_p}")
+    ax.legend(fontsize="x-small")
+    delta_ax.axhline(0, color="0.5", linestyle="--", linewidth=.7)
+    delta_ax.set(xticks=[0, 1], xticklabels=["Group 1", "Group 2"],
+                 ylabel=f"Δ {labels[1]} − {labels[0]} ({unit})",
+                 title=f"Change comparison\n{_format_nonparametric_stat_text(delta_stats)}")
+    delta_ax.legend(fontsize="x-small")
+    fig.suptitle(f"{metric_label} | Two-group comparison")
+    return fig
+
+
+def psd_compare_figure(result, first, second):
+    group_a, group_b = result["groups"][first["index"]], result["groups"][second["index"]]
+    if first["index"] == second["index"]:
+        raise ValueError("Choose two different groups to compare")
+    if group_a["signal"] != group_b["signal"]:
+        raise ValueError("Compared PSD groups must have the same signal")
+    signal = group_a["signal"]
+    units = "mV²/Hz" if signal == "vm" else "µV²/Hz"
+    fig = Figure(figsize=(12, 5.5), constrained_layout=True)
+    ax_post, ax_delta = fig.subplots(1, 2, sharex=True)
+    freq_a = np.asarray(group_a["frequency_hz"], float)
+    freq_b = np.asarray(group_b["frequency_hz"], float)
+    def _extract_psd(group):
+        unit_ids, post_mat, delta_mat, unit_objs = [], [], [], []
+        for u in group.get("units", ()):
+            p_post = np.asarray(u.get("post_psd", []), float)
+            p_pre = np.asarray(u.get("pre_psd", []), float)
+            if p_post.size and np.isfinite(p_post).any():
+                unit_ids.append(tuple(u["unit"]))
+                post_mat.append(p_post)
+                delta_mat.append(p_post - p_pre if p_pre.shape == p_post.shape else np.full_like(p_post, np.nan))
+                unit_objs.append(u)
+        return unit_ids, np.asarray(post_mat, float), np.asarray(delta_mat, float), unit_objs
+    ids_a, post_a, delta_a, objs_a = _extract_psd(group_a)
+    ids_b, post_b, delta_b, objs_b = _extract_psd(group_b)
+    post_stats = series_two_group_stats(freq_a, ids_a, post_a, freq_b, ids_b, post_b,
+                                        unit_type=group_a["unit_type"],
+                                        window_bounds=(float(freq_a[0]), float(freq_a[-1])))
+    delta_stats = series_two_group_stats(freq_a, ids_a, delta_a, freq_b, ids_b, delta_b,
+                                         unit_type=group_a["unit_type"],
+                                         window_bounds=(float(freq_a[0]), float(freq_a[-1])))
+    for group, freq, post_mat, delta_mat, objs, color in (
+        (group_a, freq_a, post_a, delta_a, objs_a, "#1766a1"),
+        (group_b, freq_b, post_b, delta_b, objs_b, "#c45b20"),
+    ):
+        for ax, mat, label_suffix in ((ax_post, post_mat, "POST PSD"), (ax_delta, delta_mat, "ΔPSD (POST−PRE)")):
+            valid_rows = [row for row in mat if np.isfinite(row).any()]
+            n_u = len(valid_rows)
+            n_m = len({u["mouse_id"] for u, row in zip(objs, mat) if np.isfinite(row).any()})
+            sample_text = format_sample_size(n_u, group["unit_type"], n_m)
+            if n_u:
+                arr = np.asarray(valid_rows, float)
+                mean = np.nanmean(arr, axis=0)
+                sem = np.nanstd(arr, axis=0, ddof=1) / np.sqrt(np.maximum(1, np.isfinite(arr).sum(axis=0))) if n_u > 1 else None
+                ax.plot(freq, mean, color=color, linewidth=1.6, zorder=3, label=f"{group_title(group)} ({sample_text})")
+                if sem is not None and np.isfinite(sem).any():
+                    ax.fill_between(freq, mean - sem, mean + sem, color=color, alpha=.18, zorder=2)
+                for u, row in zip(objs, mat):
+                    if np.isfinite(row).any():
+                        u_line, = ax.plot(freq, row, color=color, linewidth=.7, alpha=.32, zorder=1.5)
+                        tag_unit_line(u_line, format_unit_identity(u, group["unit_type"], extra=label_suffix),
+                                      individual=True, default_visible=False)
+            else:
+                ax.plot([], [], color=color, label=f"{group_title(group)} ({sample_text})")
+    ax_post.axhline(0, color=".5", linestyle=":")
+    ax_delta.axhline(0, color=".5", linestyle=":")
+    ax_post.set(xlabel="Frequency (Hz)", ylabel=f"POST PSD ({units})",
+                xlim=(min(freq_a[0], freq_b[0]), max(freq_a[-1], freq_b[-1])),
+                title=f"POST PSD comparison\n{_format_nonparametric_stat_text(post_stats)}")
+    ax_delta.set(xlabel="Frequency (Hz)", ylabel=f"ΔPSD POST − PRE ({units})",
+                 title=f"ΔPSD (POST − PRE) comparison\n{_format_nonparametric_stat_text(delta_stats)}")
+    ax_post.legend(fontsize="x-small")
+    ax_delta.legend(fontsize="x-small")
+    fig.suptitle(f"{signal.upper()} PSD two-group comparison")
+    return fig
+
+
+def power_series_compare_figure(result, first, second):
+    group_a, group_b = result["groups"][first["index"]], result["groups"][second["index"]]
+    if first["index"] == second["index"]:
+        raise ValueError("Choose two different groups to compare")
+    if group_a["signal"] != group_b["signal"]:
+        raise ValueError("Compared power series groups must have the same signal")
+    da, db = group_a["power_series"], group_b["power_series"]
+    fig = Figure(figsize=(11, 6.5), constrained_layout=True)
+    ax = fig.subplots()
+    for group, data, color in ((group_a, da, "#1766a1"), (group_b, db, "#c45b20")):
+        n_u, n_m = series_sample_counts(data["units"], lambda u: u["values"])
+        sample_text = format_sample_size(n_u, group["unit_type"], n_m)
+        ax.plot(data["time_s"], data["mean"], color=color, linewidth=1.6, zorder=3,
+                label=f"{group_title(group)} ({sample_text})")
+        sem = data.get("sem")
+        if sem is not None and np.isfinite(sem).any():
+            ax.fill_between(data["time_s"], data["mean"] - sem, data["mean"] + sem, color=color, alpha=.18, zorder=2)
+        for u in data["units"]:
+            u_vals = np.asarray(u["values"], float)
+            if u_vals.size and np.isfinite(u_vals).any():
+                u_line, = ax.plot(data["time_s"], u_vals, color=color, linewidth=.75, alpha=.32, zorder=1.5)
+                tag_unit_line(u_line, format_unit_identity(u, group["unit_type"]), individual=True, default_visible=False)
+    ids_a = [tuple(u["unit"]) for u in da["units"]]
+    mat_a = np.asarray([u["values"] for u in da["units"]], float) if da["units"] else np.zeros((0, len(da["time_s"])))
+    ids_b = [tuple(u["unit"]) for u in db["units"]]
+    mat_b = np.asarray([u["values"] for u in db["units"]], float) if db["units"] else np.zeros((0, len(db["time_s"])))
+    stats = series_two_group_stats(da["time_s"], ids_a, mat_a, db["time_s"], ids_b, mat_b,
+                                   unit_type=group_a["unit_type"])
+    ax.axvline(0, color=".5", linestyle="--", linewidth=.7)
+    ax.set(xlabel="Seconds from first measured infusion onset",
+           ylabel=f"{da['power_low_hz']:g}–{da['power_high_hz']:g} Hz power ({da['power_units']})",
+           title=f"Unsmoothed recorded-signal power comparison | {_format_nonparametric_stat_text(stats)}")
+    ax.legend(fontsize="small")
+    return fig
+
+
+def heatmap_compare_figure(result, first, second):
+    group_a, group_b = result["groups"][first["index"]], result["groups"][second["index"]]
+    if first["index"] == second["index"]:
+        raise ValueError("Choose two different groups to compare")
+    if group_a["signal"] != group_b["signal"]:
+        raise ValueError("Compared heatmaps must have the same signal")
+    signal = group_a["signal"]
+    display = heatmap_settings(result, signal)
+    units = "mV²/Hz" if signal == "vm" else "µV²/Hz"
+    hm_a = group_heatmap(result, group_a, display)
+    hm_b = group_heatmap(result, group_b, display)
+    fig = Figure(figsize=(11, 8.5), constrained_layout=True)
+    axes = fig.subplots(2, 1, sharex=True)
+    vals = []
+    for hm in (hm_a, hm_b):
+        valid = np.isfinite(hm["psd"]) & (hm["psd"] >= 0)
+        if valid.any():
+            vals.append(hm["psd"][valid])
+    if display.auto_color:
+        high = max((float(np.max(v)) for v in vals), default=1e-12)
+        low = 0.0
+    else:
+        low, high = display.color_min, display.color_max
+    norm = Normalize(vmin=low, vmax=max(high, low + 1e-12))
+    for ax, group, hm in zip(axes, (group_a, group_b), (hm_a, hm_b)):
+        sample_text = format_sample_size(len(group["units"]), group["unit_type"], group["mouse_count"])
+        psd = hm["psd"]
+        valid = np.isfinite(psd) & (psd >= 0)
+        times = hm["time_s"]
+        if len(times) and valid.any():
+            if "frequency_edges_hz" in hm:
+                time_edges = np.r_[times - hm["step_s"] / 2, times[-1] + hm["step_s"] / 2]
+                mesh = ax.pcolormesh(time_edges, hm["frequency_edges_hz"], np.ma.masked_where(~valid, psd),
+                                     shading="flat", cmap="viridis", norm=norm, rasterized=True)
+            else:
+                mesh = ax.pcolormesh(times, hm["frequency_hz"], np.ma.masked_where(~valid, psd),
+                                     shading="nearest", cmap="viridis", norm=norm, rasterized=True)
+            fig.colorbar(mesh, ax=ax, label=f"PSD ({units})")
+        else:
+            ax.text(.5, .5, "No valid PSD in displayed range", ha="center", transform=ax.transAxes)
+        ax.axvline(0, color="white", linestyle="--", linewidth=.7)
+        edges = hm.get("frequency_edges_hz", hm["frequency_hz"])
+        ax.set(ylabel="Frequency (Hz)", ylim=(edges[0], edges[-1]),
+               title=f"{group_title(group)} ({sample_text})")
+        if not display.full_range:
+            ax.set_xlim(display.start_s, display.end_s)
+    axes[-1].set_xlabel("Seconds from first measured infusion onset")
+    fig.suptitle(f"{signal.upper()} Group Heatmap Comparison")
+    return fig
+
+
+def movement_bins_compare_figure(result, first, second):
+    groups = result.get("movement_bin_groups", [])
+    group_a, group_b = groups[first["index"]], groups[second["index"]]
+    if first["index"] == second["index"]:
+        raise ValueError("Choose two different movement rate groups to compare")
+    if group_a["movement_type"] != group_b["movement_type"]:
+        raise ValueError("Compared movement interval groups must share the same movement type")
+    fig = Figure(figsize=(11, 6), constrained_layout=True)
+    ax = fig.subplots()
+    for group, color in ((group_a, "#1766a1"), (group_b, "#c45b20")):
+        n_u, _ = series_sample_counts(group["units"], lambda u: u["rate_hz"])
+        sample_text = format_sample_size(n_u, "mouse")
+        lbl = f"{group['treatment']} {group['dose_mg_kg']} mg/kg ({sample_text})"
+        for u in group["units"]:
+            u_vals = np.asarray(u["rate_hz"], float)
+            if u_vals.size and np.isfinite(u_vals).any():
+                u_line, = ax.plot(group["time_s"], u_vals, color=color, linewidth=.75, alpha=.35, zorder=1.5)
+                tag_unit_line(u_line, format_unit_identity(u["mouse_id"], "mouse", extra=lbl),
+                              individual=True, default_visible=True)
+        ax.plot(group["time_s"], group["mean"], "o-", color=color, markersize=3, linewidth=1.6, zorder=3, label=lbl)
+        sem = group.get("sem")
+        if sem is not None and np.isfinite(sem).any():
+            ax.fill_between(group["time_s"], group["mean"] - sem, group["mean"] + sem, color=color, alpha=.18, zorder=2)
+    ids_a = [u["mouse_id"] for u in group_a["units"]]
+    mat_a = np.asarray([u["rate_hz"] for u in group_a["units"]], float) if group_a["units"] else np.zeros((0, len(group_a["time_s"])))
+    ids_b = [u["mouse_id"] for u in group_b["units"]]
+    mat_b = np.asarray([u["rate_hz"] for u in group_b["units"]], float) if group_b["units"] else np.zeros((0, len(group_b["time_s"])))
+    stats = series_two_group_stats(group_a["time_s"], ids_a, mat_a, group_b["time_s"], ids_b, mat_b, unit_type="mouse")
+    ax.axvline(0, color=".5", linestyle="--", linewidth=.7)
+    ax.set(xlabel="Seconds from first measured infusion onset", ylabel="Events / valid camera second (Hz)",
+           title=f"{group_a['movement_type'].replace('_', ' ').title()} interval rate comparison | {_format_nonparametric_stat_text(stats)}")
+    ax.legend(fontsize="small")
+    return fig
+
+
+def movement_rate_compare_figure(result, first, second):
+    groups = result.get("movement_groups", [])
+    group_a, group_b = groups[first["index"]], groups[second["index"]]
+    if first["index"] == second["index"]:
+        raise ValueError("Choose two different movement rate groups to compare")
+    if group_a["signal"] != "rate" or group_b["signal"] != "rate" or group_a["movement_type"] != group_b["movement_type"]:
+        raise ValueError("Compared movement rate groups must share the same movement type")
+    def _extract(group):
+        rows = []
+        for u in group.get("units", ()):
+            early, late = float(u.get("early", np.nan)), float(u.get("late", np.nan))
+            if np.isfinite(early) or np.isfinite(late):
+                rows.append((u["mouse_id"], u, early, late))
+        return rows
+    rows_a, rows_b = _extract(group_a), _extract(group_b)
+    early_stats = nonparametric_two_group_stats([r[2] for r in rows_a], [r[0] for r in rows_a],
+                                                [r[2] for r in rows_b], [r[0] for r in rows_b], unit_type="mouse")
+    late_stats = nonparametric_two_group_stats([r[3] for r in rows_a], [r[0] for r in rows_a],
+                                               [r[3] for r in rows_b], [r[0] for r in rows_b], unit_type="mouse")
+    fig = Figure(figsize=(8.5, 6), constrained_layout=True)
+    ax = fig.subplots()
+    for group, rows, color, offset in ((group_a, rows_a, "#1766a1", -0.12),
+                                       (group_b, rows_b, "#c45b20", 0.12)):
+        n_valid = sum(1 for _, _, e_v, l_v in rows if np.isfinite(e_v) or np.isfinite(l_v))
+        sample_text = format_sample_size(n_valid, "mouse")
+        grp_lbl = f"{group['treatment']} {group['dose_mg_kg']} mg/kg ({sample_text})"
+        for m_id, u, early_v, late_v in rows:
+            line, = ax.plot([0 + offset, 1 + offset], [early_v, late_v], "o-", color=color, linewidth=.8, alpha=.4)
+            parts = []
+            if u.get("raw_cell_id"):
+                parts.append(f"Cells: {u['raw_cell_id']}")
+            if np.isfinite(early_v):
+                parts.append(f"Early (0–1 min): {early_v:.4g} Hz")
+            if np.isfinite(late_v):
+                parts.append(f"Late (last 1 min): {late_v:.4g} Hz")
+            tag_unit_line(line, format_unit_identity(u, "mouse", extra=" | ".join(parts)),
+                          individual=True, default_visible=True)
+        early_vals = np.asarray([r[2] for r in rows if np.isfinite(r[2])], float)
+        late_vals = np.asarray([r[3] for r in rows if np.isfinite(r[3])], float)
+        if len(early_vals) or len(late_vals):
+            means = [float(np.mean(early_vals)) if len(early_vals) else np.nan,
+                     float(np.mean(late_vals)) if len(late_vals) else np.nan]
+            sems = [float(np.std(early_vals, ddof=1) / np.sqrt(len(early_vals))) if len(early_vals) > 1 else 0.0,
+                    float(np.std(late_vals, ddof=1) / np.sqrt(len(late_vals))) if len(late_vals) > 1 else 0.0]
+            ax.errorbar([0 + offset, 1 + offset], means, yerr=sems,
+                        fmt="o-", color=color, linewidth=2, capsize=4, label=grp_lbl, zorder=4)
+        else:
+            ax.plot([], [], "o-", color=color, label=grp_lbl)
+    early_p = f"{early_stats['test']} p={early_stats['p_value']:.3g}" if np.isfinite(early_stats["p_value"]) else early_stats["test_status"]
+    late_p = f"{late_stats['test']} p={late_stats['p_value']:.3g}" if np.isfinite(late_stats["p_value"]) else late_stats["test_status"]
+    ax.set(xticks=[0, 1], xticklabels=[MOVEMENT_PERIOD_LABELS["early"], MOVEMENT_PERIOD_LABELS["late"]],
+           ylabel="Events / valid camera second (Hz)",
+           title=f"Early / Late rate comparison\nEarly: {early_p} | Late: {late_p}")
+    ax.legend(fontsize="x-small")
+    fig.suptitle(f"{group_a['movement_type'].replace('_', ' ').title()} | Movement event rate comparison")
+    return fig
+
+
+def movement_trace_compare_figure(result, first, second):
+    groups = result.get("movement_groups", [])
+    group_a, group_b = groups[first["index"]], groups[second["index"]]
+    if first["index"] == second["index"]:
+        raise ValueError("Choose two different movement trace groups to compare")
+    if (group_a["signal"], group_a["movement_type"]) != (group_b["signal"], group_b["movement_type"]):
+        raise ValueError("Compared movement trace groups must match signal and movement type")
+    signal = group_a["signal"]
+    ylabel = "ΔVm (mV)" if signal == "vm" else "ΔLFP (µV)"
+    fig = Figure(figsize=(12, 5.5), constrained_layout=True)
+    ax_early, ax_late = fig.subplots(1, 2, sharex=True, sharey=True)
+    def _extract_traces(group):
+        early_ids, early_mat, early_objs = [], [], []
+        late_ids, late_mat, late_objs = [], [], []
+        for u in group.get("units", ()):
+            tr_early = np.asarray(u.get("early", []), float)
+            if tr_early.size and np.isfinite(tr_early).any():
+                early_ids.append(tuple(u["unit"]))
+                early_mat.append(tr_early)
+                early_objs.append(u)
+            tr_late = np.asarray(u.get("late", []), float)
+            if tr_late.size and np.isfinite(tr_late).any():
+                late_ids.append(tuple(u["unit"]))
+                late_mat.append(tr_late)
+                late_objs.append(u)
+        n_t = len(group.get("time_s", ()))
+        return (
+            (early_ids, np.asarray(early_mat, float) if early_mat else np.zeros((0, n_t), float), early_objs),
+            (late_ids, np.asarray(late_mat, float) if late_mat else np.zeros((0, n_t), float), late_objs),
+        )
+    early_a, late_a = _extract_traces(group_a)
+    early_b, late_b = _extract_traces(group_b)
+    ta, tb = np.asarray(group_a["time_s"], float), np.asarray(group_b["time_s"], float)
+    early_stats = series_two_group_stats(ta, early_a[0], early_a[1], tb, early_b[0], early_b[1],
+                                         unit_type=group_a["unit_type"])
+    late_stats = series_two_group_stats(ta, late_a[0], late_a[1], tb, late_b[0], late_b[1],
+                                        unit_type=group_a["unit_type"])
+    for ax, period, data_a, data_b, stats in (
+        (ax_early, "early", early_a, early_b, early_stats),
+        (ax_late, "late", late_a, late_b, late_stats),
+    ):
+        p_label = MOVEMENT_PERIOD_LABELS[period]
+        p_idx = 0 if period == "early" else 1
+        for group, times, (unit_ids, mat, objs), color in (
+            (group_a, ta, data_a, "#1766a1"),
+            (group_b, tb, data_b, "#c45b20"),
+        ):
+            title_lbl = f"{group['treatment']} {group['dose_mg_kg']} mg/kg | {group['region']}"
+            if group.get("cell_type"):
+                title_lbl += f" {group['cell_type']}"
+            n_u = len(mat)
+            n_m = len({u["mouse_id"] for u in objs})
+            sample_text = format_sample_size(n_u, group["unit_type"], n_m)
+            lbl = f"{title_lbl} ({sample_text})"
+            for u, row in zip(objs, mat):
+                if np.isfinite(row).any():
+                    ev_count = u.get("event_counts", (0, 0))[p_idx]
+                    u_line, = ax.plot(times, row, color=color, linewidth=.75, alpha=.35, zorder=1.5)
+                    tag_unit_line(u_line, format_unit_identity(u, group["unit_type"],
+                                  extra=f"Period: {p_label} | Events: {ev_count}"),
+                                  individual=True, default_visible=True)
+            if n_u:
+                mean = np.nanmean(mat, axis=0)
+                sem = np.nanstd(mat, axis=0, ddof=1) / np.sqrt(np.maximum(1, np.isfinite(mat).sum(axis=0))) if n_u > 1 else None
+                ax.plot(times, mean, color=color, linewidth=1.8, zorder=3, label=lbl)
+                if sem is not None and np.isfinite(sem).any():
+                    ax.fill_between(times, mean - sem, mean + sem, color=color, alpha=.18, zorder=2)
+            else:
+                ax.plot([], [], color=color, label=lbl)
+        ax.axvline(0, color="orange", linestyle="--")
+        ax.axhline(0, color=".5", linestyle=":", linewidth=.7)
+        ax.legend(fontsize="x-small")
+        ax.set(xlabel="Seconds from movement onset", ylabel=ylabel,
+               title=f"{p_label} event-aligned trace\n{_format_nonparametric_stat_text(stats)}")
+    fig.suptitle(f"{group_a['movement_type'].replace('_', ' ').title()} | {signal.upper()} event-aligned comparison")
+    return fig
+
+
+def movement_heatmap_compare_figure(result, first, second):
+    groups = result.get("movement_groups", [])
+    group_a, group_b = groups[first["index"]], groups[second["index"]]
+    if first["index"] == second["index"]:
+        raise ValueError("Choose two different movement trace groups to compare")
+    if (group_a["signal"], group_a["movement_type"]) != (group_b["signal"], group_b["movement_type"]):
+        raise ValueError("Compared movement heatmaps must match signal and movement type")
+    val_unit = "mV" if group_a["signal"] == "vm" else "µV"
+    fig = Figure(figsize=(12, 7.5), constrained_layout=True)
+    axes = fig.subplots(2, 2, sharex=True)
+    for row_idx, group in enumerate((group_a, group_b)):
+        title_lbl = f"{group['treatment']} {group['dose_mg_kg']} mg/kg | {group['region']}"
+        if group.get("cell_type"):
+            title_lbl += f" {group['cell_type']}"
+        for col_idx, period in enumerate(MOVEMENT_PERIODS):
+            ax = axes[row_idx, col_idx]
+            p_label = MOVEMENT_PERIOD_LABELS[period]
+            matrix = np.asarray([unit.get(period, np.full_like(group["time_s"], np.nan)) for unit in group["units"]], float)
+            row_valid = np.isfinite(matrix).any(axis=1) if matrix.ndim == 2 and len(matrix) else np.zeros(0, dtype=bool)
+            n_u = int(row_valid.sum())
+            n_m = len({u["mouse_id"] for u, ok in zip(group["units"], row_valid) if ok})
+            sample_text = format_sample_size(n_u, group["unit_type"], n_m)
+            if np.isfinite(matrix).any():
+                img = ax.imshow(matrix, aspect="auto", interpolation="none", origin="lower",
+                                extent=[group["time_s"][0], group["time_s"][-1], 0, len(matrix)], cmap="coolwarm")
+                row_labels = [format_unit_identity(u, group["unit_type"], extra=f"Period: {p_label}")
+                              for u in group["units"]]
+                tag_unit_heatmap(img, row_labels, group["time_s"], matrix, value_unit=val_unit, period_label=p_label)
+            else:
+                ax.text(.5, .5, f"No units meet the {group['min_events_per_unit_period']}-event minimum",
+                        ha="center", va="center", transform=ax.transAxes)
+            ax.axvline(0, color="black", linestyle="--", label=f"{p_label} ({sample_text})")
+            ax.set(ylabel=f"{group['unit_type']}s", title=f"{title_lbl} | {p_label}")
+            if len(matrix):
+                ax.set_yticks(np.arange(len(matrix)) + .5, [f"#{i + 1}" for i in range(len(matrix))], fontsize=7.5)
+            ax.legend(loc="upper right", fontsize="x-small", framealpha=.85)
+    for ax in axes[-1]:
+        ax.set_xlabel("Seconds from movement onset")
+    fig.suptitle(f"{group_a['movement_type'].replace('_', ' ').title()} | {group_a['signal'].upper()} Early / Late heatmap comparison")
     return fig
 
 
@@ -736,19 +2409,82 @@ def method_caption(result, choice):
     if choice["kind"] == "ramp_compare":
         return ("One change per eligible cell; complete PRE/comparison pairs after ramp and mouse/cell exclusions. "
                 "Points: cells; black: mean ± SEM. Independent groups; two-sided Mann–Whitney U (unadjusted).")
+    if choice["kind"] == "recording_intervals":
+        return ("Post-infusion Vm durations and consecutive inter-cell infusion intervals within each mouse/date "
+                "grouped by Vm -> Brain region -> Cell type -> Treatment -> Dose (separating First drug infusion "
+                "— including after Saline while keeping elapsed time from Saline — vs Subsequent drug infusion; "
+                "Mean ± SEM + individual cells; exported to post_infusion_intervals.csv and post_infusion_interval_groups.csv).")
+    if choice["kind"] == "recording_intervals_compare":
+        return ("Two-group comparison of post-infusion recording intervals (Mean ± SEM + individual cells; "
+                "drug groups separated into First drug infusion vs Subsequent drug infusion). "
+                "Independent groups compared via two-sided Mann–Whitney U (unadjusted).")
+    if choice["kind"] == "paired_metric_compare":
+        return ("Two-group comparison of paired PRE/POST unit metrics and Δ(POST − PRE) change (Mean ± SEM + individual units). "
+                "Non-parametric two-sided Mann–Whitney U (independent) or Wilcoxon signed-rank (paired).")
+    if choice["kind"] == "psd_compare":
+        return (f"Two-group comparison of POST PSD and ΔPSD (POST − PRE) (Hann {p.spectral_window_s:g} s, "
+                f"step {p.spectral_step_s:g} s). Non-parametric two-sided Mann–Whitney U / Wilcoxon across band and frequency bins.")
+    if choice["kind"] == "power_series_compare":
+        return (f"Two-group comparison of unsmoothed {p.bin_power_low_hz:g}–{p.bin_power_high_hz:g} Hz band power "
+                "(Mean ± SEM). Non-parametric two-sided Mann–Whitney U / Wilcoxon on post-onset values and time bins.")
+    if choice["kind"] == "heatmap_compare":
+        return (f"Side-by-side group spectrograms (Hann {p.spectral_window_s:g} s, step {p.spectral_step_s:g} s; "
+                "shared PSD color scale).")
+    if choice["kind"] == "movement_bins_compare":
+        return (f"Two-group comparison of {p.movement_interval_s:g}-s movement event rates (first infusion per treatment/mouse, allowing switched treatments; mouse Mean ± SEM). "
+                "Non-parametric two-sided Mann–Whitney U (independent) or Wilcoxon signed-rank (shared mice) on post-onset rates and bins.")
+    if choice["kind"] == "movement_rate_compare":
+        return ("Two-group comparison of Early (0–1 min) and Late (last 1 min) movement event rates (mouse Mean ± SEM + individual mice). "
+                "Non-parametric two-sided Mann–Whitney U (independent) or Wilcoxon signed-rank (shared mice).")
+    if choice["kind"] == "movement_trace_compare":
+        return ("Two-group comparison of Early (0–1 min) and Late (last 1 min) movement-aligned traces (Mean ± SEM + individual units). "
+                "Non-parametric two-sided Mann–Whitney U / Wilcoxon across time window and points.")
+    if choice["kind"] == "movement_heatmap_compare":
+        return "Side-by-side Early (0–1 min) and Late (last 1 min) movement-aligned individual-unit heatmaps."
+    if choice["kind"] == "bins_compare":
+        mode_note = (f"each curve subtracts its recording PRE baseline ({p.pre_start_s:g}…{p.pre_end_s:g} s from first onset)"
+                     if result.get("display_settings", {}).get("interval_mode", "absolute") == "delta"
+                     else "absolute interval values")
+        length_mode = choice.get("length_mode") or choice.get("first", {}).get("length_mode") or "full"
+        if length_mode == "shortest":
+            left, right = bin_series(result, choice["first"]), bin_series(result, choice["second"])
+            _, cutoff_end_s = _shortest_recording_cutoff(result, choice["first"], left, choice["second"], right, "bins")
+            span_note = (f"truncated post-onset to shortest recording across both groups (≤ {cutoff_end_s:g} s; full PRE retained); "
+                         f"stats on post-onset [0, {cutoff_end_s:g} s] bins."
+                         if cutoff_end_s is not None
+                         else "no shared post-onset data across both groups; full PRE retained.")
+            return (f"Nonoverlapping {p.interval_s:g}-s half-open intervals; coverage ≥ {p.min_coverage:.0%}; {mode_note}; "
+                    f"{span_note} Vm group curves weight eligible cells equally; two-sided Mann–Whitney U / Wilcoxon.")
+        return (f"Nonoverlapping {p.interval_s:g}-s half-open intervals; coverage ≥ {p.min_coverage:.0%}; {mode_note}. "
+                "Vm group curves weight eligible cells equally; two-sided Mann–Whitney U / Wilcoxon on post-onset and per-bin values.")
     if choice["kind"] == "moving_compare":
+        length_mode = choice.get("length_mode") or choice.get("first", {}).get("length_mode") or "full"
+        if length_mode == "shortest":
+            left, right = moving_series(result, choice["first"]), moving_series(result, choice["second"])
+            _, cutoff_end_s = _shortest_recording_cutoff(result, choice["first"], left, choice["second"], right, "moving")
+            span_note = (f"truncated post-onset to shortest recording across both groups (≤ {cutoff_end_s:g} s; full PRE retained); "
+                         f"stats on post-onset [0, {cutoff_end_s:g} s] windows."
+                         if cutoff_end_s is not None
+                         else "no shared post-onset data across both groups; full PRE retained.")
+            return (f"Centered {p.moving_window_s:g}-s moving windows every {p.moving_step_s:g} s; "
+                    f"coverage ≥ {p.min_coverage:.0%}; each curve subtracts its recording PRE baseline "
+                    f"({p.pre_start_s:g}…{p.pre_end_s:g} s from first onset); {span_note} "
+                    "Group LFP curves use the first trial per mouse/condition; Vm curves weight cells equally; "
+                    "two-sided Mann–Whitney U / Wilcoxon.")
         return (f"Centered {p.moving_window_s:g}-s moving windows every {p.moving_step_s:g} s; "
                 f"coverage ≥ {p.min_coverage:.0%}; each curve subtracts its recording PRE baseline "
                 f"({p.pre_start_s:g}…{p.pre_end_s:g} s from first onset). "
-                "Group LFP curves use the first trial per mouse/condition; Vm curves weight cells equally.")
+                "Group LFP curves use the first trial per mouse/condition; Vm curves weight cells equally; "
+                "two-sided Mann–Whitney U / Wilcoxon on post-onset and per-bin values.")
     if choice["kind"] in {"movement_bins", "movement_individual_bins"}:
         return (f"Nonoverlapping {p.movement_interval_s:g}-s intervals; half-open bounds; "
                 f"coverage >= {p.min_coverage:.0%}; count / valid camera exposure. "
-                "No minimum event count per interval. Pool counts/exposure within mouse, then weight mice equally.")
+                "No minimum event count per interval. First infusion per mouse/treatment (allowing first switched treatment); weight mice equally.")
     if choice["kind"].startswith("movement_"):
         m = MovementParameters(**result.get("movement_parameters", {}))
         minimum = result.get("movement_group_parameters", {}).get("min_events_per_unit_period", 5)
         return (f"Reviewed onsets; threshold {m.threshold_z:g} z, quiet baseline {m.baseline_s:g} s; "
+                f"Early (0–1 min) vs Late (last 1 min); Vm/LFP baseline {m.epoch_baseline_start_s:g}…{m.epoch_baseline_end_s:g} s; "
                 f"group minimum {minimum} events per unit/period; " +
                 ("individual recording preview" if choice_level(choice) == "individual" else
                  "LFP epochs from the first trial per mouse/condition; Vm epochs within cells; event rates within mice"))
@@ -826,20 +2562,51 @@ def method_caption(result, choice):
 
 def make_figure(result, choice, trace_data=None):
     fig = _make_figure(result, choice, trace_data)
-    fig._preview_title = choice.get("title", "Ramp change comparison" if choice["kind"] == "ramp_compare" else "Moving summaries comparison")
+    default_titles = {
+        "ramp_compare": "Ramp change comparison",
+        "bins_compare": "Interval summaries comparison",
+        "moving_compare": "Moving summaries comparison",
+        "paired_metric_compare": "Paired metric comparison",
+        "psd_compare": "PSD comparison",
+        "power_series_compare": "Power time-course comparison",
+        "heatmap_compare": "Heatmap comparison",
+        "recording_intervals_compare": "Recording intervals comparison",
+        "movement_bins_compare": "Movement interval rate comparison",
+        "movement_rate_compare": "Movement event rate comparison",
+        "movement_trace_compare": "Movement trace comparison",
+        "movement_heatmap_compare": "Movement heatmap comparison",
+    }
+    fig._preview_title = choice.get("title", default_titles.get(choice["kind"], "Moving summaries comparison"))
     original = fig._suptitle.get_text() if fig._suptitle else ""
     fig.suptitle((original + "\n" if original else "") + method_caption(result, choice), fontsize=11)
     signal = choice.get("signal", "")
+    metric_name = choice.get("metric", "")
+    if not signal and isinstance(choice.get("first"), dict):
+        first = choice["first"]
+        signal = first.get("signal", "")
+        if not metric_name:
+            metric_name = first.get("metric", "") or ("comparison_power" if first.get("kind") == "power" else "")
+        if not signal and "index" in first:
+            collection = result.get("movement_groups", []) if first["kind"].startswith("movement_") else result.get("groups", [])
+            if choice_level(first) != "individual" and first["index"] is not None and first["index"] < len(collection):
+                signal = collection[first["index"]].get("signal", "")
     if not signal and "index" in choice:
         collection = result.get("movement_groups", []) if choice["kind"].startswith("movement_") else result.get("groups", [])
-        if choice_level(choice) != "individual" and choice["index"] < len(collection):
+        if choice_level(choice) != "individual" and choice["index"] is not None and choice["index"] < len(collection):
             signal = collection[choice["index"]]["signal"]
-    family = "|".join(str(x) for x in (choice["kind"], signal, choice.get("metric", ""), choice.get("view", "")))
+    length_mode = choice.get("length_mode") or (
+        choice["first"].get("length_mode") if isinstance(choice.get("first"), dict) else ""
+    ) or ""
+    family_parts = [choice["kind"], signal, metric_name, choice.get("view", "")]
+    if length_mode == "shortest":
+        family_parts.append("shortest")
+    family = "|".join(str(x) for x in family_parts)
     if signal == "lfp":
-        if choice["kind"] in {"power", "psd", "individual_psd", "power_series", "individual_power_series", "heatmap", "individual"} or choice.get("metric") in {"power", "comparison_power"}:
+        if choice["kind"] in {"power", "psd", "individual_psd", "power_series", "individual_power_series",
+                              "heatmap", "individual", "psd_compare", "power_series_compare", "heatmap_compare"} or metric_name in {"power", "comparison_power"}:
             for ax in fig.axes:
                 colorbar = getattr(ax, "_colorbar", None)
-                if choice["kind"] in {"heatmap", "individual"} and colorbar is None:
+                if choice["kind"] in {"heatmap", "individual", "heatmap_compare"} and colorbar is None:
                     continue
                 formatter = ScalarFormatter(useOffset=False, useMathText=False)
                 formatter.set_powerlimits((0, 0))
@@ -864,19 +2631,50 @@ def _make_figure(result, choice, trace_data=None):
         info = group["linked_timepoints"][choice["metric"]]
         fig = Figure(figsize=(8, 5), constrained_layout=True)
         ax = fig.subplots()
-        for row in info["values"]:
-            ax.plot(range(3), row, "o-", color=".7", linewidth=.8)
-        ax.errorbar(range(3), info["mean"], yerr=np.where(np.isfinite(info["sem"]), info["sem"], 0),
-                    fmt="ko-", capsize=4)
         units = ("mV" if group["signal"] == "vm" else "µV")
         if choice["metric"] == "comparison_power":
             units += "²"
-        ax.set(xticks=range(3), xticklabels=["PRE", "Immediate POST", "Later follow-up"],
+        time_labels = ["PRE", "Immediate POST", "Later follow-up"]
+        for unit_id, row in zip(info.get("units", ()), info["values"]):
+            u_line, = ax.plot(range(3), row, "o-", color=".7", linewidth=.8)
+            extra = ", ".join(f"{lbl}: {val:.4g} {units}" for lbl, val in zip(time_labels, row) if np.isfinite(val))
+            tag_unit_line(u_line, format_unit_identity(unit_id, group["unit_type"], extra=extra),
+                          individual=True, default_visible=True)
+        n_u = int(info["pre_followup"]["n"])
+        m_counts = np.asarray(info.get("mouse_count", []), dtype=int)
+        n_m = int(np.max(m_counts)) if len(m_counts) else len({u[0] for u in info.get("units", ()) if u})
+        sample_text = format_sample_size(n_u, group["unit_type"], n_m)
+        ax.errorbar(range(3), info["mean"], yerr=np.where(np.isfinite(info["sem"]), info["sem"], 0),
+                    fmt="ko-", capsize=4, label=f"Group mean ± SEM ({sample_text})")
+        ax.set(xticks=range(3), xticklabels=time_labels,
                ylabel=f"{choice['metric'].replace('_', ' ').title()} ({units})", title=choice["title"])
+        ax.legend(fontsize="small")
         fig.suptitle(f"{choice['title']}\nPaired N={info['pre_followup']['n']} {group['unit_type']}s for PRE vs follow-up")
         return fig
     if choice["kind"] == "moving_compare":
-        return moving_compare_figure(result, choice["first"], choice["second"])
+        return moving_compare_figure(result, choice["first"], choice["second"], length_mode=choice.get("length_mode"))
+    if choice["kind"] == "bins_compare":
+        return bin_compare_figure(result, choice["first"], choice["second"], length_mode=choice.get("length_mode"))
+    if choice["kind"] == "paired_metric_compare":
+        return paired_metric_compare_figure(result, choice["first"], choice["second"])
+    if choice["kind"] == "psd_compare":
+        return psd_compare_figure(result, choice["first"], choice["second"])
+    if choice["kind"] == "power_series_compare":
+        return power_series_compare_figure(result, choice["first"], choice["second"])
+    if choice["kind"] == "heatmap_compare":
+        return heatmap_compare_figure(result, choice["first"], choice["second"])
+    if choice["kind"] == "recording_intervals":
+        return recording_intervals_figure(result, choice)
+    if choice["kind"] == "recording_intervals_compare":
+        return recording_intervals_compare_figure(result, choice["first"], choice["second"])
+    if choice["kind"] == "movement_bins_compare":
+        return movement_bins_compare_figure(result, choice["first"], choice["second"])
+    if choice["kind"] == "movement_rate_compare":
+        return movement_rate_compare_figure(result, choice["first"], choice["second"])
+    if choice["kind"] == "movement_trace_compare":
+        return movement_trace_compare_figure(result, choice["first"], choice["second"])
+    if choice["kind"] == "movement_heatmap_compare":
+        return movement_heatmap_compare_figure(result, choice["first"], choice["second"])
     if choice["kind"] == "ramp_compare":
         return ramp_comparison_figure(compare_ramp_groups(result["groups"][choice["index"]],
                                                        result["groups"][choice["second_index"]]))
@@ -907,7 +2705,9 @@ def _make_figure(result, choice, trace_data=None):
         return _paired_figure(group, power_metric if choice["kind"] == "power" else choice["kind"])
     if choice["kind"] == "heatmap":
         display = heatmap_settings(result, group["signal"])
-        return _heatmap(group_heatmap(result, group, display), choice["title"] + f" | {group['unit_type']}-weighted",
+        sample_text = format_sample_size(len(group["units"]), group["unit_type"], group["mouse_count"])
+        return _heatmap(group_heatmap(result, group, display),
+                        choice["title"] + f" | {group['unit_type']}-weighted ({sample_text})",
                         group["signal"], display=display)
     return psd_figure(group, group["signal"], choice["title"], group=True)
 
@@ -1105,6 +2905,8 @@ def export_tables(result):
                 **export_ramp_comparisons(result.get("ramp_comparisons", build_ramp_comparisons(result["groups"]))),
                 **export_moving_tables(result), **export_movement_tables(result), **export_bin_tables(result),
                 **export_movement_bin_tables(result), **export_power_tables(result),
+                post_infusion_intervals=recording_interval_rows(result),
+                post_infusion_interval_groups=export_recording_interval_group_tables(result),
                 **(export_resistance_tables(result["resistance"]) if "resistance" in result else {}))
 
 
@@ -1135,9 +2937,9 @@ def export_movement_tables(result):
         identity = {key: group[key] for key in ("signal", "movement_type", "treatment", "dose_mg_kg",
                                                   "region", "cell_type", "unit_type")}
         for unit in group["units"]:
-            for period in ("pre", "post") + (("followup",) if "followup" in unit else ()):
+            for period in MOVEMENT_PERIODS + (("followup",) if "followup" in unit else ()):
                 if group["signal"] == "rate":
-                    index = {"pre": 0, "post": 1}.get(period)
+                    index = {"early": 0, "late": 1}.get(period)
                     units.append(dict(identity, unit=json.dumps(unit["unit"]), mouse_id=unit["mouse_id"],
                                       trial_id=unit.get("trial_id", ""), trial_label=unit.get("trial_label", ""),
                                       period=period, event_count=unit["event_counts"][index] if index is not None else unit["followup_event_count"],
@@ -1150,15 +2952,20 @@ def export_movement_tables(result):
                         units.append(dict(identity, unit=json.dumps(unit["unit"]), mouse_id=unit["mouse_id"],
                                       trial_id=unit.get("trial_id", ""), trial_label=unit.get("trial_label", ""),
                                           period=period, time_s=time, mean=value,
-                                          event_count=unit["event_counts"][0 if period == "pre" else 1] if period != "followup" else unit["followup_event_count"],
-                                          eligible=unit["eligible"][0 if period == "pre" else 1] if period != "followup" else np.isfinite(unit["followup"]).any(),
+                                          event_count=unit["event_counts"][0 if period == "early" else 1] if period != "followup" else unit["followup_event_count"],
+                                          eligible=unit["eligible"][0 if period == "early" else 1] if period != "followup" else np.isfinite(unit["followup"]).any(),
                                           min_events_per_unit_period=group["min_events_per_unit_period"]))
         if group["signal"] == "rate":
             stats = group["statistics"]
-            groups.append(dict(identity, n=stats["n"], pre_mean=stats["mean"][0], post_mean=stats["mean"][1],
-                               pre_sem=stats["sem"][0], post_sem=stats["sem"][1],
-                               pre_included_events=group["included_event_counts"][0],
-                               post_included_events=group["included_event_counts"][1],
+            groups.append(dict(identity, n=stats["n"],
+                               early_mean=group.get("early_mean", stats["mean"][0]),
+                               late_mean=group.get("late_mean", stats["mean"][1]),
+                               early_sem=group.get("early_sem", stats["sem"][0]),
+                               late_sem=group.get("late_sem", stats["sem"][1]),
+                               early_n=group.get("early_n", stats["n"]),
+                               late_n=group.get("late_n", stats["n"]),
+                               early_included_events=group["included_event_counts"][0],
+                               late_included_events=group["included_event_counts"][1],
                                min_events_per_unit_period=group["min_events_per_unit_period"],
                                delta_mean=stats["delta_mean"], p_value=stats["p_value"],
                                test=stats["test"], test_status=stats["test_status"]))
@@ -1167,9 +2974,9 @@ def export_movement_tables(result):
                 groups.append(dict(identity, period="later_followup", n=later["n"],
                     mean=later["mean"], included_events=later["included_events"],
                     min_events_per_unit_period=group["min_events_per_unit_period"],
-                    pre_followup_p_value=later["pre_followup"]["p_value"]))
+                    early_followup_p_value=later.get("early_followup", later.get("pre_followup", {})).get("p_value", np.nan)))
         else:
-            for period in ("pre", "post") + (("followup",) if group.get("followup") else ()):
+            for period in MOVEMENT_PERIODS + (("followup",) if group.get("followup") else ()):
                 for i, time in enumerate(group["time_s"]):
                     summary = group["followup"] if period == "followup" else None
                     groups.append(dict(identity, period=period, time_s=time,
@@ -1177,7 +2984,7 @@ def export_movement_tables(result):
                                        sem=summary["sem"][i] if summary else group[period+"_sem"][i],
                                        n=summary["n"][i] if summary else group[period+"_n"][i],
                                        mouse_count=summary["mouse_count"][i] if summary else group[period+"_mice"][i],
-                                       included_events=summary["included_events"] if summary else group["included_event_counts"][0 if period == "pre" else 1],
+                                       included_events=summary["included_events"] if summary else group["included_event_counts"][0 if period == "early" else 1],
                                        min_events_per_unit_period=group["min_events_per_unit_period"]))
     return dict(movement_events=events, movement_reviews=reviews, movement_recordings=recordings,
                 movement_units=units, movement_groups=groups)
@@ -1186,7 +2993,7 @@ def export_movement_tables(result):
 def export_moving_tables(result):
     """Long-format native-window, biological-unit, and group moving results."""
     recordings, units, groups = [], [], []
-    metrics = ("mean", "firing_rate")
+    metrics = ("mean",)
     for record in result["records"]:
         meta = record["metadata"]
         identity = {key: meta.get(key) for key in ("path", "mouse_id", "recording_date", "raw_cell_id",
@@ -1200,14 +3007,14 @@ def export_moving_tables(result):
                     start_s=moving["start_s"][i], end_s=moving["end_s"][i],
                     window_s=moving["window_s"], step_s=moving["step_s"],
                     infusion_fraction=moving["infusion_fraction"][i])
-                for metric in metrics if signal == "vm" else metrics[:1]:
+                for metric in metrics:
                     recordings.append(dict(base, metric=metric, value=moving[metric][i],
                         baseline=moving["baseline_"+metric], delta=moving[metric+"_delta"][i],
                         reason=moving[metric+"_reason"][i],
                         delta_reason=moving[metric+"_delta_reason"][i],
-                        valid_duration_s=moving["vm_valid_duration_s"][i] if metric == "firing_rate" else moving["valid_duration_s"][i],
-                        coverage=moving["firing_rate_coverage"][i] if metric == "firing_rate" else moving["coverage"][i],
-                        spike_count=moving["spike_count"][i] if metric == "firing_rate" else ""))
+                        valid_duration_s=moving["valid_duration_s"][i],
+                        coverage=moving["coverage"][i],
+                        spike_count=""))
     for group in result["groups"]:
         moving = group.get("moving")
         if not moving:
@@ -1273,9 +3080,17 @@ def movement_bins_figure(result, choice):
     fig = Figure(figsize=(11, 5), constrained_layout=True)
     ax = fig.subplots()
     if not individual:
+        n_u, _ = series_sample_counts(data["units"], lambda u: u["rate_hz"])
+        sample_text = format_sample_size(n_u, "mouse")
         for unit in data["units"]:
-            ax.plot(data["time_s"], unit["rate_hz"], color=".75", linewidth=.7)
-    ax.plot(data["time_s"], mean, "o-", color="black", markersize=3)
+            u_line, = ax.plot(data["time_s"], unit["rate_hz"], color=".75", linewidth=.7)
+            tag_unit_line(u_line, format_unit_identity(unit["mouse_id"], "mouse"),
+                          individual=True, default_visible=True)
+        has_sem = sem is not None and np.isfinite(sem).any()
+        mean_lbl = f"Group mean ± SEM ({sample_text})" if has_sem else f"Group mean ({sample_text})"
+    else:
+        mean_lbl = "Recording"
+    ax.plot(data["time_s"], mean, "o-", color="black", markersize=3, label=mean_lbl)
     if sem is not None:
         ax.fill_between(data["time_s"], mean-sem, mean+sem, color="black", alpha=.15)
     if individual:
@@ -1284,6 +3099,7 @@ def movement_bins_figure(result, choice):
     ax.axvline(0, color=".5", linestyle="--", linewidth=.7)
     ax.set(xlabel="Seconds from first measured infusion onset", ylabel="Events / valid camera second (Hz)",
            title=choice["title"]+f" | {data['interval_s']:g}-second intervals")
+    ax.legend(fontsize="small")
     return fig
 
 
@@ -1383,6 +3199,10 @@ def save_group_results(result, output_root, save_figures=True, cancel=lambda: Fa
                 signal, region = group.get("signal", "rate"), group.get("region") or "behavior"
                 figure_folder = (folder / "Movement" / safe_component(group["movement_type"], "Movement type") /
                                  "Group" / safe_component(region, "Brain region"))
+            elif choice["kind"] == "recording_intervals":
+                region = (result["groups"][choice["index"]]["region"]
+                          if choice.get("index") is not None else "All_cells")
+                figure_folder = folder / "Whole_cell" / safe_component(region or "All_cells", "Brain region")
             elif choice_level(choice) == "individual":
                 signal = choice["signal"]
                 region = result["records"][choice["index"]]["metadata"][signal+"_region"]
@@ -1414,6 +3234,8 @@ def save_group_results(result, output_root, save_figures=True, cancel=lambda: Fa
         resistance = result["resistance"]
         atomic_json(folder / "resistance_parameters.json", resistance["parameters"])
         atomic_json(folder / "resistance_selection.json", resistance["selection"])
+        if "membrane_parameters" in resistance:
+            atomic_json(folder / "membrane_parameters.json", resistance["membrane_parameters"])
         if save_figures:
             figure_folder = folder / "Resistance"
             figure_folder.mkdir()

@@ -1,8 +1,17 @@
 """Versioned user-local defaults; never store recording selections or paths."""
+import atexit
+import hashlib
 import json
+import os
+from pathlib import Path
+import tempfile
+
+import numpy as np
 from dataclasses import asdict
 from PyQt5.QtCore import QSettings
+_REAL_QSETTINGS = QSettings
 from .infusion_group import GroupParameters
+from .infusion_group_membership import FirstCharacterizationCriteria
 from .infusion_group_plots import HeatmapDisplay
 from .infusion_group_ap import APRemovalParameters, recording_key
 from .infusion_pupil_cleanup import PupilCleanupParameters
@@ -10,9 +19,32 @@ from .infusion_group_movement import (MovementParameters, MovementGroupParameter
     review_signature, MOVEMENT_TYPES)
 
 
+_PYTEST_SETTINGS_DIR = None
+
+
+def _pytest_qsettings():
+    """Return an isolated per-test QSettings store so test runs never touch user settings."""
+    global _PYTEST_SETTINGS_DIR
+    if _PYTEST_SETTINGS_DIR is None:
+        _PYTEST_SETTINGS_DIR = tempfile.TemporaryDirectory(prefix="sippylab_pytest_settings_")
+        atexit.register(_PYTEST_SETTINGS_DIR.cleanup)
+    test_id = os.environ.get("PYTEST_CURRENT_TEST", "pytest").rsplit(" (", 1)[0]
+    digest = hashlib.sha256(f"{os.getpid()}::{test_id}".encode("utf-8")).hexdigest()[:16]
+    return _REAL_QSETTINGS(str(Path(_PYTEST_SETTINGS_DIR.name) / f"{digest}.ini"), _REAL_QSETTINGS.IniFormat)
+
+
 class GroupSettings:
     def __init__(self, store=None):
-        self.store = store if store is not None else QSettings("Sippylab", "InfusionGroup")
+        if isinstance(store, GroupSettings):
+            self.store = store.store
+        elif store is not None:
+            self.store = store
+        elif QSettings is not _REAL_QSETTINGS:
+            self.store = QSettings("Sippylab", "InfusionGroup")
+        elif os.environ.get("PYTEST_CURRENT_TEST"):
+            self.store = _pytest_qsettings()
+        else:
+            self.store = QSettings("Sippylab", "InfusionGroup")
 
     def load(self):
         defaults = asdict(GroupParameters())
@@ -98,7 +130,10 @@ class GroupSettings:
         self.store.remove("setup_v4")
         self.store.remove("setup_v5")
         self.store.remove("movement_parameters_v1")
+        self.store.remove("membrane_parameters_v1")
         self.store.remove("movement_group_parameters_v1")
+        self.store.remove("first_characterization_criteria_v1")
+        self.store.remove("pupil_comparison_parameters_v1")
         self.store.sync()
 
     def load_ap(self, row):
@@ -178,3 +213,69 @@ class GroupSettings:
         self.store.setValue("movement_reviews_v1/"+signature, json.dumps(reviews))
         self.store.sync()
         return reviews
+
+    def load_first_characterization(self):
+        defaults = asdict(FirstCharacterizationCriteria())
+        try:
+            saved = json.loads(self.store.value("first_characterization_criteria_v1", "{}"))
+            if isinstance(saved, dict):
+                candidate = {key: saved.get(key, value) for key, value in defaults.items()}
+                criteria = FirstCharacterizationCriteria(**candidate)
+                criteria.validate()
+                return criteria
+        except (TypeError, ValueError):
+            pass
+        return FirstCharacterizationCriteria()
+
+    def save_first_characterization(self, criteria):
+        criteria.validate()
+        self.store.setValue("first_characterization_criteria_v1", json.dumps(asdict(criteria)))
+        self.store.sync()
+
+    def load_pupil_comparison(self):
+        defaults = dict(cocaine_dose_mg_kg=None, saline_dose_mg_kg=None, interval_s=1.0, min_coverage=0.8)
+        try:
+            saved = json.loads(self.store.value("pupil_comparison_parameters_v1", "{}"))
+            if isinstance(saved, dict):
+                candidate = dict(defaults)
+                for key in ("cocaine_dose_mg_kg", "saline_dose_mg_kg"):
+                    val = saved.get(key)
+                    if val is not None:
+                        num = float(val)
+                        if not np.isfinite(num) or num < 0:
+                            raise ValueError("Invalid dose")
+                        candidate[key] = num
+                interval_s = float(saved.get("interval_s", defaults["interval_s"]))
+                min_coverage = float(saved.get("min_coverage", defaults["min_coverage"]))
+                if not np.isfinite(interval_s) or interval_s <= 0:
+                    raise ValueError("Invalid bin width")
+                if not np.isfinite(min_coverage) or not (0.01 <= min_coverage <= 1.0):
+                    raise ValueError("Invalid minimum coverage")
+                candidate["interval_s"] = interval_s
+                candidate["min_coverage"] = min_coverage
+                return candidate
+        except (TypeError, ValueError):
+            pass
+        return defaults
+
+    def save_pupil_comparison(self, values):
+        data = values if isinstance(values, dict) else asdict(values)
+        interval_s = float(data["interval_s"])
+        min_coverage = float(data["min_coverage"])
+        if not np.isfinite(interval_s) or interval_s <= 0:
+            raise ValueError("Pupil bin width must be positive")
+        if not np.isfinite(min_coverage) or not (0 < min_coverage <= 1):
+            raise ValueError("Pupil coverage must be in (0, 1]")
+        payload = dict(
+            cocaine_dose_mg_kg=(float(data["cocaine_dose_mg_kg"])
+                                if data.get("cocaine_dose_mg_kg") is not None else None),
+            saline_dose_mg_kg=(float(data["saline_dose_mg_kg"])
+                               if data.get("saline_dose_mg_kg") is not None else None),
+            interval_s=interval_s,
+            min_coverage=min_coverage,
+        )
+        for key in ("cocaine_dose_mg_kg", "saline_dose_mg_kg"):
+            if payload[key] is not None and (not np.isfinite(payload[key]) or payload[key] < 0):
+                raise ValueError("Treatment doses must be finite and nonnegative")
+        self.store.setValue("pupil_comparison_parameters_v1", json.dumps(payload))
+        self.store.sync()

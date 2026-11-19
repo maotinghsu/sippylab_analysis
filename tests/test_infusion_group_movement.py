@@ -19,7 +19,7 @@ from sippylab_analysis.infusion_group_settings import GroupSettings
 from sippylab_analysis.infusion_group_traces import lfp_preview
 from sippylab_analysis.infusion_group_movement import (
     MOVEMENT_TYPES, MovementParameters, MovementGroupParameters, analyze_movement, build_movement_groups,
-    detect_recording, review_signature)
+    detect_recording, rebaseline_movement_records, review_signature)
 
 
 def synthetic_session():
@@ -81,13 +81,71 @@ class InfusionMovementTests(unittest.TestCase):
                                     {"vm": session["wavesurfer"]["vm_mV"],
                                      "lfp": session["wavesurfer"]["lfp_uV"]}, approvals)
         whisker = movement["types"]["whisker"]["periods"]
-        self.assertEqual((whisker["pre"]["count"], whisker["post"]["count"]), (1, 1))
-        self.assertAlmostEqual(whisker["pre"]["rate_hz"], .02, places=3)
-        self.assertEqual(whisker["pre"]["traces"]["vm"]["events"].shape, (1, 3001))
-        self.assertEqual(whisker["post"]["traces"]["lfp"]["count"], 1)
-        self.assertTrue(all(e["period"] == "infusion_or_other" for e in movement["events"]
-                            if 60 <= e["ws_time_s"] < 65))
-        self.assertEqual(movement["events"][0]["epoch_index"].get("vm"), 0)
+        self.assertEqual(set(whisker), {"early", "late"})
+        self.assertEqual((whisker["early"]["count"], whisker["late"]["count"]), (1, 1))
+        self.assertAlmostEqual(whisker["early"]["rate_hz"], 1.0 / 55.0, places=4)
+        self.assertEqual(whisker["early"]["traces"]["vm"]["events"].shape, (1, 3001))
+        self.assertEqual(whisker["late"]["traces"]["lfp"]["count"], 1)
+        self.assertTrue(all(e["period"] == "pre_infusion" for e in movement["events"]
+                            if e["ws_time_s"] < 60))
+        post_events = [e for e in movement["events"] if e["ws_time_s"] >= 65]
+        self.assertEqual(post_events[0]["epoch_index"].get("vm"), 0)
+        # Events outside the shared infusion window (-10..0 s / 0..10 s) are still included in Early/Late
+        narrow_group = GroupParameters(pre_start_s=-10, pre_end_s=0, post_start_s=0, post_end_s=10, lfp_filter_enabled=False)
+        full_movement = analyze_movement(session, row, criteria, narrow_group,
+                                         {"vm": session["wavesurfer"]["vm_mV"],
+                                          "lfp": session["wavesurfer"]["lfp_uV"]}, approvals)
+        self.assertEqual(full_movement["types"]["whisker"]["periods"]["early"]["traces"]["vm"]["count"], 1)
+        self.assertEqual(full_movement["types"]["whisker"]["periods"]["late"]["traces"]["vm"]["count"], 1)
+
+    def test_early_and_late_separation_and_adjustable_baseline(self):
+        # 245 s recording: infusion 60..65 s, post-infusion 65..245 s (3 min):
+        # early = [65, 125) s (0-1 min after infusion), late = [185, 245) s (last 1 min, 2-3 min after infusion)
+        n = 245 * 30
+        camera = np.arange(n) / 30.0
+        whisker = np.zeros(n)
+        # Pre (30 s -> ignored), Early (90 s), Mid 1-2 min (150 s -> neither early nor late), Late (210 s)
+        whisker[[900, 2700, 4500, 6300]] = 5.0
+        face = np.zeros(n)
+        metrics = pd.DataFrame(dict(
+            ws_time_s=camera, in_ws_coverage=np.ones(n, bool),
+            pupil_px=np.full(n, 10.0), eye_closed=np.zeros(n, bool),
+            acquisition_gap_before=np.zeros(n, bool), whisker_z=whisker, face_z=face,
+        ))
+        fs = 1000
+        wave_time = np.arange(245 * fs) / fs
+        # Linear ramp on Vm and LFP so different baseline windows give distinct rebased traces
+        vm = -70.0 + 0.5 * wave_time
+        lfp = 2.0 * wave_time
+        ws = dict(sampling_rate_hz=fs, vm_mV=vm, lfp_uV=lfp)
+        session = dict(
+            wavesurfer=ws, analysis_data=dict(wavesurfer=ws, video_metrics=metrics),
+            qc_exclusions=dict(intervals=[]),
+            infusions=dict(measured_WS=dict(onset_s=np.array([60.0]), offset_s=np.array([65.0]))),
+        )
+        row = source_row()
+        criteria = MovementParameters(epoch_baseline_start_s=-0.5, epoch_baseline_end_s=0.0)
+        criteria.validate()
+        # Changing epoch_baseline_* must not alter movement QC review signature
+        self.assertEqual(review_signature(row, criteria), review_signature(row, MovementParameters()))
+        approvals = {name: dict(status="approved", signature=review_signature(row, criteria)) for name in MOVEMENT_TYPES}
+        mv = analyze_movement(session, row, criteria, GroupParameters(lfp_filter_enabled=False),
+                              {"vm": vm, "lfp": lfp}, approvals)
+        periods = mv["types"]["whisker"]["periods"]
+        self.assertEqual(set(periods), {"early", "late"})
+        self.assertEqual(periods["early"]["count"], 1)
+        self.assertEqual(periods["late"]["count"], 1)
+        self.assertAlmostEqual(periods["early"]["rate_hz"], 1.0 / 60.0, places=4)
+        self.assertAlmostEqual(periods["late"]["rate_hz"], 1.0 / 60.0, places=4)
+        t_trace = mv["trace_time_s"]
+        mask_05_00 = (t_trace >= -0.5 - 1e-9) & (t_trace <= 0.0 + 1e-9)
+        self.assertAlmostEqual(float(np.mean(periods["early"]["traces"]["vm"]["mean"][mask_05_00])), 0.0, places=4)
+        # Rebaseline in-memory to [-1.0, -0.5] and verify baseline mean shifts to 0 on [-1.0, -0.5]
+        rec = dict(metadata=row, movement=mv)
+        rebaseline_movement_records([rec], -1.0, -0.5)
+        mask_10_05 = (t_trace >= -1.0 - 1e-9) & (t_trace <= -0.5 + 1e-9)
+        self.assertAlmostEqual(float(np.mean(periods["early"]["traces"]["vm"]["mean"][mask_10_05])), 0.0, places=4)
+        self.assertAlmostEqual(float(np.mean(periods["late"]["traces"]["lfp"]["mean"][mask_10_05])), 0.0, places=4)
 
     def test_revision_invalidates_approval_and_rates_use_mice(self):
         row, criteria = source_row(), MovementParameters()
@@ -95,6 +153,8 @@ class InfusionMovementTests(unittest.TestCase):
                             review_signature(dict(row, file_mtime_ns=457), criteria))
         self.assertNotEqual(review_signature(row, criteria),
                             review_signature(row, replace(criteria, threshold_z=4)))
+        self.assertEqual(review_signature(row, criteria),
+                         review_signature(row, replace(criteria, epoch_baseline_start_s=-0.3, epoch_baseline_end_s=0.0)))
         session = synthetic_session()
         approvals = {name: dict(status="approved", signature=review_signature(row, criteria)) for name in MOVEMENT_TYPES}
         movement = analyze_movement(session, row, criteria,
@@ -102,8 +162,8 @@ class InfusionMovementTests(unittest.TestCase):
         first = dict(metadata=row, movement=movement)
         second = deepcopy(first)
         second["metadata"] = source_row(session_id="R2")
-        second_pre = second["movement"]["types"]["whisker"]["periods"]["pre"]
-        second_pre.update(count=2, valid_duration_s=25., rate_hz=.08)
+        second_early = second["movement"]["types"]["whisker"]["periods"]["early"]
+        second_early.update(count=2, valid_duration_s=15., rate_hz=2./15.)
         third = deepcopy(first)
         third["metadata"] = source_row(mouse="M2")
         duplicate_cell = deepcopy(first)
@@ -111,8 +171,9 @@ class InfusionMovementTests(unittest.TestCase):
         groups = build_movement_groups([first, second, third, duplicate_cell], MovementGroupParameters(2))
         rate = next(g for g in groups if g["signal"] == "rate" and g["movement_type"] == "whisker")
         self.assertEqual(len(rate["units"]), 2)
-        self.assertAlmostEqual(rate["units"][0]["pre"], .04)
-        self.assertTrue(np.isnan(rate["units"][1]["pre"]))
+        # Early spans post-infusion (55 s in synthetic_session): (1+2)/(55+15) = 3/70
+        self.assertAlmostEqual(rate["units"][0]["early"], 3.0 / 70.0, places=3)
+        self.assertTrue(np.isnan(rate["units"][1]["early"]))
         self.assertEqual(rate["included_event_counts"], [3, 2])
         self.assertEqual(rate["statistics"]["n"], 1)
         lone = next(g for g in build_movement_groups([first], MovementGroupParameters(2))
@@ -128,20 +189,20 @@ class InfusionMovementTests(unittest.TestCase):
         first = dict(metadata=row, movement=movement)
         second = deepcopy(first)
         second["metadata"] = source_row(session_id="R2")
-        second_event = second["movement"]["types"]["whisker"]["periods"]["pre"]["traces"]["vm"]["events"]
+        second_event = second["movement"]["types"]["whisker"]["periods"]["early"]["traces"]["vm"]["events"]
         second_event += 2.
         duplicate_cell = deepcopy(first)
         duplicate_cell["metadata"] = dict(source_row(), raw_cell_id="5")
         groups = build_movement_groups([first, second, duplicate_cell], MovementGroupParameters(2))
         vm = next(g for g in groups if g["signal"] == "vm" and g["movement_type"] == "whisker")
         lfp = next(g for g in groups if g["signal"] == "lfp" and g["movement_type"] == "whisker")
-        original = first["movement"]["types"]["whisker"]["periods"]["pre"]["traces"]["vm"]["events"][0]
-        np.testing.assert_allclose(vm["units"][0]["pre"], original+1.)
+        original = first["movement"]["types"]["whisker"]["periods"]["early"]["traces"]["vm"]["events"][0]
+        np.testing.assert_allclose(vm["units"][0]["early"], original+1.)
         self.assertEqual(vm["included_event_counts"], [2, 2])
         self.assertEqual(len(lfp["units"]), 1)
         self.assertEqual(lfp["mouse_count"], 1)
         self.assertEqual(lfp["included_event_counts"], [0, 0])
-        self.assertTrue(np.isnan(lfp["pre_mean"]).all())
+        self.assertTrue(np.isnan(lfp["early_mean"]).all())
         stricter = next(g for g in build_movement_groups([first, second], MovementGroupParameters(3))
                         if g["signal"] == "vm" and g["movement_type"] == "whisker")
         self.assertEqual(stricter["included_event_counts"], [0, 0])
@@ -169,13 +230,14 @@ class InfusionMovementTests(unittest.TestCase):
             self.assertTrue(fig.axes)
             if choice["kind"] in {"movement_rate", "movement_trace", "movement_individual_rate",
                                   "movement_individual_trace"}:
-                self.assertIn("PRE=", fig.axes[0].get_title())
-                self.assertIn("POST=", fig.axes[0].get_title())
+                title = " ".join(fig.axes[0].get_title().split())
+                self.assertIn("Early (0–1 min)=", title)
+                self.assertIn("Late (last 1 min)=", title)
             fig.clear()
         with TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as temp:
             folder = save_group_results(result, temp, save_figures=False)
             with h5py.File(folder / "group_results.h5", "r") as handle:
-                self.assertEqual(handle.attrs["schema_version"], "infusion_group_v13")
+                self.assertEqual(handle.attrs["schema_version"], "infusion_group_v14")
                 self.assertIn("movement", handle["records"]["item_000000"])
             self.assertTrue((folder / "movement_events.csv").is_file())
             self.assertTrue((folder / "movement_groups.csv").is_file())

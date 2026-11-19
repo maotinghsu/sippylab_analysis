@@ -327,8 +327,9 @@ def test_figures_and_versioned_export(tmp_path):
     result = synthetic_result()
     choices = figure_choices(result)
     assert len(choices) == 43
-    assert sum(c["kind"] == "moving" for c in choices) == 5
-    assert sum(c["kind"] == "individual_moving" for c in choices) == 3
+    assert sum(c["kind"] == "moving" for c in choices) == 3
+    assert sum(c["kind"] == "individual_moving" for c in choices) == 2
+    assert sum(c["kind"] == "recording_intervals" for c in choices) == 3
     assert sum(c["kind"] == "power_series" for c in choices) == 3
     assert sum(c["kind"] == "individual_power_series" for c in choices) == 2
     for choice in choices:
@@ -341,7 +342,7 @@ def test_figures_and_versioned_export(tmp_path):
     assert (first / "complete.json").is_file()
     assert len(pd.read_csv(first / "recordings.csv")) == 2
     with h5py.File(first / "group_results.h5", "r") as handle:
-        assert handle.attrs["schema_version"] == "infusion_group_v13"
+        assert handle.attrs["schema_version"] == "infusion_group_v14"
     with pytest.raises(InterruptedError):
         save_group_results(result, tmp_path, cancel=lambda: True)
     assert not (first.parent / "run_003" / "complete.json").exists()
@@ -356,12 +357,13 @@ def test_group_gui_select_preview_and_invalidate(app, saved_dataset):
         assert window.tabs.count() == 4 and window.table.rowCount() == 1
         window.analysis_ready(synthetic_result())
         app.processEvents()
-        assert window.selectors["vm"].count() == 7
-        assert window.individual_selectors["vm"].count() == 3
+        assert window.selectors["vm"].count() == 5
+        assert window.individual_selectors["vm"].count() == 2
         assert window.selectors["power"].count() == 12
         assert window.individual_selectors["power"].count() == 8
         assert set(window.figures) == {"vm", "vm_individual", "vm_compare", "power", "power_individual",
-                                       "variability", "intervals", "intervals_individual"}
+                                       "variability", "intervals", "intervals_individual",
+                                       "intervals_compare", "recording_intervals"}
         window.table.item(0, 0).setCheckState(Qt.Unchecked)
         assert window.result is None and not window.save_button.isEnabled()
     finally:

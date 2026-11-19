@@ -11,6 +11,9 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import least_squares
 
+from .dlc_kinematics import (compute_pupil_diameter, PUPIL_CLOSE_P,
+                             PUPIL_MIN_OPEN_POINTS, PUPIL_CLOSE_MIN_FRAMES,
+                             PUPIL_AXIS_RATIO_THRESH)
 from .video_session import (RISE, FALL, VideoResult, VideoSession, _ordered,
                             baseline_z, analyze_session, interval_report, ttl_mask)
 
@@ -152,14 +155,17 @@ def align_clocks(wavesurfer, frames, piezo, do3_csv, do2_csv, parameters=None):
 
 
 def build_aligned_session(video_session, tracking, wavesurfer, do3_csv, metadata,
-                          parameters=None, tracking_metadata=None):
+                          parameters=None, tracking_metadata=None, pupil_settings=None):
     """Preserve native data and recompute baselines against measured WS DO2."""
     from .infusion_signals import recording_mode
     mode = recording_mode(dict(metadata=metadata, wavesurfer=wavesurfer))
     metadata = dict(metadata, recording_mode=mode)
     alignment = align_clocks(wavesurfer, video_session.frames, video_session.piezo,
                              do3_csv, video_session.infusions, parameters)
-    result = analyze_session(video_session, tracking, (tracking_metadata or {}).get("cleanup"))
+    merged_pupil = dict((tracking_metadata or {}).get("cleanup") or {})
+    if pupil_settings:
+        merged_pupil.update({k: v for k, v in pupil_settings.items() if v is not None})
+    result = analyze_session(video_session, tracking, merged_pupil)
     onset = float(alignment["measured_infusions"]["onset_s"][0]) if len(alignment["measured_infusions"]["onset_s"]) else None
     metrics = result.metrics.copy()
     metrics["ws_time_s"] = alignment.pop("video_ws_time_s")
@@ -194,6 +200,61 @@ def build_aligned_session(video_session, tracking, wavesurfer, do3_csv, metadata
                            gap_QC=deepcopy(video_session.report.get("piezo")
                                            or interval_report(piezo.harp_elapsed_s))),
                 infusions=dict(measured_WS=measured, original_DO2_CSV_events=video_session.infusions))
+
+
+def recompute_aligned_session_pupil(session, pupil_settings=None):
+    """Recompute pupil_px, pupil_z, eye_closed, and axis_mismatch on an aligned session."""
+    from .infusion_trimming import apply_exclusions
+    camera = session["video"]["cam0"]
+    settings = dict(pupil_close_p=PUPIL_CLOSE_P, pupil_min_open=PUPIL_MIN_OPEN_POINTS,
+                    pupil_close_min_frames=PUPIL_CLOSE_MIN_FRAMES,
+                    pupil_geometry_fix=True,
+                    pupil_axis_ratio_thresh=PUPIL_AXIS_RATIO_THRESH)
+    settings.update(camera.get("pupil_settings") or {})
+    settings.update({key: value for key, value in (pupil_settings or {}).items()
+                     if key in settings and value is not None})
+    pupil = compute_pupil_diameter(camera["tracking"],
+                                   p_thresh=float(settings["pupil_close_p"]),
+                                   min_open=int(settings["pupil_min_open"]),
+                                   min_close_frames=int(settings["pupil_close_min_frames"]),
+                                   geometry_fix=bool(settings["pupil_geometry_fix"]),
+                                   axis_ratio_thresh=float(settings["pupil_axis_ratio_thresh"]))
+    metrics = camera["metrics"].copy()
+    metrics["pupil_px"] = pupil.diameter.to_numpy()
+    metrics["pupil_v_px"] = pupil.pupil_v.to_numpy()
+    metrics["pupil_h_px"] = pupil.pupil_h.to_numpy()
+    metrics["axis_mismatch"] = pupil.axis_mismatch.to_numpy(dtype=bool)
+    metrics["eye_closed"] = pupil.eye_closed.to_numpy()
+    available = metrics.in_ws_coverage.to_numpy(dtype=bool)
+    values = np.where(available, metrics["pupil_px"].to_numpy(dtype=float), np.nan)
+    measured_onsets = session["infusions"]["measured_WS"]["onset_s"]
+    onset = float(measured_onsets[0]) if len(measured_onsets) else None
+    linked = session.get("metadata", {}).get("baseline_reference", {})
+    if linked.get("role") == "followup":
+        stat = camera["baseline_statistics"].get("pupil", {})
+        metrics["pupil_z"] = ((values - stat["mean"]) / stat["std"]
+                              if stat.get("available") else np.full(len(values), np.nan))
+    elif linked.get("role") == "reference" and onset is not None and "window_s" in linked:
+        start, end = linked["window_s"]
+        times = metrics.ws_time_s.to_numpy(dtype=float)
+        selected = values[(times >= onset + start) & (times < onset + end) & np.isfinite(values)]
+        mean = float(np.mean(selected)) if len(selected) else None
+        std = float(np.std(selected, ddof=0)) if len(selected) else None
+        reason = ("Fewer than two valid reference samples" if len(selected) < 2 else
+                  "Zero reference variability" if std == 0 else None)
+        camera["baseline_statistics"]["pupil"] = dict(
+            n=len(selected), mean=mean, std=std, ddof=0, onset_s=onset,
+            window_s=list(linked["window_s"]), available=reason is None, reason=reason)
+        metrics["pupil_z"] = ((values - mean) / std if reason is None else np.full(len(values), np.nan))
+    else:
+        metrics["pupil_z"], camera["baseline_statistics"]["pupil"] = baseline_z(
+            values, metrics.ws_time_s, onset)
+    camera["metrics"] = metrics
+    camera["pupil_settings"] = settings
+    if "qc_exclusions" in session:
+        reviewed = session["qc_exclusions"].get("review_status") == "accepted"
+        apply_exclusions(session, session["qc_exclusions"]["intervals"], reviewed=reviewed)
+    return session
 
 
 def qc_video_result(session, video_path=None):

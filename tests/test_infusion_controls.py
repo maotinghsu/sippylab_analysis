@@ -126,8 +126,7 @@ def test_sd_windows_are_independent_and_export_their_bounds():
     changed = analyze_recording(session, metadata(), p)
     for signal in ("vm", "lfp"):
         left, right = original["signals"][signal], changed["signals"][signal]
-        for metric in ("mean", "firing_rate") if signal == "vm" else ("mean",):
-            np.testing.assert_equal(left["moving"][metric+"_delta"], right["moving"][metric+"_delta"])
+        np.testing.assert_equal(left["moving"]["mean_delta"], right["moving"]["mean_delta"])
         np.testing.assert_equal(left["power_series"]["power"], right["power_series"]["power"])
         np.testing.assert_equal(left["spectrum"]["psd"], right["spectrum"]["psd"])
         assert left["windows"] == right["windows"]

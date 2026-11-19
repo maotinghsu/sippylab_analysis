@@ -49,12 +49,12 @@ data and time axes are preserved; affected behavior/piezo baselines are recomput
 from valid pre-first-infusion samples. Reopened HDF5 edits save the whole mouse
 as a new numbered v4 run without retracking or overwriting the original. V1/v2/v3
 remain readable. See the
-[compact conversation handoff](CONVERSATION_HANDOFF.md) for project context.
+[AGENTS.md](AGENTS.md) for project context.
 
 New output: `<output>/Infusion_Intermediate/<MouseID>/run_001/<MouseID>_infusion.h5`,
 with `session_summary.csv` for all sessions and `intrinsic_summary.csv` for patched
 sessions (headers only if none). Reopening this HDF5 uses saved tracking/metrics and
-does not rerun DLC. See [the workflow and complete HDF5 structure](INFUSION_WORKFLOW.md)
+does not rerun DLC. See [AGENTS.md](AGENTS.md)
 for steps, units, QC rules, limitations, and example validation.
 
 ## Infusion group analysis
@@ -117,7 +117,7 @@ infusion sweep as the baseline reference in pairing, or use **Link accepted
 follow-up** in Save / reopen for existing HDF5s. The group result shows PRE,
 immediate POST and an editable later follow-up period without counting another
 neuron or LFP trial. The previous intermediate format is separate.
-See [detailed group-analysis definitions](INFUSION_WORKFLOW.md#group-analysis-of-saved-intermediates).
+See [detailed group-analysis definitions](AGENTS.md#6-infusion-group-analysis---infusion-group).
 
 ## Videos-only workflow
 

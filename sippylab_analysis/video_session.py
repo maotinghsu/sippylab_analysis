@@ -11,7 +11,8 @@ import numpy as np
 import pandas as pd
 
 from .dlc_kinematics import (compute_pupil_diameter, PUPIL_CLOSE_P,
-                             PUPIL_MIN_OPEN_POINTS, PUPIL_CLOSE_MIN_FRAMES)
+                             PUPIL_MIN_OPEN_POINTS, PUPIL_CLOSE_MIN_FRAMES,
+                             PUPIL_AXIS_RATIO_THRESH)
 from .video_storage import atomic_json, read_json, video_identity, reserve_run, check_cancel
 
 BODY_PARTS = ("Pupil_up", "Pupil_down", "Pupil_left", "Pupil_right",
@@ -348,13 +349,21 @@ def analyze_session(session, tracking, pupil_settings=None):
     if len(tracking) != validate_count:
         raise ValueError("Tracking and timestamp rows differ.")
     settings = dict(pupil_close_p=PUPIL_CLOSE_P, pupil_min_open=PUPIL_MIN_OPEN_POINTS,
-                    pupil_close_min_frames=PUPIL_CLOSE_MIN_FRAMES)
-    settings.update({key: value for key, value in (pupil_settings or {}).items() if key in settings})
-    pupil = compute_pupil_diameter(tracking, p_thresh=settings["pupil_close_p"],
-                                   min_open=settings["pupil_min_open"],
-                                   min_close_frames=settings["pupil_close_min_frames"])
+                    pupil_close_min_frames=PUPIL_CLOSE_MIN_FRAMES,
+                    pupil_geometry_fix=True,
+                    pupil_axis_ratio_thresh=PUPIL_AXIS_RATIO_THRESH)
+    settings.update({key: value for key, value in (pupil_settings or {}).items()
+                     if key in settings and value is not None})
+    pupil = compute_pupil_diameter(tracking, p_thresh=float(settings["pupil_close_p"]),
+                                   min_open=int(settings["pupil_min_open"]),
+                                   min_close_frames=int(settings["pupil_close_min_frames"]),
+                                   geometry_fix=bool(settings["pupil_geometry_fix"]),
+                                   axis_ratio_thresh=float(settings["pupil_axis_ratio_thresh"]))
     metrics = session.frames.copy()
     metrics["pupil_px"] = pupil.diameter.to_numpy()
+    metrics["pupil_v_px"] = pupil.pupil_v.to_numpy()
+    metrics["pupil_h_px"] = pupil.pupil_h.to_numpy()
+    metrics["axis_mismatch"] = pupil.axis_mismatch.to_numpy(dtype=bool)
     metrics["eye_closed"] = pupil.eye_closed.to_numpy()
     gap_before = np.zeros(len(metrics), dtype=bool)
     for gap in session.report["camera"]["gaps"]:
@@ -378,6 +387,32 @@ def analyze_session(session, tracking, pupil_settings=None):
     piezo["piezo_z"], baseline["piezo"] = baseline_z(piezo.voltage_v, piezo.harp_elapsed_s, onset)
     piezo["infusion_on"] = ttl_mask(piezo.harp_elapsed_s.to_numpy(), session.infusions)
     return VideoResult(session, tracking, metrics, piezo, baseline, settings)
+
+
+def recompute_video_result_pupil(result, pupil_settings=None):
+    """Recompute pupil diameter, z-score, and eye_closed in-place on a VideoResult."""
+    settings = dict(pupil_close_p=PUPIL_CLOSE_P, pupil_min_open=PUPIL_MIN_OPEN_POINTS,
+                    pupil_close_min_frames=PUPIL_CLOSE_MIN_FRAMES,
+                    pupil_geometry_fix=True,
+                    pupil_axis_ratio_thresh=PUPIL_AXIS_RATIO_THRESH)
+    settings.update(result.pupil_settings or {})
+    settings.update({key: value for key, value in (pupil_settings or {}).items()
+                     if key in settings and value is not None})
+    pupil = compute_pupil_diameter(result.tracking, p_thresh=float(settings["pupil_close_p"]),
+                                   min_open=int(settings["pupil_min_open"]),
+                                   min_close_frames=int(settings["pupil_close_min_frames"]),
+                                   geometry_fix=bool(settings["pupil_geometry_fix"]),
+                                   axis_ratio_thresh=float(settings["pupil_axis_ratio_thresh"]))
+    result.metrics["pupil_px"] = pupil.diameter.to_numpy()
+    result.metrics["pupil_v_px"] = pupil.pupil_v.to_numpy()
+    result.metrics["pupil_h_px"] = pupil.pupil_h.to_numpy()
+    result.metrics["axis_mismatch"] = pupil.axis_mismatch.to_numpy(dtype=bool)
+    result.metrics["eye_closed"] = pupil.eye_closed.to_numpy()
+    onset = float(result.session.infusions[RISE].min()) if len(result.session.infusions) else None
+    result.metrics["pupil_z"], result.baseline["pupil"] = baseline_z(
+        result.metrics["pupil_px"], result.metrics.host_elapsed_s, onset)
+    result.pupil_settings = settings
+    return result
 
 
 def ttl_mask(times, infusions):
