@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+from typing import Optional
 
 import numpy as np
 
@@ -18,24 +19,76 @@ from .video_storage import check_cancel
 
 
 MOVEMENT_TYPES = ("whisker", "face")
-MOVEMENT_PERIODS = ("early", "late")
-MOVEMENT_PERIOD_LABELS = {
-    "early": "Early (0–1 min)",
-    "late": "Late (last 1 min)",
-    "followup": "Later follow-up",
-}
+MOVEMENT_PERIODS = ("pre", "early", "late")
 GROUP_TRACE_HZ = 1000.
 
 
 @dataclass(frozen=True)
 class MovementGroupParameters:
     min_events_per_unit_period: int = 5
+    early_start_min: float = 0.0
+    early_end_min: float = 1.5
+    late_start_min: float = 1.5
+    late_end_min: Optional[float] = None
+
+    @classmethod
+    def from_value(cls, value=None):
+        if isinstance(value, cls):
+            return value
+        if isinstance(value, dict):
+            defaults = asdict(cls())
+            cleaned = {}
+            for key, default in defaults.items():
+                if key not in value:
+                    continue
+                item = value[key]
+                if key == "min_events_per_unit_period":
+                    cleaned[key] = int(item) if isinstance(item, np.integer) else item
+                elif key == "late_end_min" and item is None:
+                    cleaned[key] = None
+                elif isinstance(item, np.number) and not isinstance(item, np.bool_):
+                    cleaned[key] = float(item)
+                else:
+                    cleaned[key] = item
+            return cls(**cleaned)
+        return cls()
 
     def validate(self):
-        if (isinstance(self.min_events_per_unit_period, bool)
-                or not isinstance(self.min_events_per_unit_period, int)
-                or self.min_events_per_unit_period < 1):
+        if (isinstance(self.min_events_per_unit_period, (bool, np.bool_))
+                or not isinstance(self.min_events_per_unit_period, (int, np.integer))
+                or int(self.min_events_per_unit_period) < 1):
             raise ValueError("Minimum movement events must be a positive integer")
+        for name in ("early_start_min", "early_end_min", "late_start_min"):
+            val = getattr(self, name)
+            if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, float, np.number)) or not np.isfinite(val):
+                raise ValueError("Movement stage bounds must be finite numbers")
+        if float(self.early_start_min) < 0 or float(self.early_end_min) <= float(self.early_start_min):
+            raise ValueError("Early period must satisfy 0 <= start < end (min)")
+        if float(self.late_start_min) < 0:
+            raise ValueError("Late period start must be nonnegative (min)")
+        if self.late_end_min is not None:
+            if (isinstance(self.late_end_min, (bool, np.bool_))
+                    or not isinstance(self.late_end_min, (int, float, np.number))
+                    or not np.isfinite(self.late_end_min)):
+                raise ValueError("Late period end must be finite or omitted for end of session")
+            if float(self.late_end_min) <= float(self.late_start_min):
+                raise ValueError("Late period must satisfy start < end (min)")
+
+
+def movement_period_labels(parameters=None):
+    p = MovementGroupParameters.from_value(parameters)
+    late_label = (f"Late ({float(p.late_start_min):g} min–end)"
+                  if p.late_end_min is None
+                  else f"Late ({float(p.late_start_min):g}–{float(p.late_end_min):g} min)")
+    return {
+        "pre": "PRE",
+        "early": f"Early ({float(p.early_start_min):g}–{float(p.early_end_min):g} min)",
+        "late": late_label,
+        "followup": "Later follow-up",
+    }
+
+
+MOVEMENT_PERIOD_LABELS = movement_period_labels()
 
 
 @dataclass(frozen=True)
@@ -172,17 +225,50 @@ def _recording_end_s(session):
     return end_s
 
 
-def event_periods(session, group_parameters=None):
+def _recording_timing(session):
     recording_end_s = _recording_end_s(session)
-    if session.get("metadata", {}).get("baseline_reference", {}).get("role") == "followup":
-        return dict(followup=(0.0, recording_end_s))
+    link = session.get("metadata", {}).get("baseline_reference", {})
+    if link.get("role") == "followup":
+        return dict(
+            is_followup=True,
+            first_infusion_s=-float(link.get("elapsed_from_infusion_s", 0.0)),
+            post_start_s=0.0,
+            recording_end_s=recording_end_s,
+        )
     events = session["infusions"]["measured_WS"]
-    _, stops = np.asarray(events["onset_s"], float), np.asarray(events["offset_s"], float)
+    starts = np.asarray(events["onset_s"], float)
+    stops = np.asarray(events["offset_s"], float)
+    first_infusion = float(starts[0])
     post_start = float(stops[-1])
     end_s = max(post_start, recording_end_s)
-    early = (post_start, min(end_s, post_start + 60.0))
-    late = (max(post_start, end_s - 60.0), end_s)
-    return dict(early=early, late=late)
+    return dict(
+        is_followup=False,
+        first_infusion_s=first_infusion,
+        post_start_s=post_start,
+        recording_end_s=end_s,
+    )
+
+
+def _period_bounds_from_timing(timing, movement_group_parameters=None):
+    if timing.get("is_followup"):
+        return dict(followup=(0.0, float(timing["recording_end_s"])))
+    mgp = MovementGroupParameters.from_value(movement_group_parameters)
+    mgp.validate()
+    first_infusion = float(timing["first_infusion_s"])
+    post_start = float(timing["post_start_s"])
+    end_s = max(post_start, float(timing["recording_end_s"]))
+    pre = (0.0, max(0.0, first_infusion))
+    early_lo = min(end_s, post_start + float(mgp.early_start_min) * 60.0)
+    early_hi = min(end_s, post_start + float(mgp.early_end_min) * 60.0)
+    early = (early_lo, max(early_lo, early_hi))
+    late_lo = min(end_s, post_start + float(mgp.late_start_min) * 60.0)
+    late_hi = end_s if mgp.late_end_min is None else min(end_s, post_start + float(mgp.late_end_min) * 60.0)
+    late = (late_lo, max(late_lo, late_hi))
+    return dict(pre=pre, early=early, late=late)
+
+
+def event_periods(session, group_parameters=None, movement_group_parameters=None):
+    return _period_bounds_from_timing(_recording_timing(session), movement_group_parameters)
 
 
 def _rate(times, valid, onset_times, bounds, nominal, min_coverage):
@@ -218,36 +304,35 @@ def _epoch(values, fs, when, bounds, parameters):
     return np.interp(grid, relative, segment-np.mean(segment[baseline])), ""
 
 
-def analyze_movement(session, row, parameters, group_parameters, processed, approvals,
-                     cancel=lambda: False, reference_session=None):
-    signature = review_signature(row, parameters)
+def _populate_movement_periods(movement, movement_group_parameters, min_coverage):
+    mgp = MovementGroupParameters.from_value(movement_group_parameters)
+    mgp.validate()
+    timing = movement["timing"]
+    bounds = _period_bounds_from_timing(timing, mgp)
+    first_infusion = float(timing["first_infusion_s"])
+    events = []
     for name in MOVEMENT_TYPES:
-        if approvals.get(name, {}).get("signature") != signature or approvals[name]["status"] not in {"approved", "rejected"}:
-            raise ValueError(f"Movement QC pending for {row['session_id']} / {name}")
-    detection = detect_recording(session, parameters, reference_session)
-    first_infusion = (float(detection["infusion_intervals_s"][0, 0])
-                      if len(detection["infusion_intervals_s"]) else
-                      -float(session["metadata"]["baseline_reference"]["elapsed_from_infusion_s"]))
-    times, nominal = detection["time_s"], detection["nominal_s"]
-    metrics = analysis_view(session)["video_metrics"]
-    frame_ids = np.asarray(metrics["frame_index"]) if "frame_index" in metrics else np.arange(len(times))
-    bounds = event_periods(session, group_parameters)
-    epoch_span = (min(span[0] for span in bounds.values()), max(span[1] for span in bounds.values()))
-    fs = float(session["wavesurfer"]["sampling_rate_hz"])
-    events, types = [], {}
-    for name in MOVEMENT_TYPES:
-        check_cancel(cancel)
-        if approvals[name]["status"] == "rejected":
-            types[name] = dict(review="rejected", candidate_count=len(detection["onsets"][name]), periods={})
+        info = movement["types"].get(name)
+        if not info or info.get("review") != "approved":
             continue
-        indices = detection["onsets"][name]
-        onset_times = times[indices]
-        valid = np.isfinite(detection["signals"][name])
-        periods = {period: dict(_rate(times, valid, onset_times, span, nominal, group_parameters.min_coverage), traces={})
-                   for period, span in bounds.items()}
+        cache = info["all_epochs"]
+        times = np.asarray(cache["times_s"], float)
+        valid = np.asarray(cache["valid"], bool)
+        nominal = float(cache["nominal_s"])
+        onset_times = np.asarray(cache["onset_times_s"], float)
+        frame_indices = np.asarray(cache["onset_frame_indices"], int)
+        periods = {
+            period: dict(_rate(times, valid, onset_times, span, nominal, float(min_coverage)), traces={})
+            for period, span in bounds.items()
+        }
         collected = {period: defaultdict(list) for period in bounds}
-        for index in indices:
-            when = float(times[index])
+        epochs = cache.get("epochs", {})
+        trace_lookup = {
+            signal: dict(zip(np.asarray(ep["event_indices"], int).tolist(), np.asarray(ep["traces"], float)))
+            for signal, ep in epochs.items()
+        }
+        for ev_pos in range(len(onset_times)):
+            when = float(onset_times[ev_pos])
             matching_periods = [key for key, span in bounds.items() if span[0] <= when < span[1]]
             if not matching_periods:
                 period_label = "pre_infusion" if when < first_infusion else "infusion_or_other"
@@ -255,15 +340,22 @@ def analyze_movement(session, row, parameters, group_parameters, processed, appr
                 period_label = matching_periods[0]
             else:
                 period_label = "+".join(matching_periods)
-            event = dict(type=name, frame_index=int(frame_ids[index]), ws_time_s=when,
-                         relative_to_first_infusion_s=when-first_infusion,
-                         period=period_label, signal_status={}, epoch_index={})
+            event = dict(
+                type=name,
+                frame_index=int(frame_indices[ev_pos]),
+                ws_time_s=when,
+                relative_to_first_infusion_s=when - first_infusion,
+                period=period_label,
+                signal_status={},
+                epoch_index={},
+            )
             for period in matching_periods:
-                for signal, values in processed.items():
-                    trace, reason = _epoch(values, fs, when, epoch_span, parameters)
+                for signal, ep in epochs.items():
+                    status = ep["status"][ev_pos] if ev_pos < len(ep["status"]) else ""
                     prev_status = event["signal_status"].get(signal)
-                    if prev_status != "included":
-                        event["signal_status"][signal] = reason or "included"
+                    if prev_status != "included" and status:
+                        event["signal_status"][signal] = status
+                    trace = trace_lookup[signal].get(ev_pos)
                     if trace is not None:
                         idx_key = f"{signal}_{period}" if len(matching_periods) > 1 else signal
                         event["epoch_index"][idx_key] = len(collected[period][signal])
@@ -273,10 +365,88 @@ def analyze_movement(session, row, parameters, group_parameters, processed, appr
             events.append(event)
         for period in bounds:
             for signal, traces in collected[period].items():
+                arr = np.asarray(traces, float)
                 periods[period]["traces"][signal] = dict(
-                    count=len(traces), mean=np.mean(traces, axis=0),
+                    count=len(arr),
+                    mean=np.mean(arr, axis=0),
                     # Kept per event so export can include each approved aligned epoch.
-                    events=np.asarray(traces))
+                    events=arr,
+                )
+        if isinstance(info.get("periods"), dict):
+            info["periods"].clear()
+            info["periods"].update(periods)
+        else:
+            info["periods"] = periods
+    movement["events"] = events
+    movement["period_parameters"] = asdict(mgp)
+
+
+def analyze_movement(session, row, parameters, group_parameters, processed, approvals,
+                     cancel=lambda: False, reference_session=None, movement_group_parameters=None):
+    signature = review_signature(row, parameters)
+    for name in MOVEMENT_TYPES:
+        if approvals.get(name, {}).get("signature") != signature or approvals[name]["status"] not in {"approved", "rejected"}:
+            raise ValueError(f"Movement QC pending for {row['session_id']} / {name}")
+    mgp = MovementGroupParameters.from_value(movement_group_parameters)
+    mgp.validate()
+    detection = detect_recording(session, parameters, reference_session)
+    timing = _recording_timing(session)
+    first_infusion = float(timing["first_infusion_s"])
+    times, nominal = detection["time_s"], detection["nominal_s"]
+    metrics = analysis_view(session)["video_metrics"]
+    frame_ids = np.asarray(metrics["frame_index"]) if "frame_index" in metrics else np.arange(len(times))
+    fs = float(session["wavesurfer"]["sampling_rate_hz"])
+    trace_time_s = (np.arange(-round(parameters.epoch_pre_s * GROUP_TRACE_HZ),
+                              round(parameters.epoch_post_s * GROUP_TRACE_HZ) + 1) / GROUP_TRACE_HZ)
+    if timing["is_followup"]:
+        followup_span = (0.0, float(timing["recording_end_s"]))
+    else:
+        pre_span = (0.0, max(0.0, first_infusion))
+        post_start = float(timing["post_start_s"])
+        post_span = (post_start, max(post_start, float(timing["recording_end_s"])))
+    types = {}
+    for name in MOVEMENT_TYPES:
+        check_cancel(cancel)
+        if approvals[name]["status"] == "rejected":
+            types[name] = dict(review="rejected", candidate_count=len(detection["onsets"][name]), periods={})
+            continue
+        indices = detection["onsets"][name]
+        onset_times = times[indices]
+        valid = np.isfinite(detection["signals"][name])
+        epochs_by_signal = {
+            signal: dict(event_indices=[], traces=[], status=[""] * len(indices))
+            for signal in processed
+        }
+        for ev_pos, index in enumerate(indices):
+            when = float(times[index])
+            if timing["is_followup"]:
+                epoch_bounds = followup_span if followup_span[0] <= when < followup_span[1] else None
+            elif 0.0 <= when < first_infusion:
+                epoch_bounds = pre_span
+            elif post_span[0] <= when < post_span[1]:
+                epoch_bounds = post_span
+            else:
+                epoch_bounds = None
+            if epoch_bounds is not None:
+                for signal, values in processed.items():
+                    trace, reason = _epoch(values, fs, when, epoch_bounds, parameters)
+                    epochs_by_signal[signal]["status"][ev_pos] = reason or "included"
+                    if trace is not None:
+                        epochs_by_signal[signal]["event_indices"].append(ev_pos)
+                        epochs_by_signal[signal]["traces"].append(trace)
+        for signal in list(epochs_by_signal):
+            ep = epochs_by_signal[signal]
+            ep["event_indices"] = np.asarray(ep["event_indices"], dtype=int)
+            ep["traces"] = (np.asarray(ep["traces"], dtype=float)
+                            if ep["traces"] else np.empty((0, len(trace_time_s)), float))
+        all_epochs = dict(
+            times_s=times,
+            valid=valid,
+            nominal_s=float(nominal),
+            onset_times_s=onset_times,
+            onset_frame_indices=np.asarray(frame_ids[indices], dtype=int),
+            epochs=epochs_by_signal,
+        )
         duration = group_parameters.movement_interval_s
         first = int(np.floor((times[0]-first_infusion)/duration))
         last = int(np.ceil((times[-1]+nominal/2-first_infusion)/duration))
@@ -286,12 +456,38 @@ def analyze_movement(session, row, parameters, group_parameters, processed, appr
         bins = dict(start_s=starts, end_s=starts+duration, time_s=starts+duration/2, interval_s=duration)
         for field in ("count", "valid_duration_s", "coverage", "rate_hz", "reason"):
             bins[field] = [item[field] for item in rates]
-        types[name] = dict(review="approved", candidate_count=len(indices), periods=periods, bins=bins)
-    return dict(types=types, events=events, approvals=approvals,
-                baseline_window_s=(float(parameters.epoch_baseline_start_s), float(parameters.epoch_baseline_end_s)),
-                trace_time_s=np.arange(-round(parameters.epoch_pre_s*GROUP_TRACE_HZ),
-                                       round(parameters.epoch_post_s*GROUP_TRACE_HZ)+1)/GROUP_TRACE_HZ,
-                group_trace_hz=GROUP_TRACE_HZ)
+        types[name] = dict(review="approved", candidate_count=len(indices), periods={}, bins=bins,
+                           all_epochs=all_epochs)
+    movement = dict(
+        types=types,
+        events=[],
+        approvals=approvals,
+        timing=timing,
+        min_coverage=float(group_parameters.min_coverage),
+        period_parameters=asdict(mgp),
+        baseline_window_s=(float(parameters.epoch_baseline_start_s), float(parameters.epoch_baseline_end_s)),
+        trace_time_s=trace_time_s,
+        group_trace_hz=GROUP_TRACE_HZ,
+    )
+    _populate_movement_periods(movement, mgp, group_parameters.min_coverage)
+    return movement
+
+
+def reperiod_movement_records(records, movement_group_parameters, min_coverage=None):
+    """Recalculate PRE/Early/Late rates and aligned epochs in-memory using cached event detections."""
+    mgp = MovementGroupParameters.from_value(movement_group_parameters)
+    mgp.validate()
+    for record in records:
+        movement = record.get("movement")
+        if not movement or record.get("linked_followup"):
+            continue
+        if "timing" not in movement:
+            raise ValueError("Stored movement records lack timing metadata; re-run Movement-related analysis.")
+        for info in movement.get("types", {}).values():
+            if info.get("review") == "approved" and "all_epochs" not in info:
+                raise ValueError("Stored movement records lack full event caches; re-run Movement-related analysis.")
+        cov = movement.get("min_coverage", 0.8) if min_coverage is None else float(min_coverage)
+        _populate_movement_periods(movement, mgp, cov)
 
 
 def rebaseline_movement_records(records, baseline_start_s, baseline_end_s):
@@ -321,6 +517,10 @@ def rebaseline_movement_records(records, baseline_start_s, baseline_end_s):
                         rebased = ev - np.mean(ev[:, mask], axis=1, keepdims=True)
                         tr["events"] = rebased
                         tr["mean"] = np.mean(rebased, axis=0)
+            for ep in info.get("all_epochs", {}).get("epochs", {}).values():
+                ev = np.asarray(ep.get("traces", ()), float)
+                if ev.ndim == 2 and len(ev) and ev.shape[1] == len(times):
+                    ep["traces"] = ev - np.mean(ev[:, mask], axis=1, keepdims=True)
         movement["baseline_window_s"] = (start_s, end_s)
 
 
@@ -445,11 +645,11 @@ def _period_entry(periods_dict, period):
 
 
 def build_movement_groups(records, parameters=None, group_exclusions=None):
-    """Pool events within Vm cells/LFP trials and exposure within mice across Early and Late periods."""
+    """Pool events within Vm cells/LFP trials and exposure within mice across PRE, Early, and Late periods."""
     from .infusion_group import mean_finite, paired_statistics
-    parameters = parameters or MovementGroupParameters()
+    parameters = MovementGroupParameters.from_value(parameters)
     parameters.validate()
-    minimum = parameters.min_events_per_unit_period
+    minimum = int(parameters.min_events_per_unit_period)
     exclusions = GroupExclusions.from_value(group_exclusions)
     grouped = defaultdict(list)
     lfp_members = {id(r) for r in lfp_group_records(records, exclusions)}
@@ -491,7 +691,7 @@ def build_movement_groups(records, parameters=None, group_exclusions=None):
             units[unit].append(record)
         summaries = []
         for unit, repeats in sorted(units.items()):
-            pair, counts, eligible, durations = [], [], [], []
+            values, counts, eligible, durations = [], [], [], []
             for period in MOVEMENT_PERIODS:
                 items = [_period_entry(r["movement"]["types"][name]["periods"], period) for r in repeats]
                 if signal == "rate":
@@ -506,7 +706,7 @@ def build_movement_groups(records, parameters=None, group_exclusions=None):
                     duration = np.nan
                     value = (np.mean(np.concatenate(arrays), axis=0) if count >= minimum else
                              np.full_like(repeats[0]["movement"]["trace_time_s"], np.nan))
-                pair.append(value)
+                values.append(value)
                 counts.append(count)
                 eligible.append(bool(count >= minimum and (duration > 0 if signal == "rate" else True)))
                 durations.append(duration)
@@ -522,8 +722,9 @@ def build_movement_groups(records, parameters=None, group_exclusions=None):
                 event_counts=counts,
                 eligible=eligible,
                 valid_durations_s=durations,
-                early=pair[0],
-                late=pair[1],
+                pre=values[0],
+                early=values[1],
+                late=values[2],
             )
             if signal == "lfp":
                 summary.update(trial_fields(first_meta))
@@ -531,14 +732,30 @@ def build_movement_groups(records, parameters=None, group_exclusions=None):
         group = dict(signal=signal, movement_type=name, treatment=treatment, dose_mg_kg=dose,
                      region=region, cell_type=cell_type, unit_type=unit_type(signal),
                      units=summaries, mouse_count=len({s["mouse_id"] for s in summaries}),
-                     min_events_per_unit_period=minimum)
+                     min_events_per_unit_period=minimum,
+                     period_parameters=asdict(parameters),
+                     period_labels=movement_period_labels(parameters))
         if signal == "rate":
-            group["statistics"] = paired_statistics([[u["early"], u["late"]] for u in summaries])
+            period_stats = dict(
+                pre_early=paired_statistics([[u["pre"], u["early"]] for u in summaries]),
+                pre_late=paired_statistics([[u["pre"], u["late"]] for u in summaries]),
+                early_late=paired_statistics([[u["early"], u["late"]] for u in summaries]),
+            )
+            group["period_statistics"] = period_stats
+            group["statistics"] = period_stats["early_late"]
             for unit_summary in summaries:
-                unit_summary["paired_eligible"] = bool(np.isfinite([unit_summary["early"], unit_summary["late"]]).all())
-            group["included_event_counts"] = [sum(u["event_counts"][i] for u in summaries if u["eligible"][i]) for i in (0, 1)]
+                unit_summary["paired_eligible"] = bool(
+                    np.isfinite([unit_summary[p] for p in MOVEMENT_PERIODS]).all()
+                )
+            group["included_event_counts"] = [
+                sum(u["event_counts"][i] for u in summaries if u["eligible"][i])
+                for i in range(len(MOVEMENT_PERIODS))
+            ]
             paired = [u for u in summaries if u["paired_eligible"]]
-            group["paired_event_counts"] = [sum(u["event_counts"][i] for u in paired) for i in (0, 1)]
+            group["paired_event_counts"] = [
+                sum(u["event_counts"][i] for u in paired)
+                for i in range(len(MOVEMENT_PERIODS))
+            ]
             for period in MOVEMENT_PERIODS:
                 vals = np.asarray([u[period] for u in summaries], float)
                 finite = np.isfinite(vals)
@@ -548,8 +765,10 @@ def build_movement_groups(records, parameters=None, group_exclusions=None):
                 group[period+"_n"] = n_p
         else:
             group["time_s"] = members[0]["movement"]["trace_time_s"]
-            group["included_event_counts"] = [sum(u["event_counts"][i] for u in summaries if u["eligible"][i])
-                                              for i in (0, 1)]
+            group["included_event_counts"] = [
+                sum(u["event_counts"][i] for u in summaries if u["eligible"][i])
+                for i in range(len(MOVEMENT_PERIODS))
+            ]
             for period in MOVEMENT_PERIODS:
                 matrix = np.asarray([u[period] for u in summaries])
                 count = np.isfinite(matrix).sum(axis=0)
@@ -611,10 +830,20 @@ def attach_followup_movement_groups(groups, records, minimum, group_exclusions=N
             later_counts.append(count)
         if signal == "rate":
             values = np.asarray(later_values, float)
-            triples = np.asarray([[u["early"], u["late"], u["followup"]] for u in group["units"]], float)
-            group["followup"] = dict(mean=float(mean_finite(values)), n=int(np.isfinite(values).sum()),
+            finite = np.isfinite(values)
+            n_f = int(finite.sum())
+            sem_f = float(np.std(values[finite], ddof=1) / np.sqrt(n_f)) if n_f > 1 else np.nan
+            quads = np.asarray([[u.get("pre", np.nan), u["early"], u["late"], u["followup"]]
+                                for u in group["units"]], float)
+            group["followup"] = dict(
+                mean=float(mean_finite(values)),
+                sem=sem_f,
+                n=n_f,
                 included_events=int(sum(c for c, value in zip(later_counts, values) if np.isfinite(value))),
-                early_followup=paired_statistics(triples[:, [0, 2]]))
+                pre_followup=paired_statistics(quads[:, [0, 3]]),
+                early_followup=paired_statistics(quads[:, [1, 3]]),
+                late_followup=paired_statistics(quads[:, [2, 3]]),
+            )
         else:
             matrix = np.asarray(later_values, float)
             counts = np.isfinite(matrix).sum(axis=0)

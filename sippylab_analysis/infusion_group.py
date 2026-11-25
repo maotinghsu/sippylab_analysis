@@ -18,6 +18,8 @@ from scipy.stats import wilcoxon
 
 from .infusion_group_ap import APRemovalParameters, parameters_for_row, remove_action_potentials
 from .infusion_dataset import SUPPORTED_SCHEMAS, _read_node, load_dataset, get_session, session_ramp
+from .infusion_fp import canonical_fp_region
+from .infusion_signals import mode_has_lfp, mode_has_vm
 from .infusion_group_traces import finite_runs, filter_lfp, check_source, sample_ceiling
 from .infusion_trimming import analysis_view, merged_ranges
 from .video_storage import check_cancel
@@ -153,6 +155,8 @@ def read_catalog(paths, log=lambda message: None, cancel=lambda: False):
                       for raw, cell in handle["cells"].items()]
             if "lfp_sessions" in handle:
                 owners.append((None, handle["lfp_sessions"], {}))
+            if "fp_sessions" in handle:
+                owners.append((None, handle["fp_sessions"], {}))
             for raw, sessions, cell in owners:
                 for session_id, session in sessions.items():
                     info = _read_node(session["metadata"])
@@ -162,11 +166,34 @@ def read_catalog(paths, log=lambda message: None, cancel=lambda: False):
                         date = session_id[:10]
                     source = info.get("source_recording_id") or Path(str(pairing.get("wavesurfer", "")).replace("\\", "/")).stem or session_id
                     region = cell.get("brain_regions", {})
+                    ws_mode = _read_node(session["wavesurfer/recording_mode"]) if "wavesurfer/recording_mode" in session else ""
+                    rec_mode = str(info.get("recording_mode") or ws_mode or ("lfp_only" if raw is None else "vm_lfp"))
+                    has_vm_sig = raw is not None and mode_has_vm(rec_mode)
+                    has_lfp_sig = mode_has_lfp(rec_mode)
+                    has_vid = bool(
+                        "video" in session and "cam0" in session["video"]
+                        and (_read_node(session["video/available"]) if "video/available" in session else True)
+                    )
+                    fp_ch = session["fiber_photometry/channels"] if "fiber_photometry/channels" in session else None
+                    has_fp_red = bool(fp_ch is not None and "red" in fp_ch)
+                    has_fp_green = bool(fp_ch is not None and "green" in fp_ch)
+                    fp_red_virus = str(_read_node(fp_ch["red/virus"])) if has_fp_red and "red/virus" in fp_ch else ""
+                    fp_red_region = canonical_fp_region(
+                        _read_node(fp_ch["red/brain_region"]) if has_fp_red and "red/brain_region" in fp_ch else info.get("fp_region", "")
+                    ) if has_fp_red else ""
+                    fp_green_virus = str(_read_node(fp_ch["green/virus"])) if has_fp_green and "green/virus" in fp_ch else ""
+                    fp_green_region = canonical_fp_region(
+                        _read_node(fp_ch["green/brain_region"]) if has_fp_green and "green/brain_region" in fp_ch else info.get("fp_region", "")
+                    ) if has_fp_green else ""
                     row = dict(path=path, file_size=Path(path).stat().st_size,
                         file_mtime_ns=Path(path).stat().st_mtime_ns, schema=version,
                         mouse_id=str(meta["mouse_information"]["mouse_id"]), raw_cell_id=raw,
                         session_id=session_id, recording_date=date, source_recording_id=source,
-                        recording_mode="lfp_only" if raw is None else "vm_lfp",
+                        recording_mode=rec_mode,
+                        has_vm=has_vm_sig, has_lfp=has_lfp_sig, has_video=has_vid,
+                        has_fp_red=has_fp_red, has_fp_green=has_fp_green,
+                        fp_red_virus=fp_red_virus, fp_red_region=fp_red_region,
+                        fp_green_virus=fp_green_virus, fp_green_region=fp_green_region,
                         treatment=str(info["treatment"]), dose_mg_kg=format(float(info["dose_mg_kg"]), "g"),
                         cell_type=str(cell.get("cell_type", "")),
                         vm_region=str(region.get("whole_cell") or ""),
@@ -180,12 +207,14 @@ def read_catalog(paths, log=lambda message: None, cancel=lambda: False):
                             row[name] = "RSC"
                     for period in ("pre", "post"):
                         ramp = session.get(f"ramps/{period}")
-                        row[f"ramp_{period}"] = ("not_applicable" if raw is None else "not_recorded" if ramp is None
+                        row[f"ramp_{period}"] = ("not_applicable" if not has_vm_sig else "not_recorded" if ramp is None
                             else _read_node(ramp["status"]) if "status" in ramp else "recorded")
-                    row["include_vm"] = raw is not None and not (bool(str(row["treatment"] or "").strip()) and is_explicit_none_value(row["treatment"])) and not (bool(str(row["vm_region"] or "").strip()) and is_explicit_none_value(row["vm_region"])) and not (bool(str(row["cell_type"] or "").strip()) and is_explicit_none_value(row["cell_type"]))
-                    row["include_lfp"] = not (bool(str(row["treatment"] or "").strip()) and is_explicit_none_value(row["treatment"])) and not (bool(str(row["lfp_region"] or "").strip()) and is_explicit_none_value(row["lfp_region"]))
+                    treat_none = bool(str(row["treatment"] or "").strip()) and is_explicit_none_value(row["treatment"])
+                    row["include_vm"] = has_vm_sig and not treat_none and not (bool(str(row["vm_region"] or "").strip()) and is_explicit_none_value(row["vm_region"])) and not (bool(str(row["cell_type"] or "").strip()) and is_explicit_none_value(row["cell_type"]))
+                    row["include_lfp"] = has_lfp_sig and not treat_none and not (bool(str(row["lfp_region"] or "").strip()) and is_explicit_none_value(row["lfp_region"]))
                     row["include_ramp"] = row["include_vm"] and any(row["ramp_"+p] == "recorded" for p in ("pre", "post"))
-                    row["include_movement"] = not (bool(str(row["treatment"] or "").strip()) and is_explicit_none_value(row["treatment"]))
+                    row["include_movement"] = has_vid and not treat_none
+                    row["include_fp"] = (has_fp_red or has_fp_green) and not treat_none
                     if not np.isfinite(float(row["dose_mg_kg"])) or float(row["dose_mg_kg"]) < 0:
                         raise ValueError(f"Invalid treatment dose in {path}: {session_id}")
                     row.update(trial_fields(row))
@@ -200,25 +229,29 @@ def read_catalog(paths, log=lambda message: None, cancel=lambda: False):
     for row in rows:
         row["version_conflict"] = counts[recording_key(row)] > 1
         if row["version_conflict"]:
-            row["include_vm"] = row["include_lfp"] = row["include_ramp"] = row["include_movement"] = False
+            row["include_vm"] = row["include_lfp"] = row["include_ramp"] = row["include_movement"] = row["include_fp"] = False
     return rows
 
 
 def category_selection_rows(rows, category):
     """Apply the category's signal selections without changing catalog rows."""
-    if category not in {"all", "movement", "infusion", "intrinsic"}:
+    if category not in {"all", "movement", "infusion", "intrinsic", "fp"}:
         raise ValueError("Unknown analysis category")
     effective = []
     for source in rows:
         row = dict(source, _analysis_category=category)
-        if category == "infusion":
-            row.update(include_ramp=False, include_movement=False)
-        elif category == "intrinsic":
-            row.update(include_vm=False, include_lfp=False, include_movement=False)
-        elif category == "movement":
-            row["include_ramp"] = False
-            if not row.get("include_movement"):
-                row.update(include_vm=False, include_lfp=False)
+        if category == "fp":
+            row.update(include_vm=False, include_lfp=False, include_ramp=False, include_movement=False)
+        else:
+            row["include_fp"] = False
+            if category == "infusion":
+                row.update(include_ramp=False, include_movement=False)
+            elif category == "intrinsic":
+                row.update(include_vm=False, include_lfp=False, include_movement=False)
+            elif category == "movement":
+                row["include_ramp"] = False
+                if not row.get("include_movement"):
+                    row.update(include_vm=False, include_lfp=False)
         effective.append(row)
     return effective
 
@@ -231,7 +264,7 @@ class RevisionSelectionError(ValueError):
         for (mouse, date, source), copies in conflicts.items():
             lines.append(f"Select only one saved version of {mouse} / {source} ({date}).")
             for index, row in copies:
-                signals = ", ".join(signal.upper() for signal in ("vm", "lfp", "ramp", "movement")
+                signals = ", ".join(signal.upper() for signal in ("vm", "lfp", "ramp", "movement", "fp")
                                     if row.get("include_" + signal))
                 lines.append(f"Row {index + 1}: {row['path']}\n  Recording: {row['session_id']} | Selected: {signals}")
         lines.append("In the highlighted rows, keep the copy you want to use and uncheck Vm, LFP, Ramp and Movement "
@@ -244,7 +277,7 @@ def validate_source_revisions(rows):
     """Shared acquisition-revision check, independent of analysis signal gates."""
     revisions = defaultdict(list)
     for index, row in enumerate(rows):
-        if any(row.get("include_"+signal) for signal in ("vm", "lfp", "ramp", "movement")):
+        if any(row.get("include_"+signal) for signal in ("vm", "lfp", "ramp", "movement", "fp")):
             revisions[recording_key(row)].append((index, row))
     conflicts = {key: copies for key, copies in revisions.items() if len(copies) > 1}
     if conflicts:
@@ -257,13 +290,13 @@ def validate_selection(rows):
     for source in rows:
         row = dict(source)
         if str(row.get("treatment") or "").strip() and is_explicit_none_value(row.get("treatment")):
-            row["include_vm"] = row["include_lfp"] = row["include_ramp"] = row["include_movement"] = False
+            row["include_vm"] = row["include_lfp"] = row["include_ramp"] = row["include_movement"] = row["include_fp"] = False
         if ((str(row.get("vm_region") or "").strip() and is_explicit_none_value(row.get("vm_region")))
                 or (str(row.get("cell_type") or "").strip() and is_explicit_none_value(row.get("cell_type")))):
             row["include_vm"] = row["include_ramp"] = False
         if str(row.get("lfp_region") or "").strip() and is_explicit_none_value(row.get("lfp_region")):
             row["include_lfp"] = False
-        if any(row.get("include_" + s) for s in ("vm", "lfp", "ramp", "movement")):
+        if any(row.get("include_" + s) for s in ("vm", "lfp", "ramp", "movement", "fp")):
             selected.append(row)
     if not selected:
         raise ValueError("Select at least one recording/signal")
@@ -665,7 +698,7 @@ def infusion_bounds(session, parameters):
 
 
 def analyze_recording(session, row, parameters, cancel=lambda: False,
-                      movement_parameters=None):
+                      movement_parameters=None, movement_group_parameters=None):
     parameters.validate()
     row = dict(row)
     start = recording_sweep_start(session, row)
@@ -773,12 +806,12 @@ def analyze_recording(session, row, parameters, cancel=lambda: False,
             except ValueError as error:
                 result["issues"].append(dict(signal="movement_"+signal, reason=str(error)))
         result["movement"] = analyze_movement(session, row, movement_parameters or MovementParameters(),
-            parameters, processed, row.get("movement_reviews", {}), cancel)
+            parameters, processed, row.get("movement_reviews", {}), cancel, movement_group_parameters=movement_group_parameters)
     return result
 
 
 def analyze_followup(session, row, parameters, reference, reference_session,
-                     movement_parameters=None, cancel=lambda: False):
+                     movement_parameters=None, cancel=lambda: False, movement_group_parameters=None):
     """Analyze a pulse-free sweep on elapsed time from its linked infusion."""
     link = session["metadata"]["baseline_reference"]
     offset = float(link["elapsed_from_infusion_s"])
@@ -864,7 +897,7 @@ def analyze_followup(session, row, parameters, reference, reference_session,
         processed[signal] = values
     if row.get("include_movement"):
         result["movement"] = analyze_movement(session, row, movement_parameters or MovementParameters(),
-            parameters, processed, row.get("movement_reviews", {}), cancel, reference_session)
+            parameters, processed, row.get("movement_reviews", {}), cancel, reference_session, movement_group_parameters=movement_group_parameters)
     return result
 
 
@@ -1254,12 +1287,12 @@ def analyze_datasets(rows, parameters=None, log=lambda message: None, cancel=lam
                     if source_key not in selected_by_session or source_key not in reference_records:
                         raise ValueError("Select the linked infusion reference from the same saved dataset")
                     record = analyze_followup(session, row, parameters, reference_records[source_key],
-                        get_session(dataset, row["raw_cell_id"], link["session_id"]), movement_parameters, cancel)
+                        get_session(dataset, row["raw_cell_id"], link["session_id"]), movement_parameters, cancel, movement_group_parameters=movement_group_parameters)
                 else:
                     effective = (replace(parameters, pre_start_s=-60., pre_end_s=0.)
                                  if link.get("role") == "reference" else parameters)
                     record = analyze_recording(session, row, effective, cancel,
-                                               movement_parameters=movement_parameters)
+                                               movement_parameters=movement_parameters, movement_group_parameters=movement_group_parameters)
                     reference_records[(row["raw_cell_id"], row["session_id"])] = record
                 records.append(record)
                 for issue in record["issues"]:
@@ -1305,7 +1338,7 @@ def analyze_datasets(rows, parameters=None, log=lambda message: None, cancel=lam
                     ramp_comparison="Independent cell changes; matching region/type/timepoint; two-sided Mann–Whitney U, unadjusted; complete pairs only",
                     lfp_grouping="Earliest selected infusion trial per mouse/treatment/dose; no replacement for missing metrics; equal mouse means/SEM; descriptive statistics only",
                     sd="Within-window population SD, ddof=0; Vm repeats averaged within cells, LFP uses first trials",
-                    movement="Reviewed pre-infusion-reference onset z-score; Early (0-1 min) vs Late (last 1 min) post-infusion event rates and complete, adjustable-baseline-subtracted event-aligned Vm/LFP epochs; first infusion per mouse/treatment (allowing first switched treatment) for interval rates",
+                    movement="Reviewed pre-infusion-reference onset z-score; PRE (pre-infusion) and user-editable Early (default 0-1.5 min) / Late (default 1.5 min-end) post-infusion event rates and complete, adjustable-baseline-subtracted event-aligned Vm/LFP epochs; first infusion per mouse/treatment (allowing first switched treatment) for interval rates",
                     power_normalization="Absolute PSD and power in mV²/Hz, mV² (Vm) and µV²/Hz, µV² (LFP); recorded Vm with APs retained and unfiltered LFP; no temporal smoothing.",
                     moving="Centered overlapping windows from first infusion onset; full window bounds; metric-specific equal-unit means/SEM",
                     baseline="Selected PRE window per recording; differences calculated before repeat/unit averaging; original units",

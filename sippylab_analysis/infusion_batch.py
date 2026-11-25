@@ -53,6 +53,9 @@ SHEET_FIELDS = {
     "Mouse Name": "mouse_id", "Date": "recording_date", "DOB": "date_of_birth",
     "DOE": "date_of_experiment", "Strain": "strain", "Genotype": "genotype",
     "Sex": "sex", "Group": "group", "Brain Region": "whole_cell_region_default",
+    "Brain Region_Vm": "whole_cell_region_vm",
+    "Brain Region_LFP": "lfp_region_default",
+    "Brain Region_FP": "fp_region_default",
     "Treatment": "sheet_treatment", "Dose(mg/kg)": "sheet_dose_mg_kg",
     "Administration": "administration",
 }
@@ -92,6 +95,10 @@ def read_recording_sheet(path):
         if not str(sheet_value(row[columns["mouse_id"]])).strip():
             continue
         values = {target: sheet_value(row[source]) for target, source in columns.items()}
+        if "whole_cell_region_vm" in values:
+            vm_val = str(values.pop("whole_cell_region_vm") or "").strip()
+            if vm_val or not str(values.get("whole_cell_region_default") or "").strip():
+                values["whole_cell_region_default"] = vm_val
         rows.append(dict(values=values, provenance=dict(source=before, worksheet="Information",
                                                         excel_row=int(index) + 2, source_columns=columns)))
     if not rows:

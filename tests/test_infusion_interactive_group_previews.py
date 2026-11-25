@@ -227,6 +227,8 @@ def test_all_group_figures_include_sample_size_in_legend_and_hide_static_unit_id
         p_legends = _legend_texts(p_fig)
         assert p_legends == ["Mouse mean ± SEM (n = 2 mice)"]
         assert all("M1" not in t and "M2" not in t for t in p_legends)
+        p_indiv = individual_trace_artists(p_fig)
+        assert p_indiv and all(not a.get_visible() for a in p_indiv)
     finally:
         p_fig.clear()
 
@@ -388,8 +390,8 @@ def test_multi_curve_individual_traces_toggle_and_heatmap_bar_hover(app, tmp_pat
         assert popup.show_individuals.isChecked()
         mv_indiv = individual_trace_artists(mv_trace_fig)
         assert mv_indiv and all(a.get_visible() for a in mv_indiv)
-        t_ax = mv_trace_fig.axes[0]
-        target_mv_line = mv_indiv[0]
+        t_ax = next(ax for ax in mv_trace_fig.axes if any(l in mv_indiv for l in ax.lines))
+        target_mv_line = next(l for l in t_ax.lines if l in mv_indiv)
         tx, ty = float(target_mv_line.get_xdata()[1]), float(target_mv_line.get_ydata()[1])
         t_px, t_py = t_ax.transData.transform((tx, ty))
         popup.motion(SimpleNamespace(x=t_px, y=t_py, inaxes=t_ax, xdata=tx, ydata=ty))
@@ -405,7 +407,7 @@ def test_multi_curve_individual_traces_toggle_and_heatmap_bar_hover(app, tmp_pat
         mv_fig = plots.make_figure(result, mv_heat_choice)
         popup.set_figure(mv_fig, "mv_heatmap", "Movement heatmap")
         popup.canvas.draw()
-        h_ax = mv_fig.axes[0]
+        h_ax = next(ax for ax in mv_fig.axes if ax.images)
         h_px, h_py = h_ax.transData.transform((0.0, 0.5))
         popup.motion(SimpleNamespace(x=h_px, y=h_py, inaxes=h_ax, xdata=0.0, ydata=0.5))
         assert popup.hover._annotation is not None

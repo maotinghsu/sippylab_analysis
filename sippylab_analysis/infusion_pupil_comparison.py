@@ -231,7 +231,7 @@ def comparison_figure(result, mouse_id=None):
             sal = sources.get('saline', {}).get('session_id', '')
             extra = f"Cocaine: {coc} | Saline: {sal}" if (coc or sal) else None
             tag_unit_line(u_line, format_unit_identity(mouse, 'mouse', extra=extra),
-                          individual=True, default_visible=True)
+                          individual=True, default_visible=False)
         n_valid_mice = (int(np.sum(np.isfinite(group['differences_z']).any(axis=1)))
                         if len(group['mouse_ids']) and np.ndim(group['differences_z']) == 2 else 0)
         sample_text = format_sample_size(n_valid_mice, 'mouse')
@@ -239,6 +239,16 @@ def comparison_figure(result, mouse_id=None):
                 label=f'Mouse mean ± SEM ({sample_text})')
         ax.fill_between(group['time_s'], group['mean_difference_z']-group['sem_difference_z'],
                         group['mean_difference_z']+group['sem_difference_z'], color='black', alpha=.15)
+        mean_arr = np.asarray(group['mean_difference_z'], float)
+        sem_arr = np.asarray(group['sem_difference_z'], float)
+        sem_clean = np.where(np.isfinite(sem_arr), sem_arr, 0.0)
+        bounds_vals = np.r_[mean_arr, mean_arr - sem_clean, mean_arr + sem_clean]
+        bounds_vals = bounds_vals[np.isfinite(bounds_vals)]
+        if bounds_vals.size:
+            lo, hi = float(np.min(bounds_vals)), float(np.max(bounds_vals))
+            span = hi - lo
+            pad = 0.05 * span if span > 0 else max(0.1 * abs(lo), 0.1)
+            ax.set_ylim(lo - pad, hi + pad)
         counts.step(group['time_s'], group['n_mice'], where='mid', color='black')
         counts.set(ylabel='N mice', ylim=(0, max(1, int(np.max(group['n_mice'], initial=0)))+.5))
         from matplotlib.ticker import MaxNLocator

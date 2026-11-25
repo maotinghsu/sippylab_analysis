@@ -15,28 +15,31 @@ import pandas as pd
 import pyqtgraph as pg
 from PyQt5 import sip
 from PyQt5.QtCore import Qt, QEventLoop, QProcess, QTimer, pyqtSignal
-from PyQt5.QtWidgets import (QWidget, QDialog, QVBoxLayout, QHBoxLayout, QFormLayout,
+from PyQt5.QtWidgets import (QWidget, QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QGridLayout,
     QLabel, QPushButton, QLineEdit, QPlainTextEdit, QTabWidget, QComboBox, QCheckBox,
-    QDoubleSpinBox, QFileDialog, QMessageBox, QTableWidget, QTableWidgetItem,
+    QDoubleSpinBox, QSpinBox, QGroupBox, QScrollArea, QFileDialog, QMessageBox, QTableWidget, QTableWidgetItem,
     QDialogButtonBox, QSplitter, QHeaderView, QInputDialog)
 
 from .video_gui import VideoWindow, VideoQC, Task
 from .video_session import validate_tracking, video_identity, RISE, FALL
 from .video_storage import (parse_recording_info, RecordingInfo, safe_component,
                             stage_recording, reserve_session_folder, cache_lock,
-                            publish_tracking, check_cancel)
+                            publish_tracking, check_cancel, find_cam0_videos, video_file_filter)
 from .video_session import load_session
-from .infusion_intrinsic import (read_recording, recording_ids, membrane_resistance,
+from .infusion_intrinsic import (read_recording, read_behavior_recording, recording_ids, membrane_resistance,
                                  ramp_rheobase, characterization, step_level, MSN_TYPES, MSN_LEVELS_PA)
 from .infusion_alignment import (AlignmentParameters, build_aligned_session,
                                  recompute_aligned_session_pupil, qc_video_result)
 from .infusion_dataset import (new_dataset, prepare_ramps, flatten_sweeps,
                                add_session, save_dataset, load_dataset,
                                prepare_characterization, cell_from_characterization, read_cell_recordings,
-                               add_lfp_session, iter_sessions, missing_ramp)
+                               add_lfp_session, add_fp_session, iter_sessions, missing_ramp)
 from .infusion_linked import link_followup, import_followup
 from .infusion_cache import cleanup_verified_infusion_caches
-from .infusion_signals import ephys_fields, available_signals, RECORDING_MODES
+from .infusion_signals import (ephys_fields, available_signals, RECORDING_MODES,
+                               has_video, has_piezo, fp_channels,
+                               mode_from_channels, mode_has_lfp, mode_has_vm, mode_has_fp)
+from .infusion_fp import FPDemodParameters, canonical_fp_region
 from .infusion_trimming import (analysis_view, SCOPE_SIGNALS, SCOPE_LABELS,
                                 remember_exclusions, restore_exclusions, recording_duration,
                                 merged_ranges, plot_connections)
@@ -728,20 +731,29 @@ class IntrinsicQC(QDialog):
 
 
 class PairingDialog(QDialog):
-    def __init__(self, cells, mouse_id, parent=None, pair=None, ramp_pool=None, planned_pairs=None):
+    def __init__(self, cells, mouse_id, parent=None, pair=None, ramp_pool=None, planned_pairs=None, defaults=None):
         super().__init__(parent)
         self.mouse_id = mouse_id
         self.cells = cells if isinstance(cells, dict) else {str(raw): {} for raw in cells}
         self.planned_pairs = planned_pairs or []
+        self.defaults = dict(defaults or {})
         self.current_pair_id = (pair or {}).get("session_id")
         self.recording_mode = (pair or {}).get("recording_mode", "vm_lfp")
-        self.is_lfp_only = self.recording_mode == "lfp_only"
-        self.setWindowTitle("Explicit infusion pairing — " + RECORDING_MODES[self.recording_mode])
-        self.resize(1000, 760)
-        root = QVBoxLayout(self)
+        self.is_patched = mode_has_vm(self.recording_mode)
+        self.is_lfp_only = not self.is_patched
+        self.setWindowTitle("Explicit infusion pairing — " + RECORDING_MODES.get(self.recording_mode, self.recording_mode))
+        self.resize(1040, 840)
+        outer = QVBoxLayout(self)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        outer.addWidget(scroll, 1)
+        body = QWidget()
+        scroll.setWidget(body)
+        root = QVBoxLayout(body)
         form = QFormLayout()
         root.addLayout(form)
-        form.addRow("Recording type", QLabel(RECORDING_MODES[self.recording_mode]))
+        self.mode_label = QLabel(RECORDING_MODES.get(self.recording_mode, self.recording_mode))
+        form.addRow("Recording family", self.mode_label)
         self.cell = QComboBox()
         self.cell.addItems(["Not applicable — no patched cell"] if self.is_lfp_only else sorted(cells, key=int))
         self.cell.setEnabled(not self.is_lfp_only)
@@ -755,15 +767,93 @@ class PairingDialog(QDialog):
             form.addRow("Manual follow-up offset (s)", self.reference_offset)
             self.cell.currentTextChanged.connect(self.populate_reference_sessions)
             self.populate_reference_sessions()
-        self.lfp = QLineEdit()
-        form.addRow("LFP region (required for this session)" if self.is_lfp_only else "LFP region (required here, one region per raw cell)", self.lfp)
-        self.video = self.path_field(form, "Video recording folder", True)
+
+        # Recorded channels checklist (user explicitly confirms which channels contain real data)
+        ch_box = QGroupBox("Recorded channels in this session (confirm actual recordings)")
+        ch_grid = QGridLayout(ch_box)
+        pair_channels = dict((pair or {}).get("channels") or {})
+        pair_fp = dict((pair or {}).get("fp_params") or {})
+        self.chk_vm = QCheckBox("Vm (Whole-cell)")
+        self.chk_vm.setChecked(self.is_patched)
+        self.chk_vm.setEnabled(False)
+        self.chk_lfp = QCheckBox("LFP")
+        self.chk_lfp.setChecked(pair_channels.get("lfp", mode_has_lfp(self.recording_mode)))
+        self.chk_video = QCheckBox("Video / DLC tracking (*_cam0.avi/.mp4)")
+        self.chk_video.setChecked(bool((pair or {}).get("has_video", bool((pair or {}).get("video")))))
+        ch_grid.addWidget(self.chk_vm, 0, 0)
+        ch_grid.addWidget(self.chk_lfp, 0, 1)
+        ch_grid.addWidget(self.chk_video, 0, 2, 1, 3)
+
+        self.chk_fp_red = QCheckBox("FP Red")
+        self.chk_fp_red.setChecked(bool(pair_fp.get("red_enabled", pair_channels.get("fp_red", False))))
+        self.fp_red_ch = QSpinBox()
+        self.fp_red_ch.setRange(1, 32)
+        self.fp_red_ch.setValue(int(pair_fp.get("red_channel", 5)))
+        self.fp_red_carrier = QDoubleSpinBox()
+        self.fp_red_carrier.setRange(1.0, 9999.0)
+        self.fp_red_carrier.setDecimals(1)
+        self.fp_red_carrier.setSuffix(" Hz")
+        self.fp_red_carrier.setValue(float(pair_fp.get("red_carrier_hz", 531.0)))
+        self.fp_red_virus = QLineEdit(str(pair_fp.get("red_virus", self.defaults.get("fp_red_virus", ""))))
+        self.fp_red_virus.setPlaceholderText("e.g. GRAB-rDA3m")
+        self.fp_red_region = QLineEdit(str(pair_fp.get("red_region", self.defaults.get("fp_region", ""))))
+        self.fp_red_region.setPlaceholderText("e.g. DMS")
+        ch_grid.addWidget(self.chk_fp_red, 1, 0)
+        ch_grid.addWidget(QLabel("Ch:"), 1, 1)
+        ch_grid.addWidget(self.fp_red_ch, 1, 2)
+        ch_grid.addWidget(self.fp_red_carrier, 1, 3)
+        ch_grid.addWidget(self.fp_red_virus, 1, 4)
+        ch_grid.addWidget(self.fp_red_region, 1, 5)
+
+        self.chk_fp_green = QCheckBox("FP Green")
+        self.chk_fp_green.setChecked(bool(pair_fp.get("green_enabled", pair_channels.get("fp_green", False))))
+        self.fp_green_ch = QSpinBox()
+        self.fp_green_ch.setRange(1, 32)
+        self.fp_green_ch.setValue(int(pair_fp.get("green_channel", 6)))
+        self.fp_green_carrier = QDoubleSpinBox()
+        self.fp_green_carrier.setRange(1.0, 9999.0)
+        self.fp_green_carrier.setDecimals(1)
+        self.fp_green_carrier.setSuffix(" Hz")
+        self.fp_green_carrier.setValue(float(pair_fp.get("green_carrier_hz", 331.0)))
+        self.fp_green_virus = QLineEdit(str(pair_fp.get("green_virus", self.defaults.get("fp_green_virus", ""))))
+        self.fp_green_virus.setPlaceholderText("e.g. GCaMP8m / dLight")
+        self.fp_green_region = QLineEdit(str(pair_fp.get("green_region", self.defaults.get("fp_region", ""))))
+        self.fp_green_region.setPlaceholderText("e.g. DMS")
+        ch_grid.addWidget(self.chk_fp_green, 2, 0)
+        ch_grid.addWidget(QLabel("Ch:"), 2, 1)
+        ch_grid.addWidget(self.fp_green_ch, 2, 2)
+        ch_grid.addWidget(self.fp_green_carrier, 2, 3)
+        ch_grid.addWidget(self.fp_green_virus, 2, 4)
+        ch_grid.addWidget(self.fp_green_region, 2, 5)
+        ch_grid.addWidget(QLabel("Column headers: Ch | Carrier | Virus / Sensor | Brain Region"), 3, 2, 1, 4)
+
+        self.fp_lowpass = QDoubleSpinBox()
+        self.fp_lowpass.setRange(0.1, 200.0)
+        self.fp_lowpass.setDecimals(2)
+        self.fp_lowpass.setSuffix(" Hz")
+        self.fp_lowpass.setValue(float(pair_fp.get("lowpass_hz", 10.0)))
+        self.fp_output_hz = QDoubleSpinBox()
+        self.fp_output_hz.setRange(1.0, 2000.0)
+        self.fp_output_hz.setDecimals(1)
+        self.fp_output_hz.setSuffix(" Hz")
+        self.fp_output_hz.setValue(float(pair_fp.get("output_hz", 100.0)))
+        ch_grid.addWidget(QLabel("FP low-pass:"), 4, 0)
+        ch_grid.addWidget(self.fp_lowpass, 4, 1)
+        ch_grid.addWidget(QLabel("FP output rate:"), 4, 2)
+        ch_grid.addWidget(self.fp_output_hz, 4, 3)
+        root.addWidget(ch_box)
+
+        self.lfp = QLineEdit(str((pair or {}).get("lfp_region") or self.defaults.get("lfp_region", "")))
+        form.addRow("LFP region (required when LFP is checked)" if self.is_lfp_only else "LFP region (one region per raw cell when LFP checked)", self.lfp)
+        self.video = self.path_field(form, "Session / Video folder (optional for FP without TwoCamera)", True)
         self.ws = self.path_field(form, "Behavior WaveSurfer HDF5", False)
         self.session_id, self.treatment, self.dose, self.date = (QLineEdit() for _ in range(4))
         for label, edit in (("Session ID (acquisition date/time)", self.session_id), ("Treatment", self.treatment),
                             ("Dose (mg/kg)", self.dose), ("Recording date", self.date)):
             form.addRow(label, edit)
         self.video.editingFinished.connect(self.infer_info)
+        for chk in (self.chk_lfp, self.chk_fp_red, self.chk_fp_green, self.chk_video):
+            chk.toggled.connect(self._update_channel_states)
         self.ramp_box = QWidget()
         ramp_layout = QVBoxLayout(self.ramp_box)
         root.addWidget(self.ramp_box)
@@ -795,13 +885,12 @@ class PairingDialog(QDialog):
         self.ramp_box.setVisible(not self.is_lfp_only)
         if self.is_lfp_only:
             root.addWidget(QLabel("Characterization, Optopatch, cell type and PRE/POST ramps: not applicable (no patch)."))
-        self.confirmed = QCheckBox("I confirm this video, WaveSurfer recording and LFP region (no patch)." if self.is_lfp_only
-                                  else "I confirm this video, WaveSurfer recording, raw cell ID, and pre/post ramp pairing.")
+        self.confirmed = QCheckBox("I confirm these recorded channels, WaveSurfer file, and session metadata.")
         root.addWidget(self.confirmed)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.confirm)
         buttons.rejected.connect(self.reject)
-        root.addWidget(buttons)
+        outer.addWidget(buttons)
         if pair:
             if not self.is_lfp_only:
                 self.cell.setCurrentText(pair["raw_cell_id"])
@@ -811,9 +900,11 @@ class PairingDialog(QDialog):
             self.cell.setEnabled(False)
             self.ws.setText(pair["wavesurfer"])
             self.ws.setReadOnly(True)
-            self.lfp.setText(pair.get("lfp_region", ""))
-            self.video.setText(str(Path(pair["video"]).parent) if pair.get("video") else "")
-            self.session_id.setText(pair.get("session_id", ""))
+            if pair.get("lfp_region"):
+                self.lfp.setText(pair["lfp_region"])
+            folder_path = pair.get("session_folder") or (str(Path(pair["video"]).parent) if pair.get("video") else "")
+            self.video.setText(folder_path)
+            self.session_id.setText(pair.get("session_id") or Path(pair["wavesurfer"]).stem)
             for field in ("treatment", "dose_mg_kg", "recording_date"):
                 edit = {"treatment": self.treatment, "dose_mg_kg": self.dose, "recording_date": self.date}[field]
                 edit.setText(str(pair.get("recording_info", {}).get(field, "")))
@@ -824,6 +915,7 @@ class PairingDialog(QDialog):
                     self.ramp_choices[period].setCurrentIndex(1)
             if pair.get("ramp_window_s") is not None:
                 self.window.setText(",".join(str(v) for v in pair["ramp_window_s"]))
+        self._update_channel_states()
 
     def choose_ramps(self, edit, *_):
         paths = self.ramp_pool.get(self.cell.currentText(), [])
@@ -883,37 +975,99 @@ class PairingDialog(QDialog):
         form.addRow(title, box)
         return edit
 
-    def infer_info(self):
+    def _update_channel_states(self, *_):
+        lfp_on = self.chk_lfp.isChecked()
+        self.lfp.setEnabled(lfp_on)
+        red_on = self.chk_fp_red.isChecked()
+        for w in (self.fp_red_ch, self.fp_red_carrier, self.fp_red_virus, self.fp_red_region):
+            w.setEnabled(red_on)
+        green_on = self.chk_fp_green.isChecked()
+        for w in (self.fp_green_ch, self.fp_green_carrier, self.fp_green_virus, self.fp_green_region):
+            w.setEnabled(green_on)
+        fp_on = red_on or green_on
+        self.fp_lowpass.setEnabled(fp_on)
+        self.fp_output_hz.setEnabled(fp_on)
         try:
-            folder = Path(self.video.text())
+            mode = mode_from_channels(
+                vm=self.chk_vm.isChecked(), lfp=lfp_on, fp_red=red_on, fp_green=green_on
+            )
+            self.mode_label.setText(RECORDING_MODES.get(mode, mode))
+        except ValueError:
+            self.mode_label.setText("Select at least one recorded channel")
+
+    def infer_info(self):
+        folder_text = self.video.text().strip()
+        if not folder_text:
+            self.chk_video.setChecked(False)
+            return
+        folder = Path(folder_text)
+        has_vid = bool(find_cam0_videos(folder))
+        self.chk_video.setChecked(has_vid)
+        try:
             info = parse_recording_info(folder.name)
             self.treatment.setText(info.treatment)
             self.dose.setText(info.dose_mg_kg)
             self.date.setText(info.recording_date)
             self.session_id.setText(folder.name.rsplit("_", 1)[-1])
         except ValueError:
-            pass  # Unrecognized folders require explicit metadata entries.
+            if not self.session_id.text().strip():
+                self.session_id.setText(folder.name)
 
     def confirm(self):
         try:
-            for title, field in (("Video folder", self.video), ("Behavior WaveSurfer file", self.ws),
-                                 ("LFP region", self.lfp), ("Session ID", self.session_id),
-                                 ("Treatment", self.treatment), ("Dose (mg/kg)", self.dose), ("Recording date", self.date)):
+            lfp_on = self.chk_lfp.isChecked()
+            red_on = self.chk_fp_red.isChecked()
+            green_on = self.chk_fp_green.isChecked()
+            video_on = self.chk_video.isChecked()
+            vm_on = self.chk_vm.isChecked()
+            mode = mode_from_channels(vm=vm_on, lfp=lfp_on, fp_red=red_on, fp_green=green_on)
+            required_fields = [("Behavior WaveSurfer file", self.ws), ("Session ID", self.session_id),
+                               ("Treatment", self.treatment), ("Dose (mg/kg)", self.dose), ("Recording date", self.date)]
+            if lfp_on:
+                required_fields.insert(1, ("LFP region", self.lfp))
+            if video_on:
+                required_fields.insert(0, ("Video folder", self.video))
+            for title, field in required_fields:
                 if not field.text().strip():
                     attention(self, f"Enter {title}", field)
                     return
             if not self.confirmed.isChecked():
                 raise ValueError("Confirm the pairing before proceeding")
-            folder = Path(self.video.text())
-            videos = list(folder.glob("*_cam0.avi"))
-            if len(videos) != 1:
-                raise ValueError("The paired folder must contain exactly one *_cam0.avi")
-            try:
-                inferred_mouse = parse_recording_info(folder.name).mouse_id
-            except ValueError:
-                inferred_mouse = self.mouse_id  # User-entered metadata for an unrecognized name.
-            if inferred_mouse != self.mouse_id:
-                raise ValueError(f"Video folder belongs to {inferred_mouse}, not {self.mouse_id}")
+            fp_params = FPDemodParameters(
+                red_enabled=red_on,
+                red_channel=int(self.fp_red_ch.value()),
+                red_carrier_hz=float(self.fp_red_carrier.value()),
+                red_virus=self.fp_red_virus.text().strip(),
+                red_region=canonical_fp_region(self.fp_red_region.text()),
+                green_enabled=green_on,
+                green_channel=int(self.fp_green_ch.value()),
+                green_carrier_hz=float(self.fp_green_carrier.value()),
+                green_virus=self.fp_green_virus.text().strip(),
+                green_region=canonical_fp_region(self.fp_green_region.text()),
+                lowpass_hz=float(self.fp_lowpass.value()),
+                output_hz=float(self.fp_output_hz.value()),
+            )
+            if red_on or green_on:
+                fp_params.validate(20000.0)
+            folder_text = self.video.text().strip()
+            folder = Path(folder_text) if folder_text else None
+            videos = []
+            if video_on:
+                videos = find_cam0_videos(folder)
+                if len(videos) != 1:
+                    raise ValueError("The paired folder must contain exactly one *_cam0.avi or *_cam0.mp4")
+            elif folder is not None:
+                if not folder.is_dir():
+                    raise ValueError(f"Session folder does not exist: {folder}")
+                if not (folder / "DO3Pulses.csv").is_file():
+                    raise ValueError(f"Selected TwoCamera folder is missing DO3Pulses.csv: {folder}")
+            if folder is not None:
+                try:
+                    inferred_mouse = parse_recording_info(folder.name).mouse_id
+                except ValueError:
+                    inferred_mouse = self.mouse_id  # User-entered metadata for an unrecognized name.
+                if inferred_mouse != self.mouse_id:
+                    raise ValueError(f"Session folder belongs to {inferred_mouse}, not {self.mouse_id}")
             if self.is_lfp_only:
                 path = Path(self.ws.text())
                 if not path.is_file() or path.suffix.lower() != ".h5" or not path.stem.startswith(self.mouse_id + "_"):
@@ -935,9 +1089,14 @@ class PairingDialog(QDialog):
                     raise ValueError("The same ramp file cannot be both pre and post")
             info = RecordingInfo(self.treatment.text(), self.dose.text(), self.date.text(), self.mouse_id)
             self.pair = dict(raw_cell_id=None if self.is_lfp_only else self.cell.currentText(),
-                             recording_mode=self.recording_mode, source_recording_id=Path(self.ws.text()).stem,
+                             recording_mode=mode, source_recording_id=Path(self.ws.text()).stem,
                              session_id=safe_component(self.session_id.text(), "Session ID"),
-                             video=str(videos[0]), wavesurfer=self.ws.text(),
+                             video=str(videos[0]) if videos else "",
+                             session_folder=str(folder) if folder is not None else "",
+                             has_video=bool(video_on),
+                             channels=dict(vm=vm_on, lfp=lfp_on, fp_red=red_on, fp_green=green_on, video=video_on),
+                             fp_params=asdict(fp_params),
+                             wavesurfer=self.ws.text(),
                              pre=[] if self.is_lfp_only else paths_from(self.pre), post=[] if self.is_lfp_only else paths_from(self.post),
                              ramp_window_s=None if self.is_lfp_only or all(
                                  choice.currentIndex() == 1 for choice in self.ramp_choices.values()) else interval_value(self.window),
@@ -951,8 +1110,8 @@ class PairingDialog(QDialog):
             else:
                 self.pair["ramp_status"] = {period: "pending" if choice.currentIndex() == 0 else "not_recorded"
                                             for period, choice in self.ramp_choices.items()}
-            region = self.lfp.text().strip()
-            self.pair["lfp_region"] = "RSC" if region.upper() == "RSP" else region
+            region = self.lfp.text().strip() if lfp_on else ""
+            self.pair["lfp_region"] = ("RSC" if region.upper() == "RSP" else region) if region else ""
             self.accept()
         except (ValueError, OSError) as error:
             QMessageBox.warning(self, "Pairing needs attention", str(error))
@@ -973,25 +1132,42 @@ class InfusionQC(VideoQC):
             if answer != QMessageBox.Yes:
                 event.ignore()
                 return
-        super().closeEvent(event)
+        if self._has_video:
+            super().closeEvent(event)
+        else:
+            QWidget.closeEvent(self, event)
         if event.isAccepted():
             self.review_closed.emit()
 
     def __init__(self, session, parent=None, video_path=None, allow_accept=False,
                  embedded=False, read_only=False):
         self.aligned_session = session
+        self._has_video = has_video(session)
         self.ephys_fields = ephys_fields(session)
-        self.selection_signal = "vm" if "vm" in self.ephys_fields else "lfp"
+        self.fp_channels = fp_channels(session)
+        sigs = available_signals(session)
+        self.selection_signal = next((s for s in ("vm", "lfp", "fp_red", "fp_green") if s in sigs), "lfp")
         self.playback_path = video_path
         self.saved_file_review = not allow_accept and not read_only
         self.saving_revision = False
         self.pupil_settings_modified = False
-        super().__init__(qc_video_result(session, video_path), parent, embedded=embedded)
-        self.setWindowTitle("Infusion QC — " + ("LFP only, no patch — " if "vm" not in self.ephys_fields else "") + "all panels on WaveSurfer time (s)")
+        if self._has_video:
+            super().__init__(qc_video_result(session, video_path), parent, embedded=embedded)
+        else:
+            QWidget.__init__(self, parent, Qt.Widget if embedded else Qt.Window)
+            self._init_trace_only_layout(session)
+        mode_desc = ("No patch — " if not mode_has_vm(session["metadata"].get("recording_mode", "vm_lfp")) else "")
+        self.setWindowTitle(f"Infusion QC — {mode_desc}all panels on WaveSurfer time (s)")
         self.ephys_row = QSplitter(Qt.Horizontal)
         self.rows.insertWidget(0, self.ephys_row)
         ws = session["wavesurfer"]
-        times = np.arange(len(ws["lfp_uV"])) / ws["sampling_rate_hz"]
+        from .infusion_signals import waveform_sample_count, recording_mode as _rec_mode
+        n_ws = waveform_sample_count(ws, _rec_mode(session))
+        times = np.arange(n_ws, dtype=float) / float(ws["sampling_rate_hz"])
+        view = analysis_view(session)
+        infusions = (self.result.session.infusions if self._has_video
+                     else pd.DataFrame({RISE: session["infusions"]["measured_WS"]["onset_s"],
+                                        FALL: session["infusions"]["measured_WS"]["offset_s"]}))
         for name, field in self.ephys_fields.items():
             unit = "mV" if name == "vm" else "uV"
             plot = pg.PlotWidget()
@@ -999,33 +1175,59 @@ class InfusionQC(VideoQC):
             plot.setLabel("left", unit)
             plot.setDownsampling(auto=True, mode="peak")
             plot.setClipToView(True)
-            self.curves[name] = plot.plot(times, analysis_view(session)["wavesurfer"][field], pen="w", connect="finite")
+            self.curves[name] = plot.plot(times, view["wavesurfer"][field], pen="w", connect="finite")
             self.ephys_row.addWidget(plot)
             self.plots[name] = plot
             plot.getViewBox().sigXRangeChanged.connect(self.sync_x_range)
             plot.scene().sigMouseClicked.connect(partial(self.trace_clicked, plot))
-            for _, pulse in self.result.session.infusions.iterrows():
+            for _, pulse in infusions.iterrows():
                 plot.addItem(pg.LinearRegionItem([pulse[RISE], pulse[FALL]], movable=False, brush=(220, 50, 50, 50)))
-            playhead = pg.InfiniteLine(self.times[0], pen=pg.mkPen("#ffd166", width=2))
+            playhead = pg.InfiniteLine(self.times[0] if self._has_video else 0.0, pen=pg.mkPen("#ffd166", width=2))
             self.playheads[name] = playhead
+            plot.addItem(playhead)
+        for fp_sig in self.fp_channels:
+            color = "red" if fp_sig == "fp_red" else "green"
+            ch = view["fiber_photometry"]["channels"][color]
+            plot = pg.PlotWidget()
+            plot.setTitle(f"FP {color.capitalize()} ({ch['virus']} | {ch['brain_region']})")
+            plot.setLabel("left", ch.get("native_unit", "V"))
+            plot.setDownsampling(auto=True, mode="peak")
+            plot.setClipToView(True)
+            pen = pg.mkPen("#ff6b6b" if color == "red" else "#51cf66", width=1.5)
+            self.curves[fp_sig] = plot.plot(np.asarray(ch["time_s"], float), np.asarray(ch["envelope"], float), pen=pen, connect="finite")
+            self.ephys_row.addWidget(plot)
+            self.plots[fp_sig] = plot
+            plot.getViewBox().sigXRangeChanged.connect(self.sync_x_range)
+            plot.scene().sigMouseClicked.connect(partial(self.trace_clicked, plot))
+            for _, pulse in infusions.iterrows():
+                plot.addItem(pg.LinearRegionItem([pulse[RISE], pulse[FALL]], movable=False, brush=(220, 50, 50, 50)))
+            playhead = pg.InfiniteLine(self.times[0] if self._has_video else 0.0, pen=pg.mkPen("#ffd166", width=2))
+            self.playheads[fp_sig] = playhead
             plot.addItem(playhead)
         for plot in self.plots.values():
             plot.setLabel("bottom", "WaveSurfer time", units="s")
         self.overlay_legend.setToolTip("Camera hardware gaps retain their duration on the fitted WS clock. Red shading is measured WS channel 4 infusion TTL.")
-        self.overlay_legend.setText(self.overlay_legend.text() + "<br>Behavior / piezo z = (value − pre-infusion mean) / pre-infusion SD; Vm/LFP always use physical units.")
+        self.overlay_legend.setText(self.overlay_legend.text() + "<br>Behavior / piezo z = (value − pre-infusion mean) / pre-infusion SD; Vm/LFP/FP use demodulated physical units.")
         link = session["metadata"].get("baseline_reference", {})
         if link.get("role") == "followup":
             self.overlay_legend.setText(self.overlay_legend.text() +
                 f"<br>Linked baseline: {link['session_id']}, -60 to 0 s before its first measured DO2.")
-        for plot in (self.plots[n] for n in ("pupil", "whisker", "face")):
-            for item in plot.items():
-                if isinstance(item, pg.LinearRegionItem) and "host_elapsed_s" in item.toolTip():
-                    item.setToolTip(item.toolTip().replace("host_elapsed_s", "WaveSurfer time (display-only adapter)"))
+        for name in ("pupil", "whisker", "face"):
+            if name in self.plots:
+                for item in self.plots[name].items():
+                    if isinstance(item, pg.LinearRegionItem) and "host_elapsed_s" in item.toolTip():
+                        item.setToolTip(item.toolTip().replace("host_elapsed_s", "WaveSurfer time (display-only adapter)"))
         a = session["alignment"]
         sync = a["DO3_matches"]
-        self.status.setText(f"{len(self.times):,} frames | DO3 {sync['inlier_count']}/{sync['matched_count']} pairs | "
-                            f"RMS {sync['accepted_rms_s']*1000:.3f} ms | DO2 max error "
-                            f"{a['DO2_validation']['max_abs_residual_s']*1000:.3f} ms")
+        if self._has_video:
+            self.status.setText(f"{len(self.times):,} frames | DO3 {sync['inlier_count']}/{sync['matched_count']} pairs | "
+                                f"RMS {sync['accepted_rms_s']*1000:.3f} ms | DO2 max error "
+                                f"{a['DO2_validation']['max_abs_residual_s']*1000:.3f} ms")
+        else:
+            self.status.setText(f"No video | Duration {n_ws / float(ws['sampling_rate_hz']):.1f} s | "
+                                f"DO3 {sync['inlier_count']}/{sync['matched_count']} pairs | "
+                                f"RMS {sync['accepted_rms_s']*1000:.3f} ms | DO2 max error "
+                                f"{a['DO2_validation']['max_abs_residual_s']*1000:.3f} ms")
         report_button = QPushButton("Inspect pulse matches, clock drift, and residuals")
         report_button.clicked.connect(self.show_alignment)
         self.layout().addWidget(report_button)
@@ -1065,17 +1267,19 @@ class InfusionQC(VideoQC):
         self.overlay_legend.setText(self.overlay_legend.text() +
             '<br><span style="color: #cc80ff">Purple bands</span>: applied user exclusions on affected signals; '
             'gaps are not analyzed. Cyan band: selection only. Grey line (optional): excluded raw data.')
-        if not allow_accept:
-            self.refine_button.setEnabled(False)
-            self.mark_frame_button.hide()
-            self.clear_marked_button.hide()
+        if self._has_video:
+            if not allow_accept:
+                self.refine_button.setEnabled(False)
+                self.mark_frame_button.hide()
+                self.clear_marked_button.hide()
+            if read_only:
+                self.refine_button.hide()
+                self.mark_frame_button.hide()
+                self.clear_marked_button.hide()
+                self.pupil_p_spin.setEnabled(False)
+                self.geometry_fix_check.setEnabled(False)
+                self.axis_ratio_spin.setEnabled(False)
         if read_only:
-            self.refine_button.hide()
-            self.mark_frame_button.hide()
-            self.clear_marked_button.hide()
-            self.pupil_p_spin.setEnabled(False)
-            self.geometry_fix_check.setEnabled(False)
-            self.axis_ratio_spin.setEnabled(False)
             self.edit_exclusions_button.hide()
             self.trim_editor.hide()
             image_button.hide()
@@ -1083,9 +1287,96 @@ class InfusionQC(VideoQC):
             self.accept_button = QPushButton("Accept combined QC and add this session to the intermediate dataset")
             self.accept_button.clicked.connect(self.accept_qc)
             self.layout().addWidget(self.accept_button)
-        self.rows.setSizes([260, 260, 260])
-        self.plots["pupil"].setXRange(self.times[0], self.times[-1], padding=.01)
+        self.rows.setSizes([260, 260, 260] if self._has_video else [340, 220])
+        if self._has_video:
+            self.plots["pupil"].setXRange(self.times[0], self.times[-1], padding=.01)
+        else:
+            self.plots[self.selection_signal].setXRange(0.0, recording_duration(session), padding=.01)
         self.refresh_exclusions()
+
+    def _init_trace_only_layout(self, session):
+        """Initialize trace-only InfusionQC dialog when no video file was saved."""
+        self.resize(1380, 820)
+        self.result = None
+        self.plots, self.curves, self.playheads = {}, {}, {}
+        self.times = np.array([0.0, recording_duration(session)], dtype=float)
+        self.frame = -1
+        self.cursor_time_s = 0.0
+        self._syncing_x = False
+        layout = QVBoxLayout(self)
+        self.status = QLabel()
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        self.overlay_legend = QLabel("Red shading: measured WS channel 4 infusion TTL.")
+        self.overlay_legend.setWordWrap(True)
+        layout.addWidget(self.overlay_legend)
+        self.rows = QSplitter(Qt.Vertical)
+        layout.addWidget(self.rows, 1)
+        self.units = QComboBox()
+        self.units.addItem("Z-score", "z")
+        self.units.addItem("Raw units", "raw")
+        self.ttl_text = QPlainTextEdit()
+        self.ttl_text.setReadOnly(True)
+        self.ttl_text.setMaximumHeight(55)
+        if has_piezo(session):
+            piezo_row = QSplitter(Qt.Horizontal)
+            self.rows.addWidget(piezo_row)
+            piezo_plot = pg.PlotWidget()
+            piezo_plot.setTitle("Harp Piezo")
+            piezo_plot.setLabel("left", "Piezo (z)")
+            piezo_plot.setDownsampling(auto=True, mode="peak")
+            piezo_plot.setClipToView(True)
+            samples = analysis_view(session)["piezo_samples"]
+            self.curves["piezo"] = piezo_plot.plot(
+                samples["ws_time_s"].to_numpy(float), samples["piezo_z"].to_numpy(float),
+                pen=pg.mkPen((220, 130, 230)), connect="finite",
+            )
+            piezo_row.addWidget(piezo_plot)
+            self.plots["piezo"] = piezo_plot
+            piezo_plot.getViewBox().sigXRangeChanged.connect(self.sync_x_range)
+            piezo_plot.scene().sigMouseClicked.connect(partial(self.trace_clicked, piezo_plot))
+            for on, off in zip(session["infusions"]["measured_WS"]["onset_s"], session["infusions"]["measured_WS"]["offset_s"]):
+                piezo_plot.addItem(pg.LinearRegionItem([float(on), float(off)], movable=False, brush=(220, 50, 50, 50)))
+            playhead = pg.InfiniteLine(0.0, pen=pg.mkPen("#ffd166", width=2))
+            self.playheads["piezo"] = playhead
+            piezo_plot.addItem(playhead)
+            ctrl_box = QWidget()
+            ctrl_layout = QVBoxLayout(ctrl_box)
+            ctrl_layout.addWidget(QLabel("Piezo display units"))
+            ctrl_layout.addWidget(self.units)
+            ctrl_layout.addWidget(self.ttl_text)
+            ctrl_layout.addStretch(1)
+            piezo_row.addWidget(ctrl_box)
+            self.units.currentIndexChanged.connect(self.draw_traces)
+        else:
+            layout.addWidget(self.ttl_text)
+
+    def sync_x_range(self, view_box, x_range):
+        if self._has_video:
+            super().sync_x_range(view_box, x_range)
+            return
+        if getattr(self, "_syncing_x", False):
+            return
+        self._syncing_x = True
+        try:
+            for plot in self.plots.values():
+                if plot.getViewBox() is not view_box:
+                    plot.getViewBox().setXRange(*x_range, padding=0)
+        finally:
+            self._syncing_x = False
+
+    def trace_clicked(self, plot, event):
+        if hasattr(self, "trim_editor") and self.trim_editor.select_region.isChecked() and plot is self.plots[self.selection_signal]:
+            return  # Dragging a selection must not seek underneath.
+        if self._has_video:
+            super().trace_clicked(plot, event)
+        if event.button() == Qt.LeftButton and plot.getViewBox().sceneBoundingRect().contains(event.scenePos()):
+            x = float(plot.getViewBox().mapSceneToView(event.scenePos()).x())
+            self.cursor_time_s = x
+            if not self._has_video:
+                for line in self.playheads.values():
+                    line.setValue(x)
+                self.update_video_exclusion_status()
 
     def apply_pupil_settings(self, settings=None):
         settings = dict(settings or self.current_pupil_settings())
@@ -1127,15 +1418,22 @@ class InfusionQC(VideoQC):
                                        + ("\n" + "; ".join(warnings) if warnings else ""))
 
     def refresh_exclusions(self):
-        self.result = qc_video_result(self.aligned_session, self.playback_path)
-        self._refresh_closed_spans()
+        view = analysis_view(self.aligned_session)
+        if self._has_video:
+            self.result = qc_video_result(self.aligned_session, self.playback_path)
+            self._refresh_closed_spans()
         self.draw_traces()
         ws = self.aligned_session["wavesurfer"]
-        times = np.arange(len(ws["lfp_uV"])) / ws["sampling_rate_hz"]
-        view = analysis_view(self.aligned_session)
+        from .infusion_signals import waveform_sample_count, recording_mode as _rec_mode
+        n_ws = waveform_sample_count(ws, _rec_mode(self.aligned_session))
+        times = np.arange(n_ws, dtype=float) / float(ws["sampling_rate_hz"])
         for name, field in self.ephys_fields.items():
             self.curves[name].setData(times, view["wavesurfer"][field])
-        self.update_analysis_connections(self.ephys_fields)
+        for fp_sig in self.fp_channels:
+            color = "red" if fp_sig == "fp_red" else "green"
+            ch = view["fiber_photometry"]["channels"][color]
+            self.curves[fp_sig].setData(np.asarray(ch["time_s"], float), np.asarray(ch["envelope"], float))
+        self.update_analysis_connections((*self.ephys_fields, *self.fp_channels))
         self.update_exclusion_summary()
         self.draw_exclusion_overlays()
         self.update_video_exclusion_status()
@@ -1176,8 +1474,15 @@ class InfusionQC(VideoQC):
         for name in available_signals(self.aligned_session):
             if name in ("vm", "lfp"):
                 ws = self.aligned_session["wavesurfer"]
-                times = np.arange(len(ws["lfp_uV"])) / ws["sampling_rate_hz"]
+                from .infusion_signals import waveform_sample_count, recording_mode as _rec_mode
+                n_ws = waveform_sample_count(ws, _rec_mode(self.aligned_session))
+                times = np.arange(n_ws, dtype=float) / float(ws["sampling_rate_hz"])
                 values = ws["vm_mV" if name == "vm" else "lfp_uV"]
+            elif name in ("fp_red", "fp_green"):
+                color = "red" if name == "fp_red" else "green"
+                ch = self.aligned_session["fiber_photometry"]["channels"][color]
+                times = np.asarray(ch["time_s"], float)
+                values = np.asarray(ch["envelope"], float)
             else:
                 data = (self.aligned_session["piezo"]["samples"] if name == "piezo"
                         else self.aligned_session["video"]["cam0"]["metrics"])
@@ -1191,20 +1496,23 @@ class InfusionQC(VideoQC):
                     values = ((data[raw_field].to_numpy() - baseline["mean"]) / baseline["std"]
                               if baseline["available"] else np.full(len(data), np.nan))
             excluded = ~analysis["included_masks"][name]
-            if name not in ("vm", "lfp"):
+            if name not in ("vm", "lfp", "fp_red", "fp_green"):
                 excluded &= data.in_ws_coverage.to_numpy(dtype=bool)
             values = np.where(excluded, values, np.nan)
             self.raw_exclusion_curves[name] = self.plots[name].plot(times, values,
                 pen=pg.mkPen((180, 180, 180, 150)), connect="finite")
 
-    def trace_clicked(self, plot, event):
-        if hasattr(self, "trim_editor") and self.trim_editor.select_region.isChecked() and plot is self.plots[self.selection_signal]:
-            return  # Dragging a selection must not seek the video underneath it.
-        super().trace_clicked(plot, event)
-        if event.button() == Qt.LeftButton and plot.getViewBox().sceneBoundingRect().contains(event.scenePos()):
-            self.cursor_time_s = float(plot.getViewBox().mapSceneToView(event.scenePos()).x())
-
     def update_video_exclusion_status(self):
+        if not self._has_video:
+            seconds = self.cursor_time_s
+            excluded = set()
+            for interval in self.aligned_session.get("qc_exclusions", {}).get("intervals", []):
+                if interval["start_s"] <= seconds < interval["end_s"]:
+                    excluded.update(SCOPE_SIGNALS[interval["scope"]])
+            excluded.intersection_update(available_signals(self.aligned_session))
+            label = ", ".join(sorted(excluded)) if excluded else "none at cursor"
+            self.ttl_text.setPlainText(f"Cursor: {seconds:.3f} WS s\nQC exclusions: {label}")
+            return
         if self.frame < 0:
             return
         seconds = self.times[self.frame]
@@ -1237,8 +1545,19 @@ class InfusionQC(VideoQC):
         return True
 
     def draw_traces(self, *_):
-        # The base viewer owns only behavior signals; Vm/LFP never become z-scores.
-        ephys = {k: self.plots.pop(k) for k in ("vm", "lfp") if k in self.plots}
+        if not self._has_video:
+            if "piezo" in self.plots:
+                raw = self.units.currentIndex() == 1
+                samples = analysis_view(self.aligned_session)["piezo_samples"]
+                vals = samples["voltage_v" if raw else "piezo_z"].to_numpy(float)
+                self.curves["piezo"].setData(samples["ws_time_s"].to_numpy(float), vals, connect="finite")
+                self.plots["piezo"].setLabel("left", "Piezo (V)" if raw else "Piezo (z)")
+                self.update_analysis_connections(("piezo",))
+            if hasattr(self, "trim_editor"):
+                self.draw_exclusion_overlays()
+            return
+        # The base viewer owns only behavior signals; Vm/LFP/FP never become z-scores.
+        ephys = {k: self.plots.pop(k) for k in ("vm", "lfp", "fp_red", "fp_green") if k in self.plots}
         try:
             super().draw_traces()
             raw = self.units.currentIndex() == 1
@@ -1252,6 +1571,8 @@ class InfusionQC(VideoQC):
             self.draw_exclusion_overlays()
 
     def seek(self, frame, force=False):
+        if not self._has_video:
+            return
         super().seek(frame, force=force)
         if self.frame >= 0:
             self.cursor_time_s = float(self.times[self.frame])
@@ -1262,16 +1583,21 @@ class InfusionQC(VideoQC):
     def show_alignment(self):
         a = self.aligned_session["alignment"]
         matches = a["DO3_matches"]
+        if a.get("mode") == "wavesurfer_only" or not matches.get("matched_count"):
+            QMessageBox.information(self, "Clock alignment diagnostics", a.get("limitation", "WaveSurfer-only session."))
+            return
         dialog = QDialog(self)
         dialog.resize(1050, 750)
         dialog.setWindowTitle("Clock alignment diagnostics")
         layout = QVBoxLayout(dialog)
         fit = a["clock_transforms"]["session_to_ws"]
-        camera = a["clock_transforms"]["camera_to_session"]
+        camera = a["clock_transforms"].get("camera_to_session")
+        cam_line = (f"Camera→PC fit RMS {1000*camera['rms_s']:.3f} ms (includes PC jitter/transport latency)\n"
+                    if camera else "Video: not recorded\n")
+        vid_cov = a["coverage"].get("video", {}).get("unavailable_count", 0)
+        piezo_cov = a["coverage"].get("piezo", {}).get("unavailable_count", 0)
         text = QLabel(f"WS = {fit['slope']:.10f} × session_s + {fit['offset_s']:.6f} s; drift {fit['drift_ppm']:.3f} ppm\n"
-                      f"Camera→PC fit RMS {1000*camera['rms_s']:.3f} ms (includes PC jitter/transport latency)\n"
-                      f"Outside WS: {a['coverage']['video']['unavailable_count']} frames, "
-                      f"{a['coverage']['piezo']['unavailable_count']} piezo samples\n{a['limitation']}")
+                      f"{cam_line}Outside WS: {vid_cov} frames, {piezo_cov} piezo samples\n{a['limitation']}")
         text.setWordWrap(True)
         layout.addWidget(text)
         plot = pg.PlotWidget()
@@ -1553,11 +1879,19 @@ class InfusionWindow(QWidget):
         self.mouse = self.mouse_fields["mouse_id"]
         self.whole_region = QLineEdit()
         form.addRow("Default Whole-cell region (confirm separately for each cell)", self.whole_region)
+        self.lfp_region_default = QLineEdit()
+        form.addRow("Default LFP region", self.lfp_region_default)
+        self.fp_region_default = QLineEdit()
+        form.addRow("Default FP brain region", self.fp_region_default)
+        self.fp_red_virus_default = QLineEdit()
+        form.addRow("Default FP Red virus", self.fp_red_virus_default)
+        self.fp_green_virus_default = QLineEdit()
+        form.addRow("Default FP Green virus", self.fp_green_virus_default)
         self.mouse_notes = QPlainTextEdit()
         form.addRow("Mouse notes", self.mouse_notes)
         self.import_button = self.button(layouts[0], "Import recording sheet — select and confirm an Information row...", self.import_sheet)
         layouts[0].addWidget(QLabel("No raw-cell ID or LFP region is required here. Raw IDs come from filenames."))
-        self.button(layouts[0], "LFP only — skip patch stages and go to Session pairing", lambda: self.tabs.setCurrentIndex(3))
+        self.button(layouts[0], "Unpatched (LFP / Fiber Photometry only) — skip patch stages and go to Session pairing", lambda: self.tabs.setCurrentIndex(3))
         layouts[0].addStretch()
         self.char_files = file_list(layouts[1], "Select characterization files for ALL cells of this mouse")
         self.char_window = QLineEdit()
@@ -1591,7 +1925,7 @@ class InfusionWindow(QWidget):
         layouts[3].addWidget(QLabel("Bulk-add behavior files, then double-click each row to edit its video, LFP region and PRE/POST roles. No list-order pairing."))
         layouts[3].addWidget(self.pair_table, 1)
         self.button(layouts[3], "Bulk-add behavior WaveSurfer HDF5 files...", self.add_behavior_files)
-        self.button(layouts[3], "Add LFP-only recordings (no characterization, Optopatch or ramps)…", self.add_lfp_files)
+        self.button(layouts[3], "Add unpatched recordings (FP only / LFP only / LFP + FP)…", self.add_lfp_files)
         self.button(layouts[3], "Bulk-select ramp files (assign roles in each row)...", self.select_ramp_pool)
         self.button(layouts[3], "Edit / confirm selected pairing...", self.edit_pair)
         self.button(layouts[3], "Remove selected unprocessed pairing", self.remove_pair)
@@ -1697,16 +2031,31 @@ class InfusionWindow(QWidget):
         self.pair_table.setRowCount(len(self.pairs))
         for row, pair in enumerate(self.pairs):
             info = pair.get("recording_info", {})
-            lfp_only = pair.get("recording_mode") == "lfp_only"
-            values = ["LFP only" if lfp_only else pair["raw_cell_id"], pair.get("session_id", ""), Path(pair["video"]).parent.name if pair.get("video") else "",
+            mode = pair.get("recording_mode", "vm_lfp")
+            unpatched = not mode_has_vm(mode)
+            fp_params = pair.get("fp_params") or {}
+            fp_tags = []
+            if fp_params.get("red_enabled"):
+                fp_tags.append(f"R:{fp_params.get('red_virus','?')}/{fp_params.get('red_region','?')}")
+            if fp_params.get("green_enabled"):
+                fp_tags.append(f"G:{fp_params.get('green_virus','?')}/{fp_params.get('green_region','?')}")
+            reg_str = pair.get("lfp_region", "")
+            if fp_tags:
+                reg_str = (reg_str + " | " if reg_str else "") + ", ".join(fp_tags)
+            folder_display = (Path(pair["session_folder"]).name if pair.get("session_folder")
+                              else Path(pair["video"]).parent.name if pair.get("video")
+                              else "(WS only)")
+            values = [RECORDING_MODES.get(mode, mode) if unpatched else pair["raw_cell_id"],
+                      pair.get("session_id", ""), folder_display,
                       Path(pair["wavesurfer"]).name, f"{info.get('treatment', '')} {info.get('dose_mg_kg', '')} mg/kg",
-                      pair.get("lfp_region", ""), "Not applicable" if lfp_only else "Not recorded" if pair.get("ramp_status", {}).get("pre") == "not_recorded" else "\n".join(Path(p).stem.rsplit("_", 1)[-1] for p in pair.get("pre", [])),
-                      "Not applicable" if lfp_only else "Not recorded" if pair.get("ramp_status", {}).get("post") == "not_recorded" else "\n".join(Path(p).stem.rsplit("_", 1)[-1] for p in pair.get("post", [])),
+                      reg_str,
+                      "Not applicable" if unpatched else "Not recorded" if pair.get("ramp_status", {}).get("pre") == "not_recorded" else "\n".join(Path(p).stem.rsplit("_", 1)[-1] for p in pair.get("pre", [])),
+                      "Not applicable" if unpatched else "Not recorded" if pair.get("ramp_status", {}).get("post") == "not_recorded" else "\n".join(Path(p).stem.rsplit("_", 1)[-1] for p in pair.get("post", [])),
                       "Yes" if pair.get("explicitly_confirmed") else "No — edit",
                       pair.get("alignment_status", "not processed")]
             for col, value in enumerate(values):
                 self.pair_table.setItem(row, col, read_only_item(value))
-            for col, value in ((2, pair.get("video", "")), (3, pair["wavesurfer"]),
+            for col, value in ((2, pair.get("video") or pair.get("session_folder") or ""), (3, pair["wavesurfer"]),
                                (6, "\n".join(pair.get("pre", []))), (7, "\n".join(pair.get("post", [])))):
                 self.pair_table.item(row, col).setToolTip(value)
         self.pair_table.resizeRowsToContents()
@@ -1855,6 +2204,8 @@ class InfusionWindow(QWidget):
             if key in selected["values"]:
                 edit.setText(str(selected["values"][key]))
         self.whole_region.setText(str(selected["values"].get("whole_cell_region_default", "")))
+        self.lfp_region_default.setText(str(selected["values"].get("lfp_region_default", "")))
+        self.fp_region_default.setText(str(selected["values"].get("fp_region_default", "")))
         self.import_provenance = selected
         self.log_view.appendPlainText(f"Imported Information row {selected['provenance']['excel_row']} (original workbook unchanged).")
 
@@ -2205,10 +2556,16 @@ class InfusionWindow(QWidget):
         try:
             pair = deepcopy(self.pairs[row])
             raw = pair["raw_cell_id"]
-            if pair.get("recording_mode", "vm_lfp") == "vm_lfp":
+            if raw is not None and mode_has_vm(pair.get("recording_mode", "vm_lfp")):
                 pair["lfp_region"] = self.dataset["cells"][raw]["metadata"]["brain_regions"].get("lfp") or pair.get("lfp_region", "")
+            defaults = dict(
+                lfp_region=self.lfp_region_default.text().strip(),
+                fp_region=self.fp_region_default.text().strip(),
+                fp_red_virus=self.fp_red_virus_default.text().strip(),
+                fp_green_virus=self.fp_green_virus_default.text().strip(),
+            )
             dialog = PairingDialog(self.dataset["cells"], self.mouse.text(), self, pair, self.ramp_pool,
-                                   self.pairs[:row])
+                                   self.pairs[:row], defaults=defaults)
             if dialog.exec_() == QDialog.Accepted:
                 self.confirm_pair(row, dialog.pair)
         except Exception:
@@ -2217,38 +2574,42 @@ class InfusionWindow(QWidget):
     def confirm_pair(self, row, pair):
         if self.pair_is_processed(row):
             raise ValueError("Recording type and pairing are locked after processing starts")
-        if pair.get("recording_mode", "vm_lfp") != self.pairs[row].get("recording_mode", "vm_lfp"):
-            raise ValueError("Remove the unprocessed row and add it under the correct recording type")
+        old_patched = mode_has_vm(self.pairs[row].get("recording_mode", "vm_lfp"))
+        new_patched = mode_has_vm(pair.get("recording_mode", "vm_lfp"))
+        if old_patched != new_patched:
+            raise ValueError("Remove the unprocessed row and add it under the correct patched/unpatched type")
         for i, other in enumerate(self.pairs):
             if i == row:
                 continue
             if other["wavesurfer"] == pair["wavesurfer"] or (other["raw_cell_id"], other.get("session_id")) == (pair["raw_cell_id"], pair["session_id"]):
                 raise ValueError("This behavior recording / session already has a pairing")
-            if other.get("video") and Path(other["video"]).resolve() == Path(pair["video"]).resolve():
+            if other.get("video") and pair.get("video") and Path(other["video"]).resolve() == Path(pair["video"]).resolve():
                 raise ValueError("This video is already paired to another recording")
         raw = pair["raw_cell_id"]
-        region = pair["lfp_region"]
-        if pair.get("recording_mode") == "lfp_only":
-            if raw is not None or not region.strip():
-                raise ValueError("LFP-only pairings require an LFP region and no raw cell ID")
+        region = pair.get("lfp_region", "")
+        mode = pair.get("recording_mode", "vm_lfp")
+        if not mode_has_vm(mode):
+            if raw is not None or (mode_has_lfp(mode) and not region.strip()):
+                raise ValueError("Unpatched LFP pairings require an LFP region and no raw cell ID")
             pair["ramp_status"] = dict(pre="not_applicable", post="not_applicable")
             self.pairs[row] = pair
             self.unsaved_changes = True
             self.update_status()
             return
-        old_region = self.dataset["cells"][raw]["metadata"]["brain_regions"].get("lfp")
-        if old_region and old_region != region:
-            if any(self.pair_is_processed(i) for i, p in enumerate(self.pairs) if p["raw_cell_id"] == raw):
-                raise ValueError("LFP region is locked after processing. All sessions of a raw cell must agree.")
-            answer = QMessageBox.question(self, "Update this cell's LFP region",
-                f"Change raw cell {raw} from {old_region} to {region} for all of its pairing rows?",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-            if answer != QMessageBox.Yes:
-                return
-        self.dataset["cells"][raw]["metadata"]["brain_regions"]["lfp"] = region
-        for existing in self.pairs:
-            if existing["raw_cell_id"] == raw:
-                existing["lfp_region"] = region
+        if mode_has_lfp(mode):
+            old_region = self.dataset["cells"][raw]["metadata"]["brain_regions"].get("lfp")
+            if old_region and old_region != region:
+                if any(self.pair_is_processed(i) for i, p in enumerate(self.pairs) if p["raw_cell_id"] == raw):
+                    raise ValueError("LFP region is locked after processing. All sessions of a raw cell must agree.")
+                answer = QMessageBox.question(self, "Update this cell's LFP region",
+                    f"Change raw cell {raw} from {old_region} to {region} for all of its pairing rows?",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+                if answer != QMessageBox.Yes:
+                    return
+            self.dataset["cells"][raw]["metadata"]["brain_regions"]["lfp"] = region
+            for existing in self.pairs:
+                if existing["raw_cell_id"] == raw:
+                    existing["lfp_region"] = region
         self.pairs[row] = pair
         self.unsaved_changes = True
         self.update_status()
@@ -2274,7 +2635,7 @@ class InfusionWindow(QWidget):
             mode = pair.get("recording_mode", "vm_lfp")
             if mode not in RECORDING_MODES:
                 raise ValueError("Unknown pairing recording type")
-            if mode == "vm_lfp":
+            if mode_has_vm(mode):
                 self.require_patched_cell(pair["raw_cell_id"])
                 for period in ("pre", "post"):
                     absent = pair.get("ramp_status", {}).get(period) == "not_recorded"
@@ -2283,9 +2644,9 @@ class InfusionWindow(QWidget):
                     if not absent and not pair.get(period):
                         raise ValueError(f"Select {period.upper()} ramps or explicitly confirm Not recorded")
             elif pair.get("raw_cell_id") is not None or pair.get("pre") or pair.get("post"):
-                raise ValueError("LFP-only sessions have no cell ID or patch ramps")
-            if not pair.get("lfp_region"):
-                raise ValueError("Enter LFP region for every recording in Session pairing")
+                raise ValueError("Unpatched sessions have no cell ID or patch ramps")
+            if mode_has_lfp(mode) and not pair.get("lfp_region"):
+                raise ValueError("Enter LFP region for every recording with LFP enabled")
 
     def start_ramps(self):
         if not self.idle_for_edit():
@@ -2293,7 +2654,7 @@ class InfusionWindow(QWidget):
         try:
             self.validate_pairings()
             items = [(row, period) for row, pair in enumerate(self.pairs)
-                     if pair.get("recording_mode", "vm_lfp") == "vm_lfp" for period in ("pre", "post")
+                     if mode_has_vm(pair.get("recording_mode", "vm_lfp")) for period in ("pre", "post")
                      if pair.get("ramp_status", {}).get(period) != "not_recorded"]
             if not items:
                 self.tabs.setCurrentIndex(5)
@@ -2338,7 +2699,7 @@ class InfusionWindow(QWidget):
         try:
             self.validate_pairings()
             if any(pair.get("ramp_status", {}).get(period) not in {"accepted", "not_recorded"} for pair in self.pairs
-                   if pair.get("recording_mode", "vm_lfp") == "vm_lfp" for period in ("pre", "post")):
+                   if mode_has_vm(pair.get("recording_mode", "vm_lfp")) for period in ("pre", "post")):
                 raise ValueError("Accept QC for each recorded ramp, or confirm Not recorded in session pairing")
             if not self.output.text().strip():
                 self.choose_output()
@@ -2359,7 +2720,7 @@ class InfusionWindow(QWidget):
         self.pending = draft
         draft["row"] = row
         draft["pair"] = deepcopy(self.pairs[row])
-        if draft["pair"].get("recording_mode", "vm_lfp") == "vm_lfp":
+        if mode_has_vm(draft["pair"].get("recording_mode", "vm_lfp")):
             for period in ("pre", "post"):
                 if draft["pair"].get("ramp_status", {}).get(period) == "not_recorded":
                     draft.setdefault("ramps", {})[period] = missing_ramp()
@@ -2376,7 +2737,23 @@ class InfusionWindow(QWidget):
             pair = draft["pair"]
             def prepare(log, cancel):
                 log(f"Reading paired behavior recording: {pair['wavesurfer']}")
-                if pair.get("recording_mode") == "lfp_only":
+                mode = pair.get("recording_mode", "vm_lfp")
+                fp_raw = pair.get("fp_params")
+                fp_enabled = bool(fp_raw and (fp_raw.get("red_enabled") or fp_raw.get("green_enabled")))
+                if fp_enabled or mode_has_fp(mode) or mode not in {"vm_lfp", "lfp_only"}:
+                    fp_cfg = FPDemodParameters(**fp_raw) if fp_raw else FPDemodParameters()
+                    has_folder = bool(pair.get("session_folder") or pair.get("video"))
+                    recording = read_behavior_recording(
+                        pair["wavesurfer"],
+                        include_vm=mode_has_vm(mode),
+                        include_lfp=mode_has_lfp(mode),
+                        fp_params=fp_cfg,
+                        require_do3=has_folder,
+                        require_do2=False,
+                        cancel=cancel,
+                        log=log,
+                    )
+                elif mode == "lfp_only":
                     recording = read_recording(pair["wavesurfer"], "behavior", recording_mode="lfp_only")
                 else:
                     recording = read_recording(pair["wavesurfer"], "behavior")
@@ -2389,7 +2766,32 @@ class InfusionWindow(QWidget):
     def behavior_ready(self, row, recording):
         draft = self.session_drafts[row]
         draft.update(wavesurfer=next(iter(recording["sweeps"].values())), ws_run_clock=recording["clock_at_run_start"])
-        self.start_tracking(draft)
+        pair = draft["pair"]
+        if not pair.get("has_video", bool(pair.get("video"))):
+            self.align_without_video_session(draft)
+        else:
+            self.start_tracking(draft)
+
+    def align_without_video_session(self, pending):
+        pair = pending["pair"]
+        def work(log, cancel):
+            log("Aligning WaveSurfer and session logs (no video)...")
+            check_cancel(cancel)
+            metadata = dict(pair["recording_info"], source_pairing=pair, ws_clock_at_run_start=pending["ws_run_clock"])
+            metadata.update(
+                recording_mode=pair.get("recording_mode", "fp_only"),
+                lfp_region=pair.get("lfp_region", ""),
+                source_recording_id=Path(pair["wavesurfer"]).stem,
+            )
+            if not mode_has_vm(metadata["recording_mode"]):
+                metadata["intrinsic_status"] = "not_applicable_no_patch"
+            folder = pair.get("session_folder") or None
+            session = build_aligned_session(
+                None, None, pending["wavesurfer"], None, metadata,
+                pending["parameters"], session_folder=folder,
+            )
+            return restore_exclusions(session, pending)
+        self.work(work, self.review_alignment)
 
     def start_tracking(self, pending):
         self.bridge.pair = pending["pair"]
@@ -2453,13 +2855,23 @@ class InfusionWindow(QWidget):
                 cells={cell_id: dict(cell, sessions=dict(cell["sessions"], **{pair["session_id"]: session}))})
             link_followup(provisional, cell_id, reference_id, pair["session_id"], pair.get("baseline_offset_s"))
         self.pending["aligned_session"] = session
-        for name, value in self.pending.get("tracking_context", {}).items():
-            setattr(self.bridge, name, value)
         self.bridge.pair = self.pending["pair"]
         self.bridge.aligned_session = session
-        self.bridge.result = qc_video_result(session)
-        self.bridge.set_busy(False)
-        self.bridge.open_aligned_qc(session, allow_accept=True)
+        if has_video(session):
+            for name, value in self.pending.get("tracking_context", {}).items():
+                setattr(self.bridge, name, value)
+            self.bridge.result = qc_video_result(session)
+            self.bridge.set_busy(False)
+            self.bridge.open_aligned_qc(session, allow_accept=True)
+        else:
+            qc = InfusionQC(session, self, None, allow_accept=True)
+            qc.review_closed.connect(lambda: self.alignment_closed(session))
+            qc.accepted.connect(lambda: self.accept_session(session))
+            self.bridge.qc_windows.append(qc)
+            qc.setAttribute(Qt.WA_DeleteOnClose)
+            qc.destroyed.connect(partial(self.bridge.forget_qc, qc))
+            qc.show()
+            qc.raise_()
         self.update_status()
 
     def alignment_closed(self, session):
@@ -2480,20 +2892,23 @@ class InfusionWindow(QWidget):
         try:
             pending = self.pending
             pair = pending["pair"]
-            if pair.get("recording_mode") == "lfp_only":
+            mode = pair.get("recording_mode", "vm_lfp")
+            if mode == "lfp_only":
                 add_lfp_session(self.dataset, pair["session_id"], session)
+            elif mode in {"fp_only", "lfp_fp"}:
+                add_fp_session(self.dataset, pair["session_id"], session)
             else:
                 add_session(self.dataset, pair["raw_cell_id"], pair["session_id"], session,
                             pending["ramps"]["pre"], pending["ramps"]["post"])
                 if pair.get("baseline_reference_session_id"):
-                    self.dataset["metadata"]["schema_version"] = "infusion_intermediate_v4"
+                    self.dataset["metadata"]["schema_version"] = "infusion_intermediate_v5"
             self.unsaved_changes = True
             self.bridge.close_qc_windows()
             self.bridge.can_refine = False
             self.bridge.pair = None
             self.pending = None
             self.finish_item("accepted")
-            self.save_status.setText("Accepted sessions are in memory. Save / reopen publishes patched and LFP-only sessions together.")
+            self.save_status.setText("Accepted sessions are in memory. Save / reopen publishes patched, LFP-only, and FP sessions together.")
         except Exception:
             self.error(traceback.format_exc())
 
@@ -2522,7 +2937,7 @@ class InfusionWindow(QWidget):
                                 + ("\nUnfinished numerical drafts remain in memory only; they cannot be resumed from this HDF5." if self.unsaved_changes else ""))
         self.log_view.appendPlainText(f"Saved {path}")
         cache_root = Path(self.bridge.cache_root.text()).resolve()
-        if any((session["video"]["cam0"]["source_paths"].get("cache_dir") or "").lower().startswith(str(cache_root).lower())
+        if any(has_video(session) and (session["video"]["cam0"]["source_paths"].get("cache_dir") or "").lower().startswith(str(cache_root).lower())
                for _, _, session in iter_sessions(self.dataset)):
             self.work(lambda log, cancel: cleanup_verified_infusion_caches(path, cache_root, log),
                       lambda results: self.log_view.appendPlainText(
@@ -2590,28 +3005,30 @@ class InfusionWindow(QWidget):
         self.work(load, choose)
 
     def inspect_saved(self, dataset, source_path=None):
-        sessions = {(f"Cell {cell_id}" if cell_id is not None else "LFP only — no patch") + f" / {session_id}":
+        sessions = {(f"Cell {cell_id}" if cell_id is not None else RECORDING_MODES.get(session.get("metadata", {}).get("recording_mode", "lfp_only"), "Unpatched")) + f" / {session_id}":
                     (cell_id, session_id, session) for cell_id, session_id, session in iter_sessions(dataset)}
         label, ok = QInputDialog.getItem(self, "Saved session", "Select QC", list(sessions), 0, False)
         if not ok:
             return
         cell_id, session_id, session = sessions[label]
-        paths = session["video"]["cam0"]["source_paths"]
-        video = paths.get("source_video") or paths.get("local_video")
-        if not Path(video).is_file():
-            video, _ = QFileDialog.getOpenFileName(self, "Locate the same cam0 video for playback (no retracking)", "", "Video (*.avi)")
-            if not video:
-                return
-            # A relocated playback file is explicit user input, not an identity-matching change.
-        expected = session["video"]["cam0"]["source_identity"]
-        actual = video_identity(video)
-        if actual["size"] != expected["size"] or actual["edge_sha256"] != expected["edge_sha256"]:
-            raise ValueError("Selected playback video does not match saved source size/content fingerprint")
-        cap = cv2.VideoCapture(video)
-        count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        cap.release()
-        if count != len(session["video"]["cam0"]["frames"]):
-            raise ValueError("Playback video header frame count differs from saved QC")
+        video = None
+        if has_video(session):
+            paths = session["video"]["cam0"]["source_paths"]
+            video = paths.get("source_video") or paths.get("local_video")
+            if not Path(video).is_file():
+                video, _ = QFileDialog.getOpenFileName(self, "Locate the same cam0 video for playback (no retracking)", "", video_file_filter())
+                if not video:
+                    return
+                # A relocated playback file is explicit user input, not an identity-matching change.
+            expected = session["video"]["cam0"]["source_identity"]
+            actual = video_identity(video)
+            if actual["size"] != expected["size"] or actual["edge_sha256"] != expected["edge_sha256"]:
+                raise ValueError("Selected playback video does not match saved source size/content fingerprint")
+            cap = cv2.VideoCapture(video)
+            count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            cap.release()
+            if count != len(session["video"]["cam0"]["frames"]):
+                raise ValueError("Playback video header frame count differs from saved QC")
         # This viewer owns the reopened whole mouse and a separate save worker.
         # Never replace dataset/pending/bridge state belonging to the active queue.
         from .infusion_saved_qc import SavedInfusionQC

@@ -4,6 +4,7 @@ import shutil
 from pathlib import Path
 
 from .infusion_dataset import iter_sessions, load_dataset
+from .infusion_signals import has_video
 from .video_storage import cache_lock, file_digest, read_json, video_identity
 
 
@@ -17,6 +18,8 @@ def cleanup_verified_infusion_caches(h5_path, cache_root, log=lambda message: No
     root = Path(cache_root).resolve()
     results = []
     for cell_id, session_id, session in iter_sessions(dataset):
+        if not has_video(session):
+            continue
         camera = session["video"]["cam0"]
         stored = camera["source_paths"].get("cache_dir")
         if not stored:

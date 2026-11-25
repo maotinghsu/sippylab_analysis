@@ -17,6 +17,7 @@ from .infusion_group_ap import APRemovalParameters, recording_key
 from .infusion_pupil_cleanup import PupilCleanupParameters
 from .infusion_group_movement import (MovementParameters, MovementGroupParameters,
     review_signature, MOVEMENT_TYPES)
+from .infusion_group_fp import FPAnalysisParameters
 
 
 _PYTEST_SETTINGS_DIR = None
@@ -132,8 +133,10 @@ class GroupSettings:
         self.store.remove("movement_parameters_v1")
         self.store.remove("membrane_parameters_v1")
         self.store.remove("movement_group_parameters_v1")
+        self.store.remove("movement_group_parameters_v2")
         self.store.remove("first_characterization_criteria_v1")
         self.store.remove("pupil_comparison_parameters_v1")
+        self.store.remove("fp_parameters_v1")
         self.store.sync()
 
     def load_ap(self, row):
@@ -181,17 +184,21 @@ class GroupSettings:
         self.store.sync()
 
     def load_movement_group(self):
-        try:
-            saved = json.loads(self.store.value("movement_group_parameters_v1", "{}"))
-            parameters = MovementGroupParameters(**saved)
-            parameters.validate()
-            return parameters
-        except (TypeError, ValueError):
-            return MovementGroupParameters()
+        for key in ("movement_group_parameters_v2", "movement_group_parameters_v1"):
+            if not self.store.contains(key):
+                continue
+            try:
+                saved = json.loads(self.store.value(key, "{}"))
+                parameters = MovementGroupParameters.from_value(saved)
+                parameters.validate()
+                return parameters
+            except (TypeError, ValueError):
+                pass
+        return MovementGroupParameters()
 
     def save_movement_group(self, parameters):
         parameters.validate()
-        self.store.setValue("movement_group_parameters_v1", json.dumps(asdict(parameters)))
+        self.store.setValue("movement_group_parameters_v2", json.dumps(asdict(parameters)))
         self.store.sync()
 
     def load_movement_reviews(self, row, parameters):
@@ -278,4 +285,22 @@ class GroupSettings:
             if payload[key] is not None and (not np.isfinite(payload[key]) or payload[key] < 0):
                 raise ValueError("Treatment doses must be finite and nonnegative")
         self.store.setValue("pupil_comparison_parameters_v1", json.dumps(payload))
+        self.store.sync()
+
+    def load_fp(self):
+        defaults = asdict(FPAnalysisParameters())
+        try:
+            saved = json.loads(self.store.value("fp_parameters_v1", "{}"))
+            if isinstance(saved, dict):
+                candidate = {key: saved.get(key, val) for key, val in defaults.items()}
+                params = FPAnalysisParameters(**candidate)
+                params.validate()
+                return params
+        except (TypeError, ValueError):
+            pass
+        return FPAnalysisParameters()
+
+    def save_fp(self, parameters):
+        parameters.validate()
+        self.store.setValue("fp_parameters_v1", json.dumps(asdict(parameters)))
         self.store.sync()

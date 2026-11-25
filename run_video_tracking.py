@@ -13,7 +13,7 @@ import sys
 
 # Import shared filesystem helpers without importing the analysis package/Qt.
 sys.path.insert(0, str(Path(__file__).parent / "sippylab_analysis"))
-from video_storage import cache_lock, _io_path
+from video_storage import VIDEO_EXTENSIONS, cache_lock, _io_path
 from video_dlc import dlc_config_path
 
 
@@ -65,11 +65,14 @@ def track_video(request):
     print(f"Model: {model_path}; iteration {project['iteration']}; shuffle {shuffle}", flush=True)
     # A previous run's saved config may be selected after cancelled retraining.
     # Keep it immutable and prevent DLC from relocating its project into outputs.
+    videotype = video.suffix.lower()
+    if videotype not in VIDEO_EXTENSIONS:
+        raise ValueError(f"Unsupported video format {videotype!r}; expected {VIDEO_EXTENSIONS}.")
     with dlc_config_path(model_path, project["project_path"]) as active_config:
-        deeplabcut.analyze_videos(str(active_config), [str(video)], videotype=".avi",
+        deeplabcut.analyze_videos(str(active_config), [str(video)], videotype=videotype,
                                   save_as_csv=False, shuffle=shuffle,
                                   destfolder=str(output))
-        deeplabcut.filterpredictions(str(active_config), [str(video)], videotype=".avi",
+        deeplabcut.filterpredictions(str(active_config), [str(video)], videotype=videotype,
                                      save_as_csv=False, shuffle=shuffle,
                                      destfolder=str(output))
     filtered = list(output.glob(video.stem + "*_filtered.h5"))

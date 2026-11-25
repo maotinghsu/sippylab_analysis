@@ -24,7 +24,8 @@ from .infusion_group_resistance_gui import ResistancePanel
 from .infusion_group_ap import APRemovalParameters, parameters_for_row, recording_key
 from .infusion_group_movement import (MOVEMENT_TYPES, MovementParameters, load_movement_review,
     MovementGroupParameters, build_movement_groups, attach_followup_movement_groups,
-    load_movement_detail, rebaseline_movement_records, review_signature)
+    load_movement_detail, rebaseline_movement_records, reperiod_movement_records,
+    review_signature, movement_period_labels)
 from .infusion_dataset import load_dataset, get_session
 from .infusion_group_tracking_gui import GroupTrackingPreview
 from .infusion_figure_gui import FigurePopup, dockify
@@ -34,8 +35,11 @@ from .infusion_group_membership import (GroupExclusions, cell_identity, lfp_iden
     is_none_group_value)
 from .infusion_group_ramp_exclusions import RampGroupExclusions
 from .infusion_group_ramp_comparison import compatible_ramp_groups
-from .video_storage import video_identity
+from .video_storage import video_identity, video_file_filter
 from .infusion_group_categories_gui import CategoryWorkflow, CATEGORIES
+from .infusion_group_fp import FPAnalysisParameters, analyze_fp_datasets
+from .infusion_group_fp_plots import save_fp_group_results
+from .infusion_group_fp_gui import FPAnalysisController
 
 
 CASCADE_LEVELS = (
@@ -370,8 +374,8 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
             button.clicked.connect(action)
             buttons.addWidget(button)
             self.edit_controls.append(button)
-        self.table = QTableWidget(0, 16)
-        self.table.setHorizontalHeaderLabels(["Vm", "LFP", "Ramp", "Movement", "Mouse", "Date", "Cell", "Type", "Treatment / dose", "Vm / LFP region", "PRE ramp", "POST ramp", "Recording trial", "Version conflict", "Source file", "Group exclusion"])
+        self.table = QTableWidget(0, 18)
+        self.table.setHorizontalHeaderLabels(["Vm", "LFP", "Ramp", "Movement", "Mouse", "Date", "Cell", "Type", "Treatment / dose", "Vm / LFP region", "PRE ramp", "POST ramp", "Recording trial", "Version conflict", "Source file", "Group exclusion", "FP", "FP virus / region"])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.itemChanged.connect(self.invalidate)
@@ -424,8 +428,8 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                 self.movement_results_note = QLabel(
                     "Select Movement for the recordings in Datasets, review whisker and face events "
                     "for each recording, then click Analyze selected recordings to build the groups. "
-                    "Early averages events 0–1 min after final infusion offset; "
-                    "Late averages events in the last 1 min of the recording (typically 2–3 min after infusion) when count ≥ minimum.")
+                    "PRE uses the full pre-infusion recording; Early (default 0–1.5 min) and Late "
+                    "(default 1.5 min–end of session) after final infusion offset can be edited below.")
                 self.movement_results_note.setWordWrap(True)
                 layout.addWidget(self.movement_results_note)
                 movement_run = QPushButton("Analyze selected recordings to build movement groups")
@@ -434,10 +438,9 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                 self.edit_controls.append(movement_run)
                 controls = QHBoxLayout()
                 layout.addLayout(controls)
-                controls.addWidget(QLabel("Minimum events per Vm cell / LFP trial / rate mouse and Early/Late period"))
+                controls.addWidget(QLabel("Minimum events per Vm cell / LFP trial / rate mouse and period"))
                 self.movement_min_events = QSpinBox()
                 self.movement_min_events.setRange(1, 1000000)
-                self.movement_min_events.setValue(self._movement_group_parameters.min_events_per_unit_period)
                 self.movement_min_events.valueChanged.connect(self.movement_group_criteria_changed)
                 controls.addWidget(self.movement_min_events)
                 saved_movement = self.settings.load_movement()
@@ -457,11 +460,48 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                 self.movement_baseline_end.setValue(saved_movement["epoch_baseline_end_s"])
                 self.movement_baseline_end.valueChanged.connect(self.movement_group_baseline_changed)
                 controls.addWidget(self.movement_baseline_end)
-                apply = QPushButton("Apply minimum / baseline to movement groups")
+                period_controls = QHBoxLayout()
+                layout.addLayout(period_controls)
+                period_controls.addWidget(QLabel("Early (min after infusion)"))
+                self.movement_early_start = QDoubleSpinBox()
+                self.movement_early_start.setDecimals(2)
+                self.movement_early_start.setRange(0.0, 1440.0)
+                self.movement_early_start.setSingleStep(0.25)
+                self.movement_early_start.valueChanged.connect(self.movement_group_criteria_changed)
+                period_controls.addWidget(self.movement_early_start)
+                period_controls.addWidget(QLabel("to"))
+                self.movement_early_end = QDoubleSpinBox()
+                self.movement_early_end.setDecimals(2)
+                self.movement_early_end.setRange(0.01, 1440.0)
+                self.movement_early_end.setSingleStep(0.25)
+                self.movement_early_end.valueChanged.connect(self.movement_group_criteria_changed)
+                period_controls.addWidget(self.movement_early_end)
+                period_controls.addWidget(QLabel("Late (min after infusion)"))
+                self.movement_late_start = QDoubleSpinBox()
+                self.movement_late_start.setDecimals(2)
+                self.movement_late_start.setRange(0.0, 1440.0)
+                self.movement_late_start.setSingleStep(0.25)
+                self.movement_late_start.valueChanged.connect(self.movement_group_criteria_changed)
+                period_controls.addWidget(self.movement_late_start)
+                period_controls.addWidget(QLabel("to"))
+                self.movement_late_to_end = QCheckBox("End of session")
+                self.movement_late_to_end.toggled.connect(self.movement_late_to_end_changed)
+                period_controls.addWidget(self.movement_late_to_end)
+                self.movement_late_end = QDoubleSpinBox()
+                self.movement_late_end.setDecimals(2)
+                self.movement_late_end.setRange(0.01, 1440.0)
+                self.movement_late_end.setSingleStep(0.25)
+                self.movement_late_end.valueChanged.connect(self.movement_group_criteria_changed)
+                period_controls.addWidget(self.movement_late_end)
+                apply = QPushButton("Apply movement group settings")
                 apply.clicked.connect(self.apply_movement_group_minimum)
-                controls.addWidget(apply)
-                self.edit_controls.extend([self.movement_min_events, self.movement_baseline_start,
-                                          self.movement_baseline_end, apply])
+                period_controls.addWidget(apply)
+                self._restore_movement_group_controls(self._movement_group_parameters)
+                self.edit_controls.extend([
+                    self.movement_min_events, self.movement_baseline_start, self.movement_baseline_end,
+                    self.movement_early_start, self.movement_early_end, self.movement_late_start,
+                    self.movement_late_to_end, self.movement_late_end, apply,
+                ])
             if key == "vm":
                 self.add_period_controls(layout, key)
                 controls = QHBoxLayout()
@@ -596,7 +636,7 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                     "Half-open bins aligned to first measured infusion onset, including PRE and infusion. "
                     "Rates use valid exposure; low-coverage bins are unavailable. "
                     "Uses only the first infusion per treatment in each mouse (allowing the first recording after switching treatment, e.g. Saline to Cocaine). "
-                    "The Early/Late event minimum does not apply to these intervals."
+                    "The PRE/Early/Late event minimum does not apply to these intervals."
                     if key == "movement_rates" else
                     "Half-open bins aligned to first measured infusion onset, including PRE and infusion. "
                     "Rates use valid exposure; low-coverage bins are unavailable. "
@@ -860,6 +900,7 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
             preview = SavedCellTestPreview(kind, self)
             self.pages[kind].addWidget(preview)
             self.saved_test_previews[kind] = preview
+        self.fp_controller = FPAnalysisController(self)
         self.status = QLabel("Load intermediate datasets to begin.")
         self.status.setWordWrap(True)
         root.addWidget(self.status)
@@ -1010,6 +1051,42 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
             pass
         self.movement_group_criteria_changed()
 
+    def movement_group_parameters(self):
+        return MovementGroupParameters(
+            min_events_per_unit_period=self.movement_min_events.value(),
+            early_start_min=self.movement_early_start.value(),
+            early_end_min=self.movement_early_end.value(),
+            late_start_min=self.movement_late_start.value(),
+            late_end_min=None if self.movement_late_to_end.isChecked() else self.movement_late_end.value(),
+        )
+
+    def _restore_movement_group_controls(self, parameters):
+        mgp = MovementGroupParameters.from_value(parameters)
+        widgets = (
+            self.movement_min_events, self.movement_early_start, self.movement_early_end,
+            self.movement_late_start, self.movement_late_to_end, self.movement_late_end,
+        )
+        for widget in widgets:
+            widget.blockSignals(True)
+        try:
+            self.movement_min_events.setValue(int(mgp.min_events_per_unit_period))
+            self.movement_early_start.setValue(float(mgp.early_start_min))
+            self.movement_early_end.setValue(float(mgp.early_end_min))
+            self.movement_late_start.setValue(float(mgp.late_start_min))
+            to_end = mgp.late_end_min is None
+            self.movement_late_to_end.setChecked(to_end)
+            self.movement_late_end.setEnabled(not to_end)
+            self.movement_late_end.setValue(
+                max(3.0, float(mgp.late_start_min) + 1.5) if to_end else float(mgp.late_end_min)
+            )
+        finally:
+            for widget in widgets:
+                widget.blockSignals(False)
+
+    def movement_late_to_end_changed(self, checked):
+        self.movement_late_end.setEnabled(not checked)
+        self.movement_group_criteria_changed()
+
     def movement_group_criteria_changed(self, *_):
         result = self.results.get("movement")
         self._movement_group_dirty = True
@@ -1017,12 +1094,12 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         if result is not None:
             for key in ("movement_results", "movement_results_individual", "movement_results_compare"):
                 self.clear_preview(key)
-        self.movement_results_note.setText("Minimum or Vm/LFP baseline changed. Apply to refresh movement groups and exports.")
+        self.movement_results_note.setText("Minimum, Early/Late periods, or Vm/LFP baseline changed. Apply to refresh movement groups and exports.")
 
     def apply_movement_group_minimum(self):
         result = self.results.get("movement")
         try:
-            parameters = MovementGroupParameters(self.movement_min_events.value())
+            parameters = self.movement_group_parameters()
             parameters.validate()
             mp = self.movement_parameters()
             mp.validate()
@@ -1034,7 +1111,7 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         self.settings.save_movement(mp)
         self._movement_group_dirty = False
         if result is None:
-            self.movement_results_note.setText("Minimum and Vm/LFP baseline saved. Analyze selected recordings to build movement groups.")
+            self.movement_results_note.setText("Movement group settings saved. Analyze selected recordings to build movement groups.")
             return
         prev_mp = result.get("movement_parameters") or {}
         target_baseline = (float(mp.epoch_baseline_start_s), float(mp.epoch_baseline_end_s))
@@ -1053,6 +1130,29 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
             except ValueError as error:
                 self.show_error(str(error))
                 return
+        def _period_tuple(mgp_obj):
+            obj = MovementGroupParameters.from_value(mgp_obj)
+            return (float(obj.early_start_min), float(obj.early_end_min), float(obj.late_start_min),
+                    None if obj.late_end_min is None else float(obj.late_end_min))
+        target_periods = _period_tuple(parameters)
+        prev_mgp = result.get("movement_group_parameters")
+        prev_periods = _period_tuple(prev_mgp) if prev_mgp is not None else None
+        needs_reperiod = (
+            (prev_periods is not None and prev_periods != target_periods)
+            or any(
+                r.get("movement") and not r.get("linked_followup")
+                and "period_parameters" in r["movement"]
+                and _period_tuple(r["movement"]["period_parameters"]) != target_periods
+                for r in result["records"]
+            )
+        )
+        if needs_reperiod:
+            cov = float(result.get("parameters", {}).get("min_coverage", 0.8))
+            try:
+                reperiod_movement_records(result["records"], parameters, cov)
+            except ValueError as error:
+                self.show_error(str(error))
+                return
         result["movement_parameters"] = asdict(mp)
         result["movement_group_parameters"] = asdict(parameters)
         result["movement_groups"] = build_movement_groups(
@@ -1062,8 +1162,10 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                                         parameters.min_events_per_unit_period, result.get("group_exclusions"))
         self.populate_movement_results()
         self.save_button.setEnabled(self.worker is None and self._display_valid)
+        labels = movement_period_labels(parameters)
         self.status.setText(
             f"Movement groups recalculated (min {parameters.min_events_per_unit_period} events; "
+            f"{labels['early']}, {labels['late']}; "
             f"Vm/LFP baseline {mp.epoch_baseline_start_s:g} to {mp.epoch_baseline_end_s:g} s)."
         )
 
@@ -1241,7 +1343,7 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         self.movement_record.blockSignals(True)
         self.movement_record.clear()
         for index, row in enumerate(self.rows):
-            if self.table.item(index, 3).checkState() == Qt.Checked:
+            if self.table.item(index, 3).checkState() == Qt.Checked and row.get("has_video", True):
                 self.movement_record.addItem(f"{row['mouse_id']} / {row['session_id']}", row)
                 if (row["path"], row["raw_cell_id"], row["session_id"]) == previous_key:
                     self.movement_record.setCurrentIndex(self.movement_record.count()-1)
@@ -1581,8 +1683,8 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
             self.movement_baseline_start.setValue(MovementParameters().epoch_baseline_start_s)
             self.movement_baseline_end.setValue(MovementParameters().epoch_baseline_end_s)
         self._movement_restoring = False
-        self.movement_min_events.setValue(MovementGroupParameters().min_events_per_unit_period)
         self._movement_group_parameters = MovementGroupParameters()
+        self._restore_movement_group_controls(self._movement_group_parameters)
         self._movement_group_dirty = False
         defaults = FirstCharacterizationCriteria()
         auto_widgets = (
@@ -1604,6 +1706,8 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
             widget.blockSignals(False)
         self.pupil_comparison.interval.setValue(1.0)
         self.pupil_comparison.coverage.setValue(80.0)
+        if hasattr(self, "fp_controller"):
+            self.fp_controller.restore(FPAnalysisParameters())
         self.movement_record_changed()
         self.invalidate()
 
@@ -1825,9 +1929,11 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
             elif name and name not in {"min_coverage", "pre_start_s", "pre_end_s", "post_start_s", "post_end_s", "followup_start_s", "followup_end_s"}:
                 categories = {"infusion"}
             elif sender is self.table and args:
-                categories = ({"intrinsic"} if args[0].column() == 2 else {"movement"} if args[0].column() == 3 else {"infusion", "movement"})
+                col = args[0].column()
+                categories = ({"intrinsic"} if col == 2 else {"movement"} if col == 3
+                              else {"fp"} if col == 16 else {"infusion", "movement"})
             else:
-                categories = {"infusion", "movement", "intrinsic"}
+                categories = {"infusion", "movement", "intrinsic", "fp"}
         for category in categories:
             self.results.pop(category, None)
         self._preview_requested.clear()
@@ -1842,6 +1948,8 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                 if self.page_categories.get(key) in categories and key != "ramp":
                     selector.clear()
                     self.clear_preview(key+"_individual")
+            if "fp" in categories and hasattr(self, "fp_controller"):
+                self.fp_controller.clear()
             if "intrinsic" in categories:
                 self.ramp_table.setRowCount(0)
                 with QSignalBlocker(self.ramp_compare_first), QSignalBlocker(self.ramp_compare_second):
@@ -2238,7 +2346,7 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         self.update_group_exclusion_status()
         self.pupil_comparison.set_excluded_mice(self._group_exclusions.excluded_mouse_ids)
         self.resistance_panel.invalidate()
-        self.invalidate(preserve_movement_qc=True, categories={"infusion", "movement", "intrinsic"})
+        self.invalidate(preserve_movement_qc=True, categories={"infusion", "movement", "intrinsic", "fp"})
         self.status.setText("Group exclusions changed. Run the desired category again to refresh its results.")
 
     def clear_group_exclusions(self):
@@ -2267,12 +2375,15 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
 
     def catalog_ready(self, rows):
         previous = {(row["path"], row["raw_cell_id"], row["session_id"]):
-                    [self.table.item(i, col).checkState() == Qt.Checked for col in (0, 1, 2, 3)]
+                    ([self.table.item(i, col).checkState() == Qt.Checked for col in (0, 1, 2, 3)],
+                     self.table.item(i, 16).checkState() == Qt.Checked if self.table.item(i, 16) is not None else False)
                     for i, row in enumerate(self.rows)}
         for row in rows:
             key = (row["path"], row["raw_cell_id"], row["session_id"])
             if key in previous and not row["version_conflict"]:
-                row["include_vm"], row["include_lfp"], row["include_ramp"], row["include_movement"] = previous[key]
+                flags, fp_flag = previous[key]
+                row["include_vm"], row["include_lfp"], row["include_ramp"], row["include_movement"] = flags
+                row["include_fp"] = fp_flag
         self.invalidate()
         for row in rows:
             prior = next((r for r in self.rows if recording_key(r) == recording_key(row)), None)
@@ -2285,6 +2396,8 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         self.clear_tracking_preview()
         self.tracking_selector.clear()
         for row in rows:
+            if not row.get("has_video", True):
+                continue
             self.tracking_selector.addItem(
                 f"{row['mouse_id']} / cell {row['raw_cell_id'] or 'LFP'} / {row['session_id']} / {Path(row['path']).name}",
                 (row["path"], row["raw_cell_id"], row["session_id"]))
@@ -2294,22 +2407,42 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         for index, row in enumerate(rows):
             for col, signal in enumerate(("vm", "lfp", "ramp", "movement")):
                 item = QTableWidgetItem()
-                item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable if signal in {"lfp", "movement"} or row["raw_cell_id"] is not None else Qt.NoItemFlags)
+                enabled = ((signal == "vm" and row.get("has_vm", row["raw_cell_id"] is not None))
+                           or (signal == "lfp" and row.get("has_lfp", True))
+                           or (signal == "ramp" and row["raw_cell_id"] is not None)
+                           or (signal == "movement" and row.get("has_video", True)))
+                item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable if enabled else Qt.NoItemFlags)
                 item.setCheckState(Qt.Checked if row.get("include_"+signal, False) else Qt.Unchecked)
                 self.table.setItem(index, col, item)
-            values = [row["mouse_id"], row["recording_date"], row["raw_cell_id"] or "—", row["cell_type"] or "LFP only",
-                f"{row['treatment']} / {row['dose_mg_kg']} mg/kg", f"{row['vm_region'] or '—'} / {row['lfp_region']}",
+            values = [row["mouse_id"], row["recording_date"], row["raw_cell_id"] or "—",
+                row["cell_type"] or ("FP / LFP" if (row.get("has_fp_red") or row.get("has_fp_green")) else "LFP only"),
+                f"{row['treatment']} / {row['dose_mg_kg']} mg/kg", f"{row['vm_region'] or '—'} / {row['lfp_region'] or '—'}",
                 row["ramp_pre"], row["ramp_post"], trial_fields(row)["trial_label"], "Choose one revision" if row["version_conflict"] else "", row["path"]]
             for col, value in enumerate(values, 4):
                 item = QTableWidgetItem(str(value))
                 item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                 item.setToolTip(str(value))
                 self.table.setItem(index, col, item)
+            fp_item = QTableWidgetItem()
+            has_fp = bool(row.get("has_fp_red") or row.get("has_fp_green"))
+            fp_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable if has_fp else Qt.NoItemFlags)
+            fp_item.setCheckState(Qt.Checked if row.get("include_fp", False) else Qt.Unchecked)
+            self.table.setItem(index, 16, fp_item)
+            fp_parts = []
+            if row.get("has_fp_red"):
+                fp_parts.append(f"R:{row.get('fp_red_virus','?')}/{row.get('fp_red_region','?')}")
+            if row.get("has_fp_green"):
+                fp_parts.append(f"G:{row.get('fp_green_virus','?')}/{row.get('fp_green_region','?')}")
+            fp_lbl = "; ".join(fp_parts) if fp_parts else "—"
+            fp_lbl_item = QTableWidgetItem(fp_lbl)
+            fp_lbl_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            fp_lbl_item.setToolTip(fp_lbl)
+            self.table.setItem(index, 17, fp_lbl_item)
         self._rendering = False
         self.refresh_group_exclusion_controls()
         self.refresh_ap_records()
         self.refresh_movement_records()
-        self.status.setText(f"Loaded {len(rows)} recordings from {len(self.paths)} files. Review Vm/LFP/ramp/movement selections.")
+        self.status.setText(f"Loaded {len(rows)} recordings from {len(self.paths)} files. Review Vm/LFP/ramp/movement/FP selections.")
         for preview in self.saved_test_previews.values():
             preview.set_catalog(rows)
         self.resistance_panel.set_catalog(rows)
@@ -2345,7 +2478,7 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         def ready(prepared):
             session, video = prepared
             if video is None:
-                video, _ = QFileDialog.getOpenFileName(self, "Locate original cam0 video", "", "Video (*.avi)")
+                video, _ = QFileDialog.getOpenFileName(self, "Locate original cam0 video", "", video_file_filter())
                 if not video:
                     return
                 identity = video_identity(video)
@@ -2372,6 +2505,9 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         if category == 'movement' and self.pupil_comparison_active():
             self.pupil_comparison.run()
             return
+        if category == "fp":
+            self._analyze_fp()
+            return
         if category == "qc" or self.worker is not None:
             return
         try:
@@ -2383,7 +2519,7 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                 if category == "movement":
                     raise
                 movement_parameters = MovementParameters()
-            movement_group_parameters = MovementGroupParameters(self.movement_min_events.value())
+            movement_group_parameters = self.movement_group_parameters()
             if category == "movement":
                 movement_group_parameters.validate()
                 self.settings.save_movement(movement_parameters)
@@ -2423,8 +2559,63 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
             movement_group_parameters, analysis_category=category, group_exclusions=exclusions,
             ramp_exclusions=ramp_exclusions), self.analysis_ready)
 
+    def _analyze_fp(self):
+        if self.worker is not None:
+            return
+        try:
+            fp_params = self.fp_controller.parameters()
+            fp_params.validate()
+            self.settings.save_fp(fp_params)
+            try:
+                movement_parameters = self.movement_parameters()
+                movement_parameters.validate()
+            except ValueError:
+                movement_parameters = MovementParameters()
+            movement_group_parameters = self.movement_group_parameters()
+            movement_group_parameters.validate()
+            rows = deepcopy(self.rows)
+            for index, row in enumerate(rows):
+                for col, signal in enumerate(("vm", "lfp", "ramp", "movement")):
+                    row["include_" + signal] = self.table.item(index, col).checkState() == Qt.Checked
+                fp_item = self.table.item(index, 16)
+                row["include_fp"] = fp_item.checkState() == Qt.Checked if fp_item is not None else False
+            validate_selection(category_selection_rows(rows, "fp"))
+            exclusions = self._group_exclusions
+        except RevisionSelectionError as error:
+            self.highlight_revision_conflicts(error.row_indices)
+            self.show_error(str(error))
+            return
+        except ValueError as error:
+            self.show_error(str(error))
+            return
+        self.invalidate(categories={"fp"}, preserve_movement_qc=True)
+        self.status.setText("Running Fiber photometry analysis from saved data...")
+        self.task(
+            lambda log, cancel: analyze_fp_datasets(
+                rows, fp_params, group_exclusions=exclusions,
+                movement_parameters=movement_parameters,
+                movement_group_parameters=movement_group_parameters,
+                log=log, cancel=cancel,
+            ),
+            self._fp_analysis_ready,
+        )
+
+    def _fp_analysis_ready(self, result):
+        self.results["fp"] = result
+        self.tabs.setCurrentWidget(self.category_widgets["fp"])
+        self.result = result
+        self.fp_controller.populate(result)
+        self.status.setText(
+            f"Analyzed {len(result['records'])} FP channel recording(s); "
+            f"{len(result['groups'])} FP group(s); {len(result['dual_channels'])} dual-channel session(s)."
+        )
+        self.category_changed()
+
     def analysis_ready(self, result):
         category = result.get("analysis_category", "all")
+        if category == "fp":
+            self._fp_analysis_ready(result)
+            return
         if category == "all":
             for name in ("movement", "intrinsic", "infusion"):
                 self.analysis_ready(dict(deepcopy(result), analysis_category=name))
@@ -2448,10 +2639,8 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                     self._movement_restoring = False
                 self.settings.save_movement(loaded_mp)
             if "movement_group_parameters" in result:
-                self._movement_group_parameters = MovementGroupParameters(**result["movement_group_parameters"])
-                self.movement_min_events.blockSignals(True)
-                self.movement_min_events.setValue(self._movement_group_parameters.min_events_per_unit_period)
-                self.movement_min_events.blockSignals(False)
+                self._movement_group_parameters = MovementGroupParameters.from_value(result["movement_group_parameters"])
+                self._restore_movement_group_controls(self._movement_group_parameters)
                 self.settings.save_movement_group(self._movement_group_parameters)
         current = asdict(self.parameters())
         try:
@@ -2878,7 +3067,8 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
             self.figure_layout_changed()
             result, figures = deepcopy(self.result), self.save_figures.isChecked()
             ai = figures and self.save_ai.isChecked()
-            self.task(lambda log, cancel: save_group_results(result, folder, figures, cancel, log, save_ai=ai),
+            saver = save_fp_group_results if self.active_category() == "fp" else save_group_results
+            self.task(lambda log, cancel: saver(result, folder, figures, cancel, log, save_ai=ai),
                       lambda path: self.status.setText(f"Saved new group-analysis run: {path}"))
 
     def stop(self):

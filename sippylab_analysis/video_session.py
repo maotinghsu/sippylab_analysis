@@ -13,7 +13,7 @@ import pandas as pd
 from .dlc_kinematics import (compute_pupil_diameter, PUPIL_CLOSE_P,
                              PUPIL_MIN_OPEN_POINTS, PUPIL_CLOSE_MIN_FRAMES,
                              PUPIL_AXIS_RATIO_THRESH)
-from .video_storage import atomic_json, read_json, video_identity, reserve_run, check_cancel
+from .video_storage import atomic_json, read_json, video_identity, reserve_run, check_cancel, is_cam0_video
 
 BODY_PARTS = ("Pupil_up", "Pupil_down", "Pupil_left", "Pupil_right",
               "face_1", "face_2", "face_3", "Whisker_1")
@@ -134,8 +134,8 @@ def load_session(video, log=lambda message: None, cancel=lambda: False,
                  source_identity=None, cache_dir=None, recording_info=None):
     """Decode local video using local sidecars, retaining original source identity."""
     video = Path(video).resolve()
-    if not video.name.lower().endswith("_cam0.avi"):
-        raise ValueError("Select a *_cam0.avi video.")
+    if not is_cam0_video(video):
+        raise ValueError("Select a *_cam0.avi or *_cam0.mp4 video.")
     folder = video.parent
     identity = video_identity(video)
     frames = _read_csv(folder / "VideoTimestamps_cam0.csv",
@@ -217,7 +217,7 @@ def load_session(video, log=lambda message: None, cancel=lambda: False,
         cap.release()
     if decoded != len(frames):
         raise ValueError(f"Frame mismatch: decoded {decoded:,}, timestamps {len(frames):,}, "
-                         f"AVI header {header_count:,}. Analysis stopped; no truncation applied.")
+                         f"Video header {header_count:,}. Analysis stopped; no truncation applied.")
     if video_identity(video) != identity:
         raise ValueError("The source video changed during validation. Stop acquisition before analyzing.")
     warnings = list(replay_warnings)
@@ -226,7 +226,7 @@ def load_session(video, log=lambda message: None, cancel=lambda: False,
         warnings.append(f"Camera clock: {len(camera['gaps'])} gaps consistent with {missing} "
                         "missing acquisition frames (estimate, not a saved-frame mismatch).")
     if header_count != decoded:
-        warnings.append(f"AVI header reports {header_count} frames; actual decode has {decoded}.")
+        warnings.append(f"Video header reports {header_count} frames; actual decode has {decoded}.")
     if pulse_audit and pulse_audit["count"] != decoded:
         warnings.append(f"Camera pulses: {pulse_audit['count']}; saved frames: {decoded}. "
                         "Pulse-count differences alone do not identify dropped frames.")

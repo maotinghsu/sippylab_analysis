@@ -29,6 +29,9 @@ CATEGORIES = {
     "intrinsic": ("Intrinsic property analysis", (("ramp", "Ramp rheobase"),
                     ("resistance", "Passive membrane properties"), ("intrinsic", "Intrinsic properties"), ("optopatch", "Optopatch"),
                     ("traces", "Vm / LFP preview"))),
+    "fp": ("Fiber photometry analysis", (("fp_individual", "Individual & bleaching fit"),
+                    ("fp_group", "Group time-course & bins"), ("fp_compare", "Compare groups"),
+                    ("fp_movement", "Movement-aligned FP"), ("fp_dual", "Dual-channel (Red vs. Green)"))),
 }
 
 
@@ -120,7 +123,7 @@ class CategoryWorkflow:
 
     def add_category_extras(self):
         self.edit_controls.append(self.tabs)
-        for category in ("movement", "infusion", "intrinsic"):
+        for category in ("movement", "infusion", "intrinsic", "fp"):
             outer = self.category_widgets[category].layout()
             actions = QHBoxLayout()
             run = QPushButton("Run " + CATEGORIES[category][0])
@@ -207,14 +210,19 @@ class CategoryWorkflow:
 
     def refresh_native_previews(self):
         self.clear_preview("pupil")
-        self.pupil_comparison.set_catalog(self.rows)
+        video_rows = [r for r in self.rows if r.get("has_video", True)]
+        self.pupil_comparison.set_catalog(video_rows)
         self.pupil_comparison.set_excluded_mice(self._group_exclusions.excluded_mouse_ids)
         for selector in (self.pupil_record, self.selectors["traces"], self.ramp_link_record):
             previous = selector.currentData()
             selector.blockSignals(True)
             selector.clear()
             for row in self.rows:
-                if selector is self.ramp_link_record and row["raw_cell_id"] is None:
+                if selector is self.pupil_record and not row.get("has_video", True):
+                    continue
+                if selector is self.selectors["traces"] and not (row.get("has_vm", True) or row.get("has_lfp", True)):
+                    continue
+                if selector is self.ramp_link_record and (row["raw_cell_id"] is None or not row.get("has_vm", True)):
                     continue
                 selector.addItem(row_label(row), row_identity(row))
             if previous is not None:

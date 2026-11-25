@@ -8,7 +8,7 @@ from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
 
 from .infusion_trimming import (available_scopes, recording_duration, validate_intervals,
                                 apply_exclusions)
-from .infusion_signals import recording_mode
+from .infusion_signals import available_signals
 
 
 class ExclusionEditor(QWidget):
@@ -22,7 +22,9 @@ class ExclusionEditor(QWidget):
         self.session, self.cursor_time = session, cursor_time
         self.duration = recording_duration(session)
         self.scope_labels = available_scopes(session)
-        self.selection_signal = "lfp" if recording_mode(session) == "lfp_only" else "vm"
+        sigs = available_signals(session)
+        self.selection_signal = next((s for s in ("vm", "lfp", "fp_red", "fp_green") if s in sigs), "lfp")
+        selection_names = {"vm": "Vm", "lfp": "LFP", "fp_red": "FP Red", "fp_green": "FP Green"}
         self.history = []
         self.loading = False
         self.changed_since_save = False
@@ -48,7 +50,7 @@ class ExclusionEditor(QWidget):
         self.reason.setPlaceholderText("Required, e.g. cell lost / recording artifact")
         form.addRow("Reason", self.reason)
         layout.addLayout(form)
-        self.select_region = QCheckBox("Show draggable cyan selection on " + ("LFP" if self.selection_signal == "lfp" else "Vm"))
+        self.select_region = QCheckBox("Show draggable cyan selection on " + selection_names.get(self.selection_signal, self.selection_signal))
         self.select_region.setToolTip("Drag the band or its edges; cyan is only a selection, not an exclusion.")
         layout.addWidget(self.select_region)
         self.select_region.toggled.connect(self.display_changed)

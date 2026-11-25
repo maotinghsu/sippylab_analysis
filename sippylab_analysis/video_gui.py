@@ -29,7 +29,8 @@ from .video_session import (load_session, tracking_candidates, validate_tracking
 from .pupil_face_qc import DLC_QC_BODY_COLORS
 from .video_storage import (DEFAULT_CACHE_ROOT, RecordingInfo, parse_recording_info,
                             stage_recording, reserve_session_folder, reserve_run,
-                            publish_tracking, copy_verified, cleanup_cache, cache_lock)
+                            publish_tracking, copy_verified, cleanup_cache, cache_lock,
+                            find_cam0_videos)
 
 from .video_dlc import (check_dlc_environment, dlc_process_environment, DLCUnavailable, unavailable_message,
                         model_selection, tracking_matches_model, newer_trained_config)
@@ -1020,9 +1021,9 @@ class VideoWindow(QWidget):
         if not self.source.text() or not self.output.text():
             return
         folder = Path(self.source.text())
-        videos = sorted(folder.glob("*_cam0.avi"))
+        videos = find_cam0_videos(folder)
         if not videos:
-            QMessageBox.warning(self, "No cam0 video", "This folder contains no *_cam0.avi file.")
+            QMessageBox.warning(self, "No cam0 video", "This folder contains no *_cam0.avi or *_cam0.mp4 file.")
             return
         video = videos[0]
         if len(videos) > 1:

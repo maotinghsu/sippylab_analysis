@@ -13,7 +13,8 @@ from scipy.signal import find_peaks, savgol_filter
 from .pywavesurfer.ws import loadDataFile
 from .ephys_processing import (ws_channel_factors, Intrinsic_property_analyzer,
                                remove_aps_and_interpolate_legacy)
-from .infusion_signals import RECORDING_MODES, waveform_sample_count
+from .infusion_signals import RECORDING_MODES, mode_from_channels, waveform_sample_count
+from .infusion_fp import FPDemodParameters, canonical_fp_region, demodulate_fp_channel, check_cancel
 
 MSN_TYPES = {"msn", "d1", "d2", "undetermined msn"}
 MSN_LEVELS_PA = np.arange(-200, 0, 25, dtype=float)
@@ -197,6 +198,242 @@ def read_recording(path, kind, window_s=None, *, recording_mode="vm_lfp"):
         raise ValueError("No sweeps, or source changed while reading")
     return dict(source=before, kind=kind, sweeps=sweeps,
                 clock_at_run_start=header.get("ClockAtRunStart", np.array([])))
+
+
+def _read_h5_header_meta(handle):
+    """Read WaveSurfer header channel metadata without loading analogScans."""
+    h = handle["header"]
+    fs = float(scalar(h["AcquisitionSampleRate"]))
+    if not np.isfinite(fs) or fs <= 0:
+        raise ValueError("Invalid WaveSurfer acquisition sample rate")
+    units = [str(scalar([u])) for u in np.asarray(h["AIChannelUnits"]).ravel()]
+    scales = np.asarray(h.get("AIChannelScales", []), dtype=float).ravel()
+    active = np.asarray(h.get("IsAIChannelActive", np.ones(len(units)))).ravel().astype(bool)
+    names = [str(scalar([n])).strip() for n in np.asarray(h.get("AIChannelNames", [""] * len(units))).ravel()]
+    devices = [str(scalar([n])) for n in np.asarray(h.get("AIChannelDeviceNames", [""] * len(units))).ravel()]
+    terminals = h.get("AIChannelTerminalIDs")
+    if any(len(vals) != len(units) for vals in (scales, active, names, devices)):
+        raise ValueError("Incomplete WaveSurfer channel units/scales/active-input metadata")
+    if terminals is not None:
+        terminals = np.asarray(terminals).ravel()
+        if len(terminals) != len(units) or not np.isfinite(terminals).all() or not np.equal(terminals, np.rint(terminals)).all():
+            raise ValueError("WaveSurfer terminal IDs must be finite integers, one per configured input")
+        terminals = terminals.astype(int)
+        identities = [(devices[index], int(terminals[index])) for index in np.flatnonzero(active)]
+        if len(set(identities)) != len(identities):
+            raise ValueError("Ambiguous WaveSurfer terminal IDs: duplicate active input on the same device")
+    coefficients = np.asarray(h["AIScalingCoefficients"], dtype=float)
+    if coefficients.ndim != 2:
+        raise ValueError("Expected a two-dimensional AIScalingCoefficients table")
+    clock = np.asarray(h["ClockAtRunStart"]) if "ClockAtRunStart" in h else np.array([])
+    return dict(
+        fs=fs, units=units, scales=scales, active=active, names=names,
+        devices=devices, terminals=terminals, coefficients=coefficients, clock=clock,
+    )
+
+
+def _read_scaled_h5_channel(handle, meta, sweep_name, channel_index):
+    """Stream-read and calibrate one WaveSurfer AI channel (0-based index) without loading all rows."""
+    active_indices = np.flatnonzero(meta["active"]).tolist()
+    if channel_index not in active_indices:
+        raise ValueError(f"WaveSurfer channel {channel_index + 1} is missing or disabled")
+    row = active_indices.index(channel_index)
+    ds = handle[sweep_name]["analogScans"]
+    shape = ds.shape
+    n_active = len(active_indices)
+    if len(shape) != 2 or n_active not in shape:
+        raise ValueError(f"{sweep_name}: analogScans shape {shape} does not match active channels ({n_active})")
+    channels_first = shape[0] == n_active
+    counts = np.asarray(ds[row, :] if channels_first else ds[:, row], dtype=float)
+    n_names = len(meta["names"])
+    coeffs = meta["coefficients"]
+    if coeffs.shape[0] in (n_names, n_active):
+        ci = channel_index if coeffs.shape[0] == n_names else row
+        coeff = coeffs[ci]
+    elif coeffs.shape[1] in (n_names, n_active):
+        ci = channel_index if coeffs.shape[1] == n_names else row
+        coeff = coeffs[:, ci]
+    else:
+        raise ValueError("AIScalingCoefficients dimensions do not match channels")
+    scales = meta["scales"]
+    scale = float(scales[channel_index] if len(scales) == n_names else scales[row])
+    if not np.isfinite(scale) or scale <= 0 or not np.all(np.isfinite(coeff)):
+        raise ValueError(f"Channel {channel_index + 1}: invalid calibration scale/coefficients")
+    return np.polynomial.polynomial.polyval(counts, coeff) / scale
+
+
+def _resolve_optional_channel(meta, aliases, default_index, explicit_position=None):
+    if explicit_position is not None:
+        index = int(explicit_position) - 1
+        if index < 0 or index >= len(meta["names"]):
+            raise ValueError(f"WaveSurfer channel {explicit_position} does not exist (header has {len(meta['names'])})")
+        return index, "explicit_position"
+    matches = [i for i, name in enumerate(meta["names"]) if name.casefold() in aliases]
+    if len(matches) > 1:
+        raise ValueError(f"Ambiguous WaveSurfer channel names for {sorted(aliases)}")
+    if matches:
+        return matches[0], "recorded_channel_names"
+    if default_index < len(meta["names"]):
+        return default_index, "configured_channel_order"
+    return None, "missing"
+
+
+def read_behavior_recording(
+    path,
+    *,
+    include_vm=False,
+    include_lfp=False,
+    fp_params=None,
+    do3_channel=None,
+    do2_channel=None,
+    require_do3=True,
+    require_do2=True,
+    cancel=None,
+    log=lambda message: None,
+):
+    """Stream-read only selected WaveSurfer behavior channels and demodulate enabled FP signals."""
+    import h5py
+
+    fp_cfg = fp_params or FPDemodParameters()
+    mode = mode_from_channels(
+        vm=include_vm,
+        lfp=include_lfp,
+        fp_red=fp_cfg.red_enabled,
+        fp_green=fp_cfg.green_enabled,
+    )
+    before = source_identity(path)
+    with h5py.File(str(path), "r") as handle:
+        meta = _read_h5_header_meta(handle)
+        fs = meta["fs"]
+        active_indices = np.flatnonzero(meta["active"]).tolist()
+        active_units = [meta["units"][i] for i in active_indices]
+        sweeps = {}
+        sweep_names = sorted(k for k in handle if k.startswith("sweep_"))
+        if not sweep_names:
+            raise ValueError("No sweeps found in WaveSurfer file")
+        for name in sweep_names:
+            check_cancel(cancel)
+            ds = handle[name]["analogScans"]
+            n_active = len(active_indices)
+            channels_first = ds.shape[0] == n_active
+            sample_count = int(ds.shape[1] if channels_first else ds.shape[0])
+            if sample_count <= 0:
+                continue
+            entry = dict(
+                recording_mode=mode,
+                sampling_rate_hz=fs,
+                sample_count=sample_count,
+                acquisition_timestamp=float(scalar(handle[name]["timestamp"])) if "timestamp" in handle[name] else float(np.nan),
+            )
+            channel_map = {}
+            reserved = []
+
+            def _prov(idx, src, factor):
+                row = active_indices.index(idx)
+                return dict(
+                    channel=idx + 1,
+                    channel_name=meta["names"][idx],
+                    acquired_row=row,
+                    terminal_id=int(meta["terminals"][idx]) if meta["terminals"] is not None else None,
+                    device_name=meta["devices"][idx],
+                    mapping_source=src,
+                    native_unit=meta["units"][idx],
+                    native_scale=float(meta["scales"][idx]),
+                    conversion_factor=float(factor),
+                )
+
+            if include_vm:
+                idx, src = _resolve_optional_channel(meta, {"cell", "vm"}, 0)
+                if idx is None or idx not in active_indices:
+                    raise ValueError("Missing required WaveSurfer Vm/Cell channel (disabled or absent)")
+                unit = meta["units"][idx]
+                if unit.strip().lower() not in {"v", "mv", "uv", "µv"}:
+                    raise ValueError(f"Channel {idx + 1} (Vm): unsupported unit {unit!r}")
+                factor = ws_channel_factors({"header": dict(AIChannelNames=["Cell"], AIChannelUnits=[unit], AIChannelScales=[meta["scales"][idx]])})["vm_to_mV"]
+                log(f"Reading Vm channel {idx + 1} ({meta['names'][idx]})...")
+                entry["vm_mV"] = _read_scaled_h5_channel(handle, meta, name, idx) * factor
+                channel_map["vm_mV"] = _prov(idx, src, factor)
+                reserved.append(idx + 1)
+
+            if include_lfp:
+                idx, src = _resolve_optional_channel(meta, {"lfp"}, 1)
+                if idx is None or idx not in active_indices:
+                    raise ValueError("Missing required WaveSurfer LFP channel (disabled or absent)")
+                unit = meta["units"][idx]
+                if unit.strip().lower() not in {"v", "mv", "uv", "µv"}:
+                    raise ValueError(f"Channel {idx + 1} (LFP): unsupported unit {unit!r}")
+                factor = ws_channel_factors({"header": dict(AIChannelNames=["LFP"], AIChannelUnits=[unit], AIChannelScales=[meta["scales"][idx]])})["lfp_to_uV"]
+                log(f"Reading LFP channel {idx + 1} ({meta['names'][idx]})...")
+                entry["lfp_uV"] = _read_scaled_h5_channel(handle, meta, name, idx) * factor
+                channel_map["lfp_uV"] = _prov(idx, src, factor)
+                reserved.append(idx + 1)
+
+            for field, aliases, default_idx, explicit, required, label in (
+                ("do3_sync_V", {"harp", "do3"}, 2, do3_channel, require_do3, "DO3/Harp"),
+                ("do2_syringe_V", {"syringe", "do2"}, 3, do2_channel, require_do2, "DO2/Syringe"),
+            ):
+                idx, src = _resolve_optional_channel(meta, aliases, default_idx, explicit)
+                if idx is None or idx not in active_indices:
+                    if required:
+                        raise ValueError(f"Missing required WaveSurfer {label} channel (disabled or absent)")
+                    continue
+                if meta["units"][idx] != "V":
+                    if required:
+                        raise ValueError(f"Channel {idx + 1} ({label}) must have units 'V'")
+                    continue
+                entry[field] = _read_scaled_h5_channel(handle, meta, name, idx)
+                channel_map[field] = _prov(idx, src, 1.0)
+                reserved.append(idx + 1)
+
+            fp_cfg.validate(fs, reserved_channels=tuple(reserved))
+            fp_channels_data = {}
+            for color in fp_cfg.enabled_colors():
+                spec = fp_cfg.channel_spec(color)
+                ch_idx = spec["channel"] - 1
+                if ch_idx >= len(meta["names"]) or ch_idx not in active_indices:
+                    raise ValueError(f"FP {color} channel {spec['channel']} is missing or disabled in WaveSurfer")
+                log(f"Streaming & demodulating FP {color} (ch {spec['channel']}, {spec['carrier_hz']:g} Hz)...")
+                raw_fp = _read_scaled_h5_channel(handle, meta, name, ch_idx)
+                demod = demodulate_fp_channel(
+                    raw_fp,
+                    fs,
+                    spec["carrier_hz"],
+                    lowpass_hz=fp_cfg.lowpass_hz,
+                    output_hz=fp_cfg.output_hz,
+                    cancel=cancel,
+                    progress=log,
+                )
+                del raw_fp
+                demod["virus"] = spec["virus"]
+                demod["brain_region"] = canonical_fp_region(spec["brain_region"])
+                demod["channel"] = int(spec["channel"])
+                demod["channel_name"] = meta["names"][ch_idx]
+                demod["terminal_id"] = int(meta["terminals"][ch_idx]) if meta["terminals"] is not None else None
+                demod["native_unit"] = meta["units"][ch_idx]
+                fp_channels_data[color] = demod
+                channel_map[f"fp_{color}"] = _prov(ch_idx, "explicit_fp_channel", 1.0)
+
+            entry["provenance"] = dict(
+                source=before,
+                sweep_id=name,
+                native_channel_units=active_units,
+                channel_map=channel_map,
+            )
+            waveform_sample_count(entry, mode)
+            if fp_channels_data:
+                entry["fiber_photometry"] = dict(
+                    channels=fp_channels_data,
+                    parameters={
+                        "lowpass_hz": float(fp_cfg.lowpass_hz),
+                        "output_hz": float(fp_cfg.output_hz),
+                        "red_carrier_hz": float(fp_cfg.red_carrier_hz),
+                        "green_carrier_hz": float(fp_cfg.green_carrier_hz),
+                    },
+                )
+            sweeps[name] = entry
+    if not sweeps or source_identity(path) != before:
+        raise ValueError("No sweeps, or source changed while reading")
+    return dict(source=before, kind="behavior", sweeps=sweeps, clock_at_run_start=meta["clock"])
 
 
 def injection_samples(sweep, baseline=False):

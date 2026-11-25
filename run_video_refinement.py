@@ -10,7 +10,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).parent / "sippylab_analysis"))
-from video_storage import atomic_json, cache_lock, copy_verified, file_digest, read_json, _io_path
+from video_storage import VIDEO_EXTENSIONS, atomic_json, cache_lock, copy_verified, file_digest, read_json, _io_path
 from video_dlc import dlc_config_path
 
 
@@ -277,8 +277,11 @@ def prepare_refinement(request, deeplabcut, yaml):
             print(f"Refinement model project: {project_folder}; iteration {metadata.get('iteration', 'unknown')}; "
                   f"shuffle {metadata['shuffle']}; "
                   f"algorithm={algo}", flush=True)
+            videotype = durable_video.suffix.lower()
+            if videotype not in VIDEO_EXTENSIONS:
+                raise ValueError(f"Unsupported video format {videotype!r}; expected {VIDEO_EXTENSIONS}.")
             base_kwargs = dict(
-                videotype=".avi",
+                videotype=videotype,
                 shuffle=metadata["shuffle"],
                 automatic=True,
                 destfolder=str(_io_path(raw_predictions)),

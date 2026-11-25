@@ -123,6 +123,17 @@ def _attach_movement(record, *, base_rate=0.2, post_rate=0.6, vm_delta=2.0, lfp_
                 review="approved",
                 candidate_count=14,
                 periods=dict(
+                    pre=dict(
+                        count=4,
+                        valid_duration_s=20.0,
+                        coverage=1.0,
+                        rate_hz=base_rate,
+                        reason="",
+                        traces=dict(
+                            vm=dict(count=4, mean=0.2 * early_vm, events=np.tile(0.2 * early_vm, (4, 1)), n_samples=len(t_trace)),
+                            lfp=dict(count=4, mean=0.2 * early_lfp, events=np.tile(0.2 * early_lfp, (4, 1)), n_samples=len(t_trace)),
+                        ),
+                    ),
                     early=dict(
                         count=6,
                         valid_duration_s=20.0,
@@ -1208,7 +1219,7 @@ def test_default_movement_selection_and_parameter_persistence_across_analyses(ap
 
 
 # ---------------------------------------------------------------------------
-# 9. Movement group hover, Early/Late split, no POST-PRE, adjustable baseline, first-infusion/switched intervals
+# 9. Movement Mean ± SEM comparisons, multi-panel stages, PRE restoration, & editable Early/Late periods
 # ---------------------------------------------------------------------------
 
 def test_movement_early_late_hover_no_post_pre_baseline_and_switched_intervals(app, tmp_path):
@@ -1216,16 +1227,21 @@ def test_movement_early_late_hover_no_post_pre_baseline_and_switched_intervals(a
     import pandas as pd
     from sippylab_analysis.infusion_figure_interactive import individual_trace_artists
     from sippylab_analysis.infusion_group_movement import analyze_movement
+    from sippylab_analysis.infusion_pupil_comparison import (
+        analyze_pupil_pairs,
+        comparison_figure as pupil_comparison_figure,
+    )
+    from test_infusion_pupil_comparison import mocked_load as pupil_mocked_load, pairs as pupil_pairs, params as pupil_params
 
-    # Build 245 s sessions (infusion 60..65 s; post 65..245 s = 3 min)
+    # Build 245 s sessions (infusion 60..65 s; PRE 0..60 s; post 65..245 s = 3 min)
     def _long_mv_session(vm_slope=1.0, lfp_slope=2.0, rate_scale=1.0):
         n = 245 * 30
         cam = np.arange(n) / 30.0
         whisker = np.zeros(n)
-        # Pre (30 s - ignored), Early (80 s, 95 s), Middle (145 s - ignored), Late (200 s, 220 s)
-        early_frames = [2400, 2850] if rate_scale >= 1.0 else [2400]
+        # Pre (30 s), Early 0-1 min (80 s, 95 s), Early 1-1.5 min (145 s), Late (200 s, 220 s)
+        early_frames = [2400, 2850, 4350] if rate_scale >= 1.0 else [2400, 4350]
         late_frames = [6000, 6600] if rate_scale >= 1.0 else [6000]
-        for idx in [900] + early_frames + [4350] + late_frames:
+        for idx in [900] + early_frames + late_frames:
             whisker[idx] = 5.0
         face = np.zeros(n)
         metrics = pd.DataFrame(dict(
@@ -1273,20 +1289,18 @@ def test_movement_early_late_hover_no_post_pre_baseline_and_switched_intervals(a
     mv_groups = build_movement_groups(records, mv_gp)
     mv_bins = build_movement_bin_groups(records)
 
-    # 6. Under whisker/face intervals: M1 keeps R1 (Saline) and R2 (first switched Cocaine), excludes R3 (2nd Cocaine)
+    # Under whisker/face intervals: M1 keeps R1 (Saline) and R2 (first switched Cocaine), excludes R3 (2nd Cocaine)
     sal_bins = next(g for g in mv_bins if g["movement_type"] == "whisker" and g["treatment"] == "Saline")
     coc_bins = next(g for g in mv_bins if g["movement_type"] == "whisker" and g["treatment"] == "Cocaine")
     assert [u["mouse_id"] for u in sal_bins["units"]] == ["M1"]
     assert [u["mouse_id"] for u in coc_bins["units"]] == ["M1", "M2"]
     m1_coc_unit = next(u for u in coc_bins["units"] if u["mouse_id"] == "M1")
-    # R2 had 2 events in [80, 95] (both in bin [20, 30) and [30, 40) from onset=60s) and R3 had 1; only 1 recording contributes
     assert np.all(m1_coc_unit["contributing_recordings"] <= 1)
 
-    # 2 & 3. No PRE period; Early (0-1 min) and Late (last 1 min) are separated
+    # PRE (0..60 s), Early (0-1.5 min), and Late (1.5 min-end) are separated
     coc_vm = next(g for g in mv_groups if g["signal"] == "vm" and g["movement_type"] == "whisker" and g["treatment"] == "Cocaine")
-    assert "pre_mean" not in coc_vm and "post_mean" not in coc_vm
-    assert "early_mean" in coc_vm and "late_mean" in coc_vm
-    assert coc_vm["included_event_counts"] == [5, 5]  # R2(2)+R3(1)+M2(2)=5 early, 5 late
+    assert "pre_mean" in coc_vm and "early_mean" in coc_vm and "late_mean" in coc_vm
+    assert coc_vm["included_event_counts"] == [3, 8, 5]  # R2(1/3/2)+R3(1/2/1)+M2(1/3/2)
 
     result = dict(
         analysis_category="movement",
@@ -1301,15 +1315,17 @@ def test_movement_early_late_hover_no_post_pre_baseline_and_switched_intervals(a
         skipped=[],
     )
 
-    # 4. No POST - PRE in movement rate & trace compare figures
+    # Group comparison plots under Movement-related analysis default to Mean ± SEM only (no individual traces visible)
     choices = figure_choices(result)
-    sal_rate_c = next(c for c in choices if c["kind"] == "movement_rate" and c["treatment"] == "Saline")
-    coc_rate_c = next(c for c in choices if c["kind"] == "movement_rate" and c["treatment"] == "Cocaine")
+    sal_rate_c = next(c for c in choices if c["kind"] == "movement_rate" and c["movement_type"] == "whisker" and c["treatment"] == "Saline")
+    coc_rate_c = next(c for c in choices if c["kind"] == "movement_rate" and c["movement_type"] == "whisker" and c["treatment"] == "Cocaine")
     rate_cmp = make_figure(result, dict(kind="movement_rate_compare", first=sal_rate_c, second=coc_rate_c))
     try:
         assert len(rate_cmp.axes) == 1
         assert "POST − PRE" not in rate_cmp.axes[0].get_title()
-        assert [t.get_text() for t in rate_cmp.axes[0].get_xticklabels()] == ["Early (0–1 min)", "Late (last 1 min)"]
+        assert [t.get_text() for t in rate_cmp.axes[0].get_xticklabels()] == ["PRE", "Early (0–1.5 min)", "Late (1.5 min–end)"]
+        rate_indiv = individual_trace_artists(rate_cmp)
+        assert rate_indiv and all(not a.get_visible() for a in rate_indiv)
     finally:
         rate_cmp.clear()
 
@@ -1317,34 +1333,145 @@ def test_movement_early_late_hover_no_post_pre_baseline_and_switched_intervals(a
     coc_vm_c = next(c for c in choices if c["kind"] == "movement_trace" and c["signal"] == "vm" and c["treatment"] == "Cocaine" and c["region"] == "DLS")
     trace_cmp = make_figure(result, dict(kind="movement_trace_compare", first=sal_vm_c, second=coc_vm_c))
     try:
-        assert len(trace_cmp.axes) == 2
-        titles = [ax.get_title() for ax in trace_cmp.axes]
-        assert "Early (0–1 min) event-aligned trace" in titles[0]
-        assert "Late (last 1 min) event-aligned trace" in titles[1]
+        assert len(trace_cmp.axes) == 3
+        titles = [" ".join(ax.get_title().split()) for ax in trace_cmp.axes]
+        assert "PRE event-aligned trace" in titles[0]
+        assert "Early (0–1.5 min) event-aligned trace" in titles[1]
+        assert "Late (1.5 min–end) event-aligned trace" in titles[2]
         assert all("POST − PRE" not in t for t in titles)
+        cmp_indiv = individual_trace_artists(trace_cmp)
+        assert cmp_indiv and all(not a.get_visible() for a in cmp_indiv)
+        popup_cmp = FigurePopup(GroupSettings(QSettings(str(tmp_path / "mv_cmp_pop.ini"), QSettings.IniFormat)))
+        try:
+            popup_cmp.set_figure(trace_cmp, "mv_trace_cmp", "Compare movement trace")
+            popup_cmp.canvas.draw()
+            assert not popup_cmp.show_individuals.isChecked()
+            popup_cmp.show_individuals.setChecked(True)
+            assert all(a.get_visible() for a in cmp_indiv)
+        finally:
+            popup_cmp.invalidate()
+            dispose(popup_cmp)
     finally:
         trace_cmp.clear()
 
-    # 1 & 5. GUI hover preview on movement group trace + adjustable Vm/LFP baseline in Movement groups
+    sal_bins_c = next(c for c in choices if c["kind"] == "movement_bins" and c["movement_type"] == "whisker" and c["treatment"] == "Saline")
+    coc_bins_c = next(c for c in choices if c["kind"] == "movement_bins" and c["movement_type"] == "whisker" and c["treatment"] == "Cocaine")
+    bins_cmp = make_figure(result, dict(kind="movement_bins_compare", first=sal_bins_c, second=coc_bins_c))
+    try:
+        bins_indiv = individual_trace_artists(bins_cmp)
+        assert bins_indiv and all(not a.get_visible() for a in bins_indiv)
+    finally:
+        bins_cmp.clear()
+
+    # Extreme hidden outlier must not stretch default Mean ± SEM Y-limits on movement comparison figures
+    outlier_result = deepcopy(result)
+    outlier_result["movement_groups"][coc_vm_c["index"]]["units"][0]["early"][:] = 1000.0
+    coc_rate_units = outlier_result["movement_groups"][coc_rate_c["index"]]["units"]
+    coc_rate_units[0]["early"] = 1000.0
+    coc_rate_units.append(dict(coc_rate_units[1], unit=["M3", "2026-09-26"], mouse_id="M3"))
+    outlier_result["movement_bin_groups"][coc_bins_c["index"]]["units"][0]["rate_hz"][:] = 1000.0
+    for cmp_choice, check_fn in (
+        (dict(kind="movement_trace_compare", first=sal_vm_c, second=coc_vm_c), lambda f: abs(f.axes[1].get_ylim()[1]) < 900.0),
+        (dict(kind="movement_rate_compare", first=sal_rate_c, second=coc_rate_c), lambda f: f.axes[0].get_ylim()[1] < 900.0),
+        (dict(kind="movement_bins_compare", first=sal_bins_c, second=coc_bins_c), lambda f: f.axes[0].get_ylim()[1] < 900.0),
+    ):
+        o_fig = make_figure(outlier_result, cmp_choice)
+        try:
+            assert check_fn(o_fig)
+        finally:
+            o_fig.clear()
+
+    # Pupil Cocaine - Saline comparison also hides individual mice by default and scales Y to Mean ± SEM
+    from unittest.mock import patch
+    import sippylab_analysis.infusion_pupil_comparison as pupil_cmp_mod
+    from test_infusion_pupil_comparison import row as pupil_row
+    from sippylab_analysis.infusion_pupil_cleanup import PupilCleanupParameters
+    extra_pairs = pupil_pairs() + [
+        dict(mouse_id="M3", included=True, cocaine=pupil_row("M3"), saline=pupil_row("M3", "saline"),
+             cleanup={s: asdict(PupilCleanupParameters()) for s in ("cocaine", "saline")}),
+        dict(mouse_id="M4", included=True, cocaine=pupil_row("M4"), saline=pupil_row("M4", "saline"),
+             cleanup={s: asdict(PupilCleanupParameters()) for s in ("cocaine", "saline")}),
+    ]
+    def _outlier_load(source, cancel=lambda: False, cleanup=None):
+        val = 1003.0 if (source["mouse_id"] == "M1" and source["treatment"].lower() == "cocaine") else 3.0
+        times = np.arange(-20, 31) / 10.0
+        return dict(time_s=times, pupil_z=np.full(len(times), val), gaps=np.zeros(len(times), bool),
+                    interpolated_pupil_z=np.zeros(len(times), bool), exclusion_intervals_s=[],
+                    measured_onset_s=10.0, infusion_intervals_s=np.array([[0.0, 1.0]]),
+                    parameters={}, outcomes=[])
+    with patch.object(pupil_cmp_mod, "load_pupil_dynamics", _outlier_load), \
+         patch.object(pupil_cmp_mod, "check_source", lambda s: None):
+        pupil_res = analyze_pupil_pairs(extra_pairs, pupil_params())
+    p_fig = pupil_comparison_figure(pupil_res, mouse_id=None)
+    try:
+        p_indiv = individual_trace_artists(p_fig)
+        assert p_indiv and all(not a.get_visible() for a in p_indiv)
+        assert p_fig.axes[0].get_ylim()[1] < 900.0
+    finally:
+        p_fig.clear()
+
+    # Individual movement trace has separate stage panels (3 without follow-up, 4 with linked follow-up)
+    indiv_vm_c = next(c for c in choices if c["kind"] == "movement_individual_trace" and c["movement_type"] == "whisker" and c["signal"] == "vm" and c["index"] == 1)
+    indiv_fig = make_figure(result, indiv_vm_c)
+    try:
+        assert len(indiv_fig.axes) == 3
+        assert [" ".join(ax.get_title().split()).rsplit(" (", 1)[0] for ax in indiv_fig.axes] == ["PRE", "Early (0–1.5 min)", "Late (1.5 min–end)"]
+    finally:
+        indiv_fig.clear()
+
+    fu_rec = deepcopy(records[1])
+    fu_rec["linked_followup"] = True
+    fu_rec["metadata"] = dict(fu_rec["metadata"], session_id="R2_fu", source_recording_id="R2_fu",
+                              baseline_reference=dict(role="followup", session_id="R2", elapsed_from_infusion_s=300.0))
+    fu_rec["movement"]["types"]["whisker"]["periods"] = dict(followup=deepcopy(fu_rec["movement"]["types"]["whisker"]["periods"]["early"]))
+    fu_result = deepcopy(result)
+    fu_result["records"].append(fu_rec)
+    indiv_fig_fu = make_figure(fu_result, indiv_vm_c)
+    try:
+        assert len(indiv_fig_fu.axes) == 4
+        assert indiv_fig_fu.axes[3].get_title().startswith("Later follow-up")
+    finally:
+        indiv_fig_fu.clear()
+
+    # GUI controls for Early/Late periods, Vm/LFP baseline, in-memory Apply, and multi-panel group trace hover
     win = InfusionGroupWindow(QSettings(str(tmp_path / "mv_gui.ini"), QSettings.IniFormat))
     try:
         win.analysis_ready(deepcopy(result))
-        # Set baseline to [-0.4, 0.0] in Movement groups tab and apply
+        assert win.movement_early_start.value() == pytest.approx(0.0)
+        assert win.movement_early_end.value() == pytest.approx(1.5)
+        assert win.movement_late_start.value() == pytest.approx(1.5)
+        assert win.movement_late_to_end.isChecked()
+        assert not win.movement_late_end.isEnabled()
+
+        # Edit baseline to [-0.4, 0.0] and periods to Early=0..1.0 min, Late=2.0..3.0 min, then apply in memory
         win.movement_baseline_start.setValue(-0.4)
         win.movement_baseline_end.setValue(0.0)
+        win.movement_early_end.setValue(1.0)
+        win.movement_late_to_end.setChecked(False)
+        assert win.movement_late_end.isEnabled()
+        win.movement_late_start.setValue(2.0)
+        win.movement_late_end.setValue(3.0)
         win.apply_movement_group_minimum()
         updated = win.results["movement"]
         assert updated["movement_parameters"]["epoch_baseline_start_s"] == pytest.approx(-0.4)
         assert updated["movement_parameters"]["epoch_baseline_end_s"] == pytest.approx(0.0)
+        assert updated["movement_group_parameters"]["early_end_min"] == pytest.approx(1.0)
+        assert updated["movement_group_parameters"]["late_start_min"] == pytest.approx(2.0)
+        assert updated["movement_group_parameters"]["late_end_min"] == pytest.approx(3.0)
         grp_vm = next(g for g in updated["movement_groups"] if g["signal"] == "vm" and g["treatment"] == "Cocaine" and g["region"] == "DLS")
+        # Removing 1..1.5 min (145 s) from Early reduces Cocaine Early events from 8 -> 5
+        assert grp_vm["included_event_counts"] == [3, 5, 5]
         t_arr = np.asarray(grp_vm["time_s"], float)
         mask_new = (t_arr >= -0.4 - 1e-9) & (t_arr <= 0.0 + 1e-9)
         assert np.mean(grp_vm["early_mean"][mask_new]) == pytest.approx(0.0, abs=1e-4)
 
-        # Hover on Movement groups trace immediately reveals Cell and Mouse info
+        # Hover on multi-panel Movement groups trace reveals Cell and Mouse info
         popup = FigurePopup(GroupSettings(QSettings(str(tmp_path / "mv_pop.ini"), QSettings.IniFormat)))
         try:
             mv_fig = make_figure(updated, coc_vm_c)
+            assert len(mv_fig.axes) == 3
+            assert mv_fig.axes[1].get_title().startswith("Early (0–1 min)")
+            assert mv_fig.axes[2].get_title().startswith("Late (2–3 min)")
             popup.set_figure(mv_fig, "mv_trace", "Cocaine Vm movement trace")
             popup.canvas.draw()
             assert popup.show_individuals.isChecked()

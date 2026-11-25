@@ -184,7 +184,7 @@ def test_gui_native_ramp_and_ap_load(app, saved_dataset, monkeypatch):
     try:
         window.catalog_ready(read_catalog([path]))
         window.show_page("ramp")
-        assert not errors and window.tabs.count() == 4
+        assert not errors and window.tabs.count() == 5
         assert window.ramp_mouse.count() == 1 and window.ramp_neuron.count() == 1
         window.load_ramps()
         wait_until(app, lambda: window.worker is None)

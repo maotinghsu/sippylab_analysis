@@ -11,10 +11,12 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import least_squares
 
+from pathlib import Path
 from .dlc_kinematics import (compute_pupil_diameter, PUPIL_CLOSE_P,
                              PUPIL_MIN_OPEN_POINTS, PUPIL_CLOSE_MIN_FRAMES,
                              PUPIL_AXIS_RATIO_THRESH)
 from .video_session import (RISE, FALL, VideoResult, VideoSession, _ordered,
+                            _read_csv, _read_harp_csv,
                             baseline_z, analyze_session, interval_report, ttl_mask)
 
 
@@ -154,13 +156,215 @@ def align_clocks(wavesurfer, frames, piezo, do3_csv, do2_csv, parameters=None):
                            "Camera-to-PC fit residuals include transport jitter/latency.")
 
 
+def _align_few_do3_pulses(host_edges, sync_onset, sync_offset, tolerance_s=0.02):
+    """Width-verified fallback for 1- or 2-pulse sessions without video."""
+    n = len(host_edges)
+    if n not in (1, 2) or len(sync_onset) != n or len(sync_offset) != n:
+        return None
+    host_on, host_off = host_edges[:, 0], host_edges[:, 1]
+    host_w = host_off - host_on
+    ws_w = sync_offset - sync_onset
+    if not (np.all(ws_w > 0) and np.all(host_w > 0)) or float(np.max(np.abs(ws_w - host_w))) > tolerance_s:
+        return None
+    if n == 1:
+        slope = 1.0
+        offset = float(sync_onset[0] - host_on[0])
+    else:
+        host_span = float(host_on[1] - host_on[0])
+        ws_span = float(sync_onset[1] - sync_onset[0])
+        if host_span >= 10.0:
+            slope = ws_span / host_span
+            if abs(slope - 1.0) > 0.002:
+                return None
+        else:
+            if abs(ws_span - host_span) > tolerance_s:
+                return None
+            slope = 1.0
+        offset = float(np.mean(sync_onset - slope * host_on))
+    fit = dict(
+        slope=float(slope),
+        offset_s=float(offset),
+        drift_ppm=float((slope - 1.0) * 1e6),
+        huber_scale_s=0.001,
+        residual_s=sync_onset - (slope * host_on + offset),
+        max_abs_residual_s=float(np.max(np.abs(np.r_[sync_onset - (slope * host_on + offset), ws_w - slope * host_w]))),
+        rms_s=float(np.sqrt(np.mean(np.r_[sync_onset - (slope * host_on + offset), ws_w - slope * host_w] ** 2))),
+        source_range_s=np.asarray([host_on[0], host_on[-1]]),
+    )
+    return fit
+
+
+def _empty_ttl():
+    return dict(
+        onset_samples=np.empty(0, dtype=int),
+        offset_samples=np.empty(0, dtype=int),
+        onset_s=np.empty(0, dtype=float),
+        offset_s=np.empty(0, dtype=float),
+        width_s=np.empty(0, dtype=float),
+    )
+
+
+def align_without_video(wavesurfer, session_folder=None, parameters=None):
+    """Align WaveSurfer + optional TwoCamera logs (DO3/DO2/Piezo) when no video file was saved."""
+    from .infusion_signals import recording_mode, waveform_sample_count
+
+    mode = recording_mode({"wavesurfer": wavesurfer, "metadata": {}})
+    sample_count = waveform_sample_count(wavesurfer, mode)
+    p = parameters or AlignmentParameters()
+    fs = float(wavesurfer["sampling_rate_hz"])
+    infusions = (ttl_edges(wavesurfer["do2_syringe_V"], fs, p.ttl_threshold_V)
+                 if "do2_syringe_V" in wavesurfer else _empty_ttl())
+
+    if session_folder is None:
+        return dict(
+            alignment=dict(
+                mode="wavesurfer_only",
+                parameters=asdict(p),
+                clock_transforms={},
+                DO3_matches=dict(matched_count=0, inlier_count=0, accepted_rms_s=0.0),
+                DO2_validation=dict(
+                    onset_residual_s=np.empty(0), offset_residual_s=np.empty(0),
+                    max_abs_residual_s=0.0, review_required=False, review_accepted=False, review_note="",
+                ),
+                coverage={},
+                QC_status="pending_review",
+                limitation="WaveSurfer-only session (no TwoCamera folder). Infusion timing uses measured WS channel 4.",
+            ),
+            piezo=dict(available=False),
+            measured_infusions=infusions,
+            original_do2=pd.DataFrame(columns=[RISE, FALL]),
+        )
+
+    folder = Path(session_folder)
+    do3_path = folder / "DO3Pulses.csv"
+    if not do3_path.is_file():
+        raise ValueError(f"Missing DO3Pulses.csv in session folder: {folder}")
+    do3_csv = pd.read_csv(do3_path)
+    host_edges = validate_csv_pulses(do3_csv, "DO3Pulses.csv")
+    if "do3_sync_V" not in wavesurfer:
+        raise ValueError("Selected WaveSurfer file has no DO3 sync channel to match DO3Pulses.csv.")
+    sync = ttl_edges(wavesurfer["do3_sync_V"], fs, p.ttl_threshold_V)
+
+    if len(host_edges) != len(sync["onset_s"]) or len(host_edges) < 1:
+        raise ValueError(
+            f"DO3 pairing stopped: CSV has {len(host_edges)} complete pulses; "
+            f"WaveSurfer has {len(sync['onset_s'])}."
+        )
+    if len(host_edges) >= 3:
+        session_fit = robust_affine(host_edges[:, 0], sync["onset_s"], p.huber_scale_s)
+        on_residual = sync["onset_s"] - transform(host_edges[:, 0], session_fit)
+        off_residual = sync["offset_s"] - transform(host_edges[:, 1], session_fit)
+        inliers = np.maximum(np.abs(on_residual), np.abs(off_residual)) <= p.pair_tolerance_s
+        rms = float(np.sqrt(np.mean(np.r_[on_residual[inliers], off_residual[inliers]] ** 2))) if inliers.any() else np.inf
+        if inliers.sum() < 3 or inliers.mean() < p.min_inlier_fraction or rms > p.max_rms_s:
+            raise ValueError(
+                f"DO3 alignment failed: {inliers.sum()}/{len(inliers)} within "
+                f"{1000*p.pair_tolerance_s:g} ms; accepted-edge RMS {1000*rms:.3f} ms."
+            )
+    else:
+        session_fit = _align_few_do3_pulses(host_edges, sync["onset_s"], sync["offset_s"])
+        if session_fit is None:
+            raise ValueError("1- or 2-pulse DO3 alignment failed pulse-width or span verification.")
+        on_residual = sync["onset_s"] - transform(host_edges[:, 0], session_fit)
+        off_residual = sync["offset_s"] - transform(host_edges[:, 1], session_fit)
+        inliers = np.ones(len(host_edges), dtype=bool)
+        rms = float(session_fit["rms_s"])
+
+    do2_path = folder / "DO2Pulses.csv"
+    do2_csv = _read_csv(do2_path, [RISE, FALL]) if do2_path.is_file() else pd.DataFrame(columns=[RISE, FALL])
+    syringe_edges = validate_csv_pulses(do2_csv, "DO2Pulses.csv")
+    if len(syringe_edges) != len(infusions["onset_s"]):
+        raise ValueError(f"DO2 pairing stopped: CSV {len(syringe_edges)}, WS {len(infusions['onset_s'])} pulses")
+    do2_on = infusions["onset_s"] - transform(syringe_edges[:, 0], session_fit)
+    do2_off = infusions["offset_s"] - transform(syringe_edges[:, 1], session_fit)
+    do2_max = float(np.max(np.abs(np.r_[do2_on, do2_off]))) if len(do2_on) else 0.0
+
+    last_ws_s = (sample_count - 1) / fs
+    piezo_path = folder / "PiezoTrace.csv"
+    piezo_data = dict(available=False)
+    piezo_cov = dict(available_count=0, unavailable_count=0)
+    if piezo_path.is_file():
+        piezo_df, piezo_audit = _read_harp_csv(piezo_path, ["harp_elapsed_s", "voltage_v"], "Piezo clock")
+        if len(piezo_df):
+            _ordered(piezo_df.harp_elapsed_s, "Harp piezo timestamp")
+            piezo_ws = transform(piezo_df.harp_elapsed_s, session_fit)
+            available = (piezo_ws >= 0) & (piezo_ws <= last_ws_s)
+            piezo_cov = dict(
+                in_ws_coverage=available,
+                available_count=int(available.sum()),
+                unavailable_count=int((~available).sum()),
+                ws_sample_position=np.where(available, piezo_ws * fs, np.nan),
+            )
+            onset = float(infusions["onset_s"][0]) if len(infusions["onset_s"]) else None
+            piezo_df = piezo_df.copy()
+            piezo_df["ws_time_s"] = piezo_ws
+            values = np.where(available, piezo_df["voltage_v"].to_numpy(float), np.nan)
+            piezo_df["piezo_z"], p_base = baseline_z(values, piezo_df["ws_time_s"], onset)
+            piezo_df["ws_sample_position"] = piezo_cov["ws_sample_position"]
+            piezo_df["in_ws_coverage"] = available
+            events = pd.DataFrame({RISE: infusions["onset_s"], FALL: infusions["offset_s"]})
+            piezo_df["infusion_on"] = ttl_mask(piezo_df["ws_time_s"].to_numpy(), events)
+            piezo_data = dict(
+                available=True,
+                source="Harp PiezoTrace.csv",
+                samples=piezo_df,
+                baseline_statistics=p_base,
+                gap_QC=deepcopy(piezo_audit or interval_report(piezo_df.harp_elapsed_s)),
+            )
+
+    return dict(
+        alignment=dict(
+            mode="twocamera_logs_no_video",
+            parameters=asdict(p),
+            clock_transforms=dict(session_to_ws=session_fit),
+            DO3_matches=dict(
+                csv=do3_csv, measured_WS=sync, onset_residual_s=on_residual,
+                offset_residual_s=off_residual, inlier=inliers, accepted_rms_s=rms,
+                matched_count=len(inliers), inlier_count=int(inliers.sum()),
+            ),
+            DO2_validation=dict(
+                onset_residual_s=do2_on, offset_residual_s=do2_off,
+                max_abs_residual_s=do2_max, review_required=do2_max > p.do2_tolerance_s,
+                review_accepted=False, review_note="",
+            ),
+            coverage=dict(piezo=piezo_cov),
+            QC_status="pending_review",
+            limitation="DO3 uses PC host timestamps; no video file was saved in this session. "
+                       "Harp elapsed time shares the established session zero.",
+        ),
+        piezo=piezo_data,
+        measured_infusions=infusions,
+        original_do2=do2_csv,
+    )
+
+
 def build_aligned_session(video_session, tracking, wavesurfer, do3_csv, metadata,
-                          parameters=None, tracking_metadata=None, pupil_settings=None):
+                          parameters=None, tracking_metadata=None, pupil_settings=None,
+                          *, session_folder=None, fiber_photometry=None):
     """Preserve native data and recompute baselines against measured WS DO2."""
     from .infusion_signals import recording_mode
-    mode = recording_mode(dict(metadata=metadata, wavesurfer=wavesurfer))
+    ws_clean = dict(wavesurfer)
+    fp_data = ws_clean.pop("fiber_photometry", None)
+    if fiber_photometry is not None:
+        fp_data = fiber_photometry
+    mode = recording_mode(dict(metadata=metadata, wavesurfer=ws_clean))
     metadata = dict(metadata, recording_mode=mode)
-    alignment = align_clocks(wavesurfer, video_session.frames, video_session.piezo,
+
+    if video_session is None:
+        aligned = align_without_video(ws_clean, session_folder=session_folder, parameters=parameters)
+        session = dict(
+            metadata=metadata,
+            wavesurfer=ws_clean,
+            alignment=aligned["alignment"],
+            video=dict(available=False, source_folder=str(session_folder or "")),
+            piezo=aligned["piezo"],
+            infusions=dict(measured_WS=aligned["measured_infusions"], original_DO2_CSV_events=aligned["original_do2"]),
+        )
+        if fp_data is not None:
+            session["fiber_photometry"] = fp_data
+        return session
+
+    alignment = align_clocks(ws_clean, video_session.frames, video_session.piezo,
                              do3_csv, video_session.infusions, parameters)
     merged_pupil = dict((tracking_metadata or {}).get("cleanup") or {})
     if pupil_settings:
@@ -186,8 +390,8 @@ def build_aligned_session(video_session, tracking, wavesurfer, do3_csv, metadata
     events = pd.DataFrame({RISE: measured["onset_s"], FALL: measured["offset_s"]})
     for data in (metrics, piezo):
         data["infusion_on"] = ttl_mask(data.ws_time_s.to_numpy(), events)
-    return dict(metadata=metadata, wavesurfer=wavesurfer, alignment=alignment,
-                video=dict(cam0=dict(source_paths=dict(local_video=str(video_session.video),
+    session = dict(metadata=metadata, wavesurfer=ws_clean, alignment=alignment,
+                video=dict(available=True, cam0=dict(source_paths=dict(local_video=str(video_session.video),
                     source_video=str(video_session.source_video or video_session.video),
                     cache_dir=str(video_session.cache_dir or "")),
                     source_identity=video_session.identity, local_identity=video_session.local_identity,
@@ -195,11 +399,14 @@ def build_aligned_session(video_session, tracking, wavesurfer, do3_csv, metadata
                     tracking=tracking, tracking_provenance=tracking_metadata or {}, metrics=metrics,
                     baseline_statistics={n: baseline[n] for n in ("pupil", "whisker", "face")},
                     pupil_settings=result.pupil_settings, gap_QC=video_session.report)),
-                piezo=dict(source="Harp PiezoTrace.csv", samples=piezo,
+                piezo=dict(available=True, source="Harp PiezoTrace.csv", samples=piezo,
                            baseline_statistics=baseline["piezo"],
                            gap_QC=deepcopy(video_session.report.get("piezo")
                                            or interval_report(piezo.harp_elapsed_s))),
                 infusions=dict(measured_WS=measured, original_DO2_CSV_events=video_session.infusions))
+    if fp_data is not None:
+        session["fiber_photometry"] = fp_data
+    return session
 
 
 def recompute_aligned_session_pupil(session, pupil_settings=None):

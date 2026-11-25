@@ -6,6 +6,7 @@ from PyQt5.QtWidgets import QPushButton, QFileDialog, QMessageBox, QLabel
 
 from .infusion_gui import InfusionQC
 from .infusion_dataset import dataset_with_edited_session, save_dataset, get_session
+from .infusion_signals import has_video
 from .video_gui import Task
 from .video_storage import cache_lock
 
@@ -15,19 +16,23 @@ class SavedInfusionQC(InfusionQC):
         original = get_session(dataset, cell_id, session_id)
         # Raw arrays are read-only inputs. Only derived keys are replaced during
         # editing; do not deepcopy several gigabytes of native recording data.
-        cam0 = dict(original["video"]["cam0"])
-        cam0["metrics"] = original["video"]["cam0"]["metrics"].copy()
-        cam0["baseline_statistics"] = deepcopy(original["video"]["cam0"]["baseline_statistics"])
-        if "pupil_settings" in original["video"]["cam0"]:
-            cam0["pupil_settings"] = deepcopy(original["video"]["cam0"]["pupil_settings"])
-        session = dict(original, alignment=deepcopy(original["alignment"]), video=dict(original["video"], cam0=cam0))
+        video = dict(original.get("video", {}))
+        if has_video(original):
+            cam0 = dict(original["video"]["cam0"])
+            cam0["metrics"] = original["video"]["cam0"]["metrics"].copy()
+            cam0["baseline_statistics"] = deepcopy(original["video"]["cam0"]["baseline_statistics"])
+            if "pupil_settings" in original["video"]["cam0"]:
+                cam0["pupil_settings"] = deepcopy(original["video"]["cam0"]["pupil_settings"])
+            video["cam0"] = cam0
+        session = dict(original, alignment=deepcopy(original["alignment"]), video=video)
         if "qc_exclusions" in original:
             session["qc_exclusions"] = deepcopy(original["qc_exclusions"])
         self.cache_context = None
-        cache = original["video"]["cam0"]["source_paths"]["cache_dir"]
-        if cache and Path(cache).is_dir() and Path(cache) in Path(video_path).parents:
-            self.cache_context = cache_lock(cache)
-            self.cache_context.__enter__()
+        if has_video(original):
+            cache = original["video"]["cam0"]["source_paths"].get("cache_dir", "")
+            if cache and video_path and Path(cache).is_dir() and Path(cache) in Path(video_path).parents:
+                self.cache_context = cache_lock(cache)
+                self.cache_context.__enter__()
         try:
             super().__init__(session, parent, video_path, allow_accept=False)
         except Exception:

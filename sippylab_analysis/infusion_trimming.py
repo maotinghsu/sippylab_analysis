@@ -10,11 +10,27 @@ from datetime import datetime, timezone
 import numpy as np
 
 from .video_session import baseline_z
-from .infusion_signals import available_signals, ephys_fields, recording_mode, waveform_sample_count
+from .infusion_signals import (available_signals, ephys_fields, fp_channels,
+                               has_piezo, has_video, recording_mode, waveform_sample_count)
 
-SCOPE_LABELS = {"vm": "Vm only", "lfp": "LFP only", "vm_lfp": "Vm + LFP", "all": "All aligned signals"}
-SCOPE_SIGNALS = {"vm": ("vm",), "lfp": ("lfp",), "vm_lfp": ("vm", "lfp"),
-                 "all": ("vm", "lfp", "pupil", "whisker", "face", "piezo")}
+SCOPE_LABELS = {
+    "vm": "Vm only",
+    "lfp": "LFP only",
+    "vm_lfp": "Vm + LFP",
+    "fp_red": "FP Red only",
+    "fp_green": "FP Green only",
+    "fp": "All FP channels",
+    "all": "All aligned signals",
+}
+SCOPE_SIGNALS = {
+    "vm": ("vm",),
+    "lfp": ("lfp",),
+    "vm_lfp": ("vm", "lfp"),
+    "fp_red": ("fp_red",),
+    "fp_green": ("fp_green",),
+    "fp": ("fp_red", "fp_green"),
+    "all": ("vm", "lfp", "fp_red", "fp_green", "pupil", "whisker", "face", "piezo"),
+}
 SIGNALS = SCOPE_SIGNALS["all"]
 
 
@@ -24,8 +40,22 @@ def recording_duration(session):
 
 
 def available_scopes(session):
-    return {key: label for key, label in SCOPE_LABELS.items()
-            if recording_mode(session) != "lfp_only" or key in {"lfp", "all"}}
+    sigs = set(available_signals(session))
+    out = {}
+    if "vm" in sigs:
+        out["vm"] = SCOPE_LABELS["vm"]
+    if "lfp" in sigs:
+        out["lfp"] = SCOPE_LABELS["lfp"]
+    if "vm" in sigs and "lfp" in sigs:
+        out["vm_lfp"] = SCOPE_LABELS["vm_lfp"]
+    if "fp_red" in sigs:
+        out["fp_red"] = SCOPE_LABELS["fp_red"]
+    if "fp_green" in sigs:
+        out["fp_green"] = SCOPE_LABELS["fp_green"]
+    if "fp_red" in sigs and "fp_green" in sigs:
+        out["fp"] = SCOPE_LABELS["fp"]
+    out["all"] = SCOPE_LABELS["all"]
+    return out
 
 
 def validate_intervals(intervals, duration_s):
@@ -103,11 +133,21 @@ def analysis_view(session):
         return session["analysis_data"]
     if "qc_exclusions" in session:
         raise ValueError("Exclusion records are present but analysis-ready data is missing")
-    camera = session["video"]["cam0"]
-    return dict(wavesurfer=session["wavesurfer"], video_metrics=camera["metrics"],
-                piezo_samples=session["piezo"]["samples"],
-                baseline_statistics=dict(camera["baseline_statistics"],
-                                         piezo=session["piezo"]["baseline_statistics"]))
+    video = has_video(session)
+    piezo = has_piezo(session)
+    camera = session["video"]["cam0"] if video else None
+    baselines = dict(camera["baseline_statistics"]) if camera is not None else {}
+    if piezo:
+        baselines["piezo"] = session["piezo"]["baseline_statistics"]
+    out = dict(
+        wavesurfer=session["wavesurfer"],
+        video_metrics=camera["metrics"] if camera is not None else None,
+        piezo_samples=session["piezo"]["samples"] if piezo else None,
+        baseline_statistics=baselines,
+    )
+    if "fiber_photometry" in session:
+        out["fiber_photometry"] = session["fiber_photometry"]
+    return out
 
 
 def calculate_exclusions(session, intervals):
@@ -121,24 +161,47 @@ def calculate_exclusions(session, intervals):
     """
     duration = recording_duration(session)
     intervals = validate_intervals(intervals, duration)
+    scopes = available_scopes(session)
     for row in intervals:
-        if row["scope"] not in available_scopes(session):
-            raise ValueError("Vm exclusions are not applicable to an LFP-only recording")
-    camera = session["video"]["cam0"]
+        if row["scope"] not in scopes:
+            raise ValueError(f"Exclusion scope {row['scope']!r} is not applicable to this recording")
+    video = has_video(session)
+    piezo_ok = has_piezo(session)
+    camera = session["video"]["cam0"] if video else None
     ws = session["wavesurfer"]
-    ws_times = np.arange(len(ws["lfp_uV"]), dtype=float) / ws["sampling_rate_hz"]
-    metrics = camera["metrics"].copy()
-    piezo = session["piezo"]["samples"].copy()
-    baselines = deepcopy(dict(camera["baseline_statistics"], piezo=session["piezo"]["baseline_statistics"]))
+    n_samples = waveform_sample_count(ws, recording_mode(session))
+    ws_times = np.arange(n_samples, dtype=float) / float(ws["sampling_rate_hz"])
+    metrics = camera["metrics"].copy() if camera is not None else None
+    piezo = session["piezo"]["samples"].copy() if piezo_ok else None
+    baselines = deepcopy(dict(camera["baseline_statistics"])) if camera is not None else {}
+    if piezo_ok:
+        baselines["piezo"] = deepcopy(session["piezo"]["baseline_statistics"])
     measured_onsets = session["infusions"]["measured_WS"]["onset_s"]
     onset = float(measured_onsets[0]) if len(measured_onsets) else None
     linked = session.get("metadata", {}).get("baseline_reference", {})
-    result = dict(wavesurfer={}, video_metrics=metrics, piezo_samples=piezo,
-                  baseline_statistics=baselines, included_masks={}, sample_counts={}, warnings=[])
+    fp_out = deepcopy(session["fiber_photometry"]) if "fiber_photometry" in session else None
+    result = dict(
+        wavesurfer={},
+        video_metrics=metrics,
+        piezo_samples=piezo,
+        baseline_statistics=baselines,
+        included_masks={},
+        sample_counts={},
+        warnings=[],
+    )
+    if fp_out is not None:
+        result["fiber_photometry"] = fp_out
+
     for signal in available_signals(session):
         if signal in ("vm", "lfp"):
             field = "vm_mV" if signal == "vm" else "lfp_uV"
             times, original = ws_times, np.asarray(ws[field], dtype=float)
+            coverage = np.ones(len(times), dtype=bool)
+        elif signal in ("fp_red", "fp_green"):
+            color = "red" if signal == "fp_red" else "green"
+            ch_data = session["fiber_photometry"]["channels"][color]
+            times = np.asarray(ch_data["time_s"], dtype=float)
+            original = np.asarray(ch_data["envelope"], dtype=float)
             coverage = np.ones(len(times), dtype=bool)
         else:
             data = piezo if signal == "piezo" else metrics
@@ -158,6 +221,9 @@ def calculate_exclusions(session, intervals):
             result["warnings"].append(f"{signal}: no finite usable samples remain")
         if signal in ("vm", "lfp"):
             result["wavesurfer"][field] = values
+        elif signal in ("fp_red", "fp_green"):
+            color = "red" if signal == "fp_red" else "green"
+            fp_out["channels"][color]["envelope"] = values
         else:
             data[field] = values
             # Ephys-only changes must leave behavior/piezo normalization unchanged.
@@ -247,8 +313,17 @@ def validate_exclusions(session):
     for field in ephys_fields(session).values():
         if not np.array_equal(actual["wavesurfer"][field], expected["wavesurfer"][field], equal_nan=True):
             raise ValueError(f"{field}: analysis values do not match the reviewed exclusions")
+    for fp_sig in fp_channels(session):
+        color = "red" if fp_sig == "fp_red" else "green"
+        actual_env = actual.get("fiber_photometry", {}).get("channels", {}).get(color, {}).get("envelope")
+        expected_env = expected.get("fiber_photometry", {}).get("channels", {}).get(color, {}).get("envelope")
+        if actual_env is None or not np.array_equal(actual_env, expected_env, equal_nan=True):
+            raise ValueError(f"{fp_sig}: analysis values do not match the reviewed exclusions")
     for group in ("video_metrics", "piezo_samples"):
-        if not actual[group].equals(expected[group]):
+        if expected[group] is None:
+            if actual[group] is not None:
+                raise ValueError(f"{group}: unexpected data in no-{group.split('_')[0]} session")
+        elif actual[group] is None or not actual[group].equals(expected[group]):
             raise ValueError(f"{group}: analysis values or native clocks differ from reviewed exclusions")
     for group in ("baseline_statistics", "sample_counts", "warnings"):
         if actual[group] != expected[group]:

@@ -19,14 +19,22 @@ from .video_storage import atomic_json, reserve_run, safe_component, check_cance
 from .infusion_intrinsic import (read_recording, recording_ids, membrane_resistance,
                                  characterization, ramp_rheobase)
 from .infusion_trimming import validate_exclusions
-from .infusion_signals import recording_mode, waveform_sample_count
+from .infusion_signals import (has_video, mode_has_fp, mode_has_lfp, mode_has_vm,
+                               recording_mode, session_channels, waveform_sample_count)
 from .infusion_resistance import analyze_resistance, ensure_resistance, METRICS
 from .infusion_membrane import (analyze_membrane, ensure_membrane,
                                METRICS as MEMBRANE_METRICS, MembraneParameters)
 
-SCHEMA_VERSION = "infusion_intermediate_v4"
-SUPPORTED_SCHEMAS = {"infusion_intermediate_v1", "infusion_intermediate_v2", "infusion_intermediate_v3", SCHEMA_VERSION}
-LFP_ONLY_SCHEMAS = {"infusion_intermediate_v3", "infusion_intermediate_v4"}
+SCHEMA_VERSION = "infusion_intermediate_v5"
+SUPPORTED_SCHEMAS = {
+    "infusion_intermediate_v1",
+    "infusion_intermediate_v2",
+    "infusion_intermediate_v3",
+    "infusion_intermediate_v4",
+    SCHEMA_VERSION,
+}
+LFP_ONLY_SCHEMAS = {"infusion_intermediate_v3", "infusion_intermediate_v4", SCHEMA_VERSION}
+FP_SCHEMAS = {SCHEMA_VERSION}
 INTRINSIC_COLUMNS = ["mouse_id", "raw_cell_id", "cell_type", "session_id", "treatment", "dose_mg_kg",
     "membrane_resistance_MOhm", "resistance_valid_levels", "resistance_expected_levels", "step_Rheobase_pA",
     "resting_Vm_mV", "sag_mV", "sag_amplitude_mV",
@@ -49,7 +57,8 @@ def new_dataset(mouse_id, mouse_information=None):
     return dict(metadata=dict(schema_version=SCHEMA_VERSION,
                               mouse_information=dict(mouse_information or {}, mouse_id=mouse_id),
                               parameters=dict(baseline="pre_first_measured_WS_DO2", baseline_ddof=0),
-                              source_files={}, created_utc=datetime.now(timezone.utc).isoformat()), cells={}, lfp_sessions={})
+                              source_files={}, created_utc=datetime.now(timezone.utc).isoformat()),
+                cells={}, lfp_sessions={}, fp_sessions={})
 
 
 def iter_sessions(dataset):
@@ -59,22 +68,39 @@ def iter_sessions(dataset):
             yield cell_id, session_id, session
     for session_id, session in dataset.get("lfp_sessions", {}).items():
         yield None, session_id, session
+    for session_id, session in dataset.get("fp_sessions", {}).items():
+        yield None, session_id, session
 
 
 def get_session(dataset, cell_id, session_id):
     if cell_id is None:
-        return dataset["lfp_sessions"][session_id]
+        if session_id in dataset.get("lfp_sessions", {}):
+            return dataset["lfp_sessions"][session_id]
+        return dataset["fp_sessions"][session_id]
     return dataset["cells"][cell_id]["sessions"][session_id]
 
 
 def add_lfp_session(dataset, session_id, session):
     session_id = safe_component(session_id, "Session ID")
-    if session_id in dataset.get("lfp_sessions", {}):
-        raise ValueError(f"LFP session {session_id} already exists; reopen it instead")
+    if session_id in dataset.get("lfp_sessions", {}) or session_id in dataset.get("fp_sessions", {}):
+        raise ValueError(f"Unpatched session {session_id} already exists; reopen it instead")
     if recording_mode(session) != "lfp_only":
         raise ValueError("An unpatched LFP session must explicitly use recording type lfp_only")
     validate_session(session, SCHEMA_VERSION)
     dataset.setdefault("lfp_sessions", {})[session_id] = session
+    dataset["metadata"]["schema_version"] = SCHEMA_VERSION
+
+
+def add_fp_session(dataset, session_id, session):
+    session_id = safe_component(session_id, "Session ID")
+    if session_id in dataset.get("fp_sessions", {}) or session_id in dataset.get("lfp_sessions", {}):
+        raise ValueError(f"Unpatched session {session_id} already exists; reopen it instead")
+    if recording_mode(session) not in {"fp_only", "lfp_fp"}:
+        raise ValueError("An unpatched FP session must use recording type fp_only or lfp_fp")
+    if session["alignment"]["QC_status"] != "accepted":
+        raise ValueError("Accept alignment/combined QC before adding the session")
+    validate_session(session, SCHEMA_VERSION)
+    dataset.setdefault("fp_sessions", {})[session_id] = session
     dataset["metadata"]["schema_version"] = SCHEMA_VERSION
 
 
@@ -175,8 +201,8 @@ def session_ramp(session, period):
 
 
 def add_session(dataset, raw_cell_id, session_id, session, pre=None, post=None):
-    if recording_mode(session) != "vm_lfp":
-        raise ValueError("Store unpatched recordings as LFP sessions, not numerical cells")
+    if not mode_has_vm(recording_mode(session)):
+        raise ValueError("Store unpatched recordings under LFP/FP sessions, not numerical cells")
     cell = dataset["cells"][str(raw_cell_id)]
     session_id = safe_component(session_id, "Session ID")
     if session_id in cell["sessions"]:
@@ -273,7 +299,9 @@ def validate_dataset(dataset):
         raise ValueError("Not a supported infusion intermediate dataset; legacy files are separate")
     safe_component(dataset["metadata"]["mouse_information"]["mouse_id"], "Mouse ID")
     if dataset.get("lfp_sessions") and version not in LFP_ONLY_SCHEMAS:
-        raise ValueError("LFP-only sessions require infusion_intermediate_v3 or v4")
+        raise ValueError("LFP-only sessions require infusion_intermediate_v3 or newer")
+    if dataset.get("fp_sessions") and version not in FP_SCHEMAS:
+        raise ValueError("Fiber photometry sessions require infusion_intermediate_v5")
     for cell_id, cell in dataset["cells"].items():
         if str(cell["metadata"]["raw_cell_id"]) != cell_id:
             raise ValueError("Stored cell key differs from raw cell ID")
@@ -285,11 +313,18 @@ def validate_dataset(dataset):
                 raise ValueError("Optopatch final type needs human confirmation before publication")
             if classification["final_type"] != cell["metadata"]["cell_type"]:
                 raise ValueError("Cell type differs from its confirmed Optopatch review")
+    lfp_ids = set(dataset.get("lfp_sessions", {}))
+    fp_ids = set(dataset.get("fp_sessions", {}))
     for cell_id, session_id, session in iter_sessions(dataset):
         safe_component(session_id, "Session ID")
-        expected_mode = "lfp_only" if cell_id is None else "vm_lfp"
-        if recording_mode(session) != expected_mode:
-            raise ValueError("Session recording type disagrees with its cell/LFP storage location")
+        mode = recording_mode(session)
+        if cell_id is None:
+            if session_id in lfp_ids and mode != "lfp_only":
+                raise ValueError("LFP session recording type must be lfp_only")
+            if session_id in fp_ids and mode not in {"fp_only", "lfp_fp"}:
+                raise ValueError("FP session recording type must be fp_only or lfp_fp")
+        elif not mode_has_vm(mode):
+            raise ValueError("Patched cell session must use a Vm recording mode")
         validate_session(session, version)
         link = session["metadata"].get("baseline_reference", {})
         if link.get("role") == "followup":
@@ -302,19 +337,52 @@ def validate_dataset(dataset):
                 raise ValueError("Linked follow-up cannot contain a measured infusion")
 
 
+def _validate_fiber_photometry(fp):
+    if not isinstance(fp, dict) or not isinstance(fp.get("channels"), dict) or not fp["channels"]:
+        raise ValueError("Fiber photometry data must include at least one demodulated channel")
+    for color, ch in fp["channels"].items():
+        if color not in {"red", "green"}:
+            raise ValueError(f"Unknown FP color: {color!r}")
+        times = np.asarray(ch["time_s"], dtype=float)
+        env = np.asarray(ch["envelope"], dtype=float)
+        if times.ndim != 1 or env.ndim != 1 or len(times) == 0 or len(times) != len(env):
+            raise ValueError(f"FP {color}: time_s and envelope must be nonempty 1-D arrays of equal length")
+        if not np.all(np.isfinite(times)) or not np.all(np.isfinite(env)):
+            raise ValueError(f"FP {color}: time_s and raw envelope must be finite")
+        if len(times) > 1 and np.any(np.diff(times) <= 0):
+            raise ValueError(f"FP {color}: time_s must be strictly increasing")
+        for key in ("output_hz", "carrier_hz", "lowpass_hz"):
+            val = float(ch[key])
+            if not np.isfinite(val) or val <= 0:
+                raise ValueError(f"FP {color}: {key} must be positive")
+        if not isinstance(ch.get("virus"), str) or not ch["virus"].strip():
+            raise ValueError(f"FP {color}: virus label is required")
+        if not isinstance(ch.get("brain_region"), str) or not ch["brain_region"].strip():
+            raise ValueError(f"FP {color}: brain_region is required")
+
+
 def validate_session(session, version):
     mode = recording_mode(session)
     waveform_sample_count(session["wavesurfer"], mode)
-    if mode == "lfp_only":
-        if version not in LFP_ONLY_SCHEMAS:
-            raise ValueError("LFP-only sessions require infusion_intermediate_v3 or v4")
-        region = session["metadata"].get("lfp_region")
-        if not isinstance(region, str) or not region.strip():
-            raise ValueError("LFP-only session requires an LFP region")
+    if (mode_has_fp(mode) or "fiber_photometry" in session or not has_video(session)) and version not in FP_SCHEMAS:
+        raise ValueError("Fiber photometry / no-video sessions require infusion_intermediate_v5")
+    if mode_has_fp(mode):
+        if "fiber_photometry" not in session:
+            raise ValueError(f"{mode}: missing fiber_photometry data")
+        _validate_fiber_photometry(session["fiber_photometry"])
+    elif "fiber_photometry" in session:
+        raise ValueError(f"{mode}: unexpected fiber_photometry data")
+    if not mode_has_vm(mode):
+        if mode == "lfp_only" and version not in LFP_ONLY_SCHEMAS:
+            raise ValueError("LFP-only sessions require infusion_intermediate_v3 or newer")
+        if mode_has_lfp(mode):
+            region = session["metadata"].get("lfp_region")
+            if not isinstance(region, str) or not region.strip():
+                raise ValueError(f"{mode} session requires an LFP region")
         if any(key in session for key in ("ramps", "intrinsic_properties", "characterization", "optopatch")):
-            raise ValueError("Patch measurements are not applicable to an LFP-only session")
+            raise ValueError("Patch measurements are not applicable to an unpatched session")
         if session["metadata"].get("raw_cell_id") is not None:
-            raise ValueError("Do not assign a raw cell ID to an unpatched LFP session")
+            raise ValueError("Do not assign a raw cell ID to an unpatched session")
     else:
         for period in ("pre", "post"):
             result = session_ramp(session, period)
@@ -333,16 +401,18 @@ def validate_session(session, version):
     validation = session["alignment"]["DO2_validation"]
     if validation["review_required"] and not (validation["review_accepted"] and validation["review_note"].strip()):
         raise ValueError("DO2 discrepancy requires an explicit acceptance note")
-    camera = session["video"]["cam0"]
-    counts = [len(camera[key]) for key in ("frames", "metrics", "tracking")]
-    if len(set(counts)) != 1 or not counts[0]:
-        raise ValueError("Frame/timestamp/tracking count mismatch in dataset")
-    paths = camera.get("source_paths", {})
-    if version == SCHEMA_VERSION and not (paths.get("source_video") or camera.get("source_identity", {}).get("path")):
-        raise ValueError("Saved infusion session needs its original cam0 video path")
+    if has_video(session):
+        camera = session["video"]["cam0"]
+        counts = [len(camera[key]) for key in ("frames", "metrics", "tracking")]
+        if len(set(counts)) != 1 or not counts[0]:
+            raise ValueError("Frame/timestamp/tracking count mismatch in dataset")
+        paths = camera.get("source_paths", {})
+        if version in {"infusion_intermediate_v4", SCHEMA_VERSION} and not (
+                paths.get("source_video") or camera.get("source_identity", {}).get("path")):
+            raise ValueError("Saved infusion session needs its original cam0 video path")
     link = session["metadata"].get("baseline_reference", {})
-    if link and version != SCHEMA_VERSION:
-        raise ValueError("Linked baseline sessions require infusion_intermediate_v4")
+    if link and version not in {"infusion_intermediate_v4", SCHEMA_VERSION}:
+        raise ValueError("Linked baseline sessions require infusion_intermediate_v4 or newer")
     if link and link.get("role") not in {"reference", "followup"}:
         raise ValueError("Unknown linked baseline role")
 
@@ -408,7 +478,12 @@ def save_dataset(dataset, output_root, cancel=lambda: False):
             for name, recording in cell[kind]["recordings"].items():
                 sources[name] = recording["source"]
     for cell_id, session_id, session in iter_sessions(dataset):
-        owner = "lfp" if cell_id is None else f"cell_{cell_id}"
+        if cell_id is not None:
+            owner = f"cell_{cell_id}"
+        elif session_id in dataset.get("fp_sessions", {}):
+            owner = "fp"
+        else:
+            owner = "lfp"
         sources[f"{owner}__{session_id}"] = session["metadata"]["source_pairing"]
     dataset["metadata"]["source_files"] = sources
     folder = reserve_run(Path(output_root) / "Infusion_Intermediate" / mouse)
@@ -421,19 +496,31 @@ def save_dataset(dataset, output_root, cancel=lambda: False):
             _write_node(handle, name, value)
         handle.flush()
     check_cancel(cancel)
-    # Read back the numerical DLC table and original video path before publishing.
+    # Read back the numerical DLC table and FP envelopes before publishing.
     with h5py.File(temporary, "r") as handle:
         for cell_id, session_id, session in iter_sessions(dataset):
             check_cancel(cancel)
-            owner = (handle["lfp_sessions"] if cell_id is None else handle["cells"][cell_id]["sessions"])
-            saved = owner[session_id]["video"]["cam0"]
-            actual = _read_node(saved["tracking"])
-            if not actual.equals(session["video"]["cam0"]["tracking"]):
-                raise ValueError(f"Tracking readback differs for {cell_id or 'LFP'} / {session_id}")
-            stored_path = _read_node(saved["source_paths"]).get("source_video")
-            expected_path = session["video"]["cam0"]["source_paths"].get("source_video")
-            if stored_path != expected_path:
-                raise ValueError(f"Original video path readback differs for {session_id}")
+            if cell_id is not None:
+                owner = handle["cells"][cell_id]["sessions"]
+            elif session_id in dataset.get("fp_sessions", {}):
+                owner = handle["fp_sessions"]
+            else:
+                owner = handle["lfp_sessions"]
+            if has_video(session):
+                saved = owner[session_id]["video"]["cam0"]
+                actual = _read_node(saved["tracking"])
+                if not actual.equals(session["video"]["cam0"]["tracking"]):
+                    raise ValueError(f"Tracking readback differs for {cell_id or 'unpatched'} / {session_id}")
+                stored_path = _read_node(saved["source_paths"]).get("source_video")
+                expected_path = session["video"]["cam0"]["source_paths"].get("source_video")
+                if stored_path != expected_path:
+                    raise ValueError(f"Original video path readback differs for {session_id}")
+            if "fiber_photometry" in session:
+                saved_fp = _read_node(owner[session_id]["fiber_photometry"])
+                for color, ch in session["fiber_photometry"]["channels"].items():
+                    np.testing.assert_allclose(saved_fp["channels"][color]["envelope"], ch["envelope"], equal_nan=True)
+                    if saved_fp["channels"][color]["virus"] != ch["virus"]:
+                        raise ValueError(f"FP {color} virus readback differs for {session_id}")
         for raw, cell in dataset["cells"].items():
             stored = _read_node(handle[f"cells/{raw}/intrinsic_properties/resistance_analysis"])
             expected = cell["intrinsic_properties"]["resistance_analysis"]
@@ -525,15 +612,23 @@ def save_dataset(dataset, output_root, cancel=lambda: False):
         writer.writerows(char_rows)
     with (folder / "session_summary.csv").open("x", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=["mouse_id", "recording_mode", "raw_cell_id", "session_id",
-            "treatment", "dose_mg_kg", "lfp_region", "intrinsic_status", "source_recording_id"])
+            "treatment", "dose_mg_kg", "lfp_region", "has_video",
+            "fp_red_virus", "fp_red_region", "fp_green_virus", "fp_green_region",
+            "intrinsic_status", "source_recording_id"])
         writer.writeheader()
         for cell_id, session_id, session in iter_sessions(dataset):
             meta = session["metadata"]
             region = meta.get("lfp_region", "")
             if not region and cell_id is not None:
                 region = dataset["cells"][cell_id]["metadata"].get("brain_regions", {}).get("lfp", "")
+            fp_ch = session.get("fiber_photometry", {}).get("channels", {})
             writer.writerow(dict(mouse_id=mouse, recording_mode=recording_mode(session), raw_cell_id=cell_id,
                 session_id=session_id, treatment=meta["treatment"], dose_mg_kg=meta["dose_mg_kg"], lfp_region=region,
+                has_video=has_video(session),
+                fp_red_virus=fp_ch.get("red", {}).get("virus", ""),
+                fp_red_region=fp_ch.get("red", {}).get("brain_region", ""),
+                fp_green_virus=fp_ch.get("green", {}).get("virus", ""),
+                fp_green_region=fp_ch.get("green", {}).get("brain_region", ""),
                 intrinsic_status="not_applicable_no_patch" if cell_id is None else "available",
                 source_recording_id=meta.get("source_recording_id", Path(meta["source_pairing"].get("wavesurfer", "")).stem)))
     atomic_json(folder / "complete.json", dict(schema_version=version, dataset=destination.name))
@@ -562,7 +657,10 @@ def dataset_with_edited_session(dataset, cell_id, session_id, session, source_pa
     validate_exclusions(session)
     edited = dict(dataset, metadata=deepcopy(dataset["metadata"]), cells=dict(dataset["cells"]))
     if cell_id is None:
-        edited["lfp_sessions"] = dict(dataset["lfp_sessions"], **{session_id: session})
+        if session_id in dataset.get("fp_sessions", {}):
+            edited["fp_sessions"] = dict(dataset.get("fp_sessions", {}), **{session_id: session})
+        else:
+            edited["lfp_sessions"] = dict(dataset.get("lfp_sessions", {}), **{session_id: session})
     else:
         cell = dict(dataset["cells"][cell_id], sessions=dict(dataset["cells"][cell_id]["sessions"]))
         cell["sessions"][session_id] = session

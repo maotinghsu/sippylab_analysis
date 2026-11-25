@@ -17,9 +17,29 @@ import shutil
 import tempfile
 
 DEFAULT_CACHE_ROOT = Path(r"C:\DLC\VideoCache")
+VIDEO_EXTENSIONS = (".avi", ".mp4")
 SIDECARS = ("VideoTimestamps_cam0.csv", "CameraPulses_cam0.csv", "DO2Pulses.csv", "DO3Pulses.csv",
             "PiezoTrace.csv", "recording_settings.json", "recording_summary.json")
 COPY_CHUNK_BYTES = 4 * 1024 * 1024
+
+
+def is_cam0_video(path):
+    """Return True if path is a *_cam0.avi or *_cam0.mp4 video filename."""
+    p = Path(path)
+    return p.stem.lower().endswith("_cam0") and p.suffix.lower() in VIDEO_EXTENSIONS
+
+
+def find_cam0_videos(folder):
+    """Return sorted *_cam0.{avi,mp4} video paths inside folder."""
+    folder = Path(folder)
+    if not folder.is_dir():
+        return []
+    return sorted(p for p in folder.iterdir() if p.is_file() and is_cam0_video(p))
+
+
+def video_file_filter():
+    """Qt file dialog filter accepting both AVI and MP4 cam0 recordings."""
+    return "Video (*.avi *.mp4)"
 
 
 def check_cancel(cancel):

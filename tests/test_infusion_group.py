@@ -354,7 +354,7 @@ def test_group_gui_select_preview_and_invalidate(app, saved_dataset):
     try:
         window.show()
         window.catalog_ready(read_catalog([path]))
-        assert window.tabs.count() == 4 and window.table.rowCount() == 1
+        assert window.tabs.count() == 5 and window.table.rowCount() == 1
         window.analysis_ready(synthetic_result())
         app.processEvents()
         assert window.selectors["vm"].count() == 5

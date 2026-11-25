@@ -73,7 +73,7 @@ DLC_QC_BODY_COLORS = {
 
 
 def pick_cam0_video(video_name_field, prefer_stem=None):
-    """Resolve the cam0 .avi path from a sweep's ``Video_name`` field.
+    """Resolve the cam0 .avi/.mp4 path from a sweep's ``Video_name`` field.
 
     ``Video_name`` in ``final_master_dataset`` is a ragged per-sweep list of
     video paths (bytes or str), sometimes wrapped one level deep like the other
@@ -241,7 +241,7 @@ def qc_preview_dlc_sweep(df_dlc, behavior_df=None, cam_fs=CAM0_FS, ws_fs=WS_FS,
     tone exclusion; any onset not in ``'kept'`` is drawn hollow/dimmed, so a
     rejected onset is visibly one sitting inside a grey exclusion band.
 
-    ``video_path`` (optional): a cam0 ``.avi`` for this sweep. When given and
+    ``video_path`` (optional): a cam0 ``.avi``/``.mp4`` for this sweep. When given and
     openable, the layout becomes a **2×2 grid** — top-left Pupil, top-right
     Whisker, bottom-left face_2, bottom-right the video — with Play/Pause + a
     scrub slider + a frame readout beneath it. A vertical PLAYHEAD line on the
@@ -758,7 +758,7 @@ class DLCQCRunner:
         ONSETS it produced — that is the point of the QC: check the onsets are
         labeled correctly. (Previewing first would have nothing to mark.)
 
-        ``video_path`` (optional cam0 .avi) is forwarded to the preview, giving
+        ``video_path`` (optional cam0 .avi/.mp4) is forwarded to the preview, giving
         the 2×2 movement-panels + draggable/playable video layout.
         ``offset`` is the sweep's camera<->WaveSurfer offset (WS samples). The
         same value is used for tone exclusion, returned WS onset indices, and
