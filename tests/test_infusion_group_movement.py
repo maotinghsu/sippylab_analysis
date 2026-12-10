@@ -19,7 +19,8 @@ from sippylab_analysis.infusion_group_settings import GroupSettings
 from sippylab_analysis.infusion_group_traces import lfp_preview
 from sippylab_analysis.infusion_group_movement import (
     MOVEMENT_PERIODS, MOVEMENT_TYPES, MovementParameters, MovementGroupParameters,
-    analyze_movement, build_movement_groups, detect_recording, movement_period_labels,
+    analyze_movement, attach_followup_movement_groups, build_movement_groups,
+    detect_recording, movement_period_labels, movement_periods,
     rebaseline_movement_records, reperiod_movement_records, review_signature)
 
 
@@ -151,7 +152,7 @@ class InfusionMovementTests(unittest.TestCase):
         mask_05_00 = (t_trace >= -0.5 - 1e-9) & (t_trace <= 0.0 + 1e-9)
         self.assertAlmostEqual(float(np.mean(periods["early"]["traces"]["vm"]["mean"][mask_05_00])), 0.0, places=4)
         # Rebaseline in-memory to [-1.0, -0.5] and reperiod in-memory to Early=0..1 min, Late=2..3 min
-        rec = dict(metadata=row, movement=mv)
+        rec = dict(metadata=row, signals={}, movement=mv)
         rebaseline_movement_records([rec], -1.0, -0.5)
         custom_gp = MovementGroupParameters(1, early_start_min=0.0, early_end_min=1.0, late_start_min=2.0, late_end_min=3.0)
         custom_gp.validate()
@@ -171,9 +172,139 @@ class InfusionMovementTests(unittest.TestCase):
             dict(early_start_min=2.0, early_end_min=1.0),
             dict(late_start_min=-1.0),
             dict(late_start_min=2.0, late_end_min=2.0),
+            dict(post_mode="invalid"),
+            dict(post_mode=123),
         ):
             with self.assertRaises(ValueError):
                 MovementGroupParameters(**bad).validate()
+
+    def test_entire_post_mode_reperiod_groups_followup_and_exports(self):
+        n = 245 * 30
+        camera = np.arange(n) / 30.0
+        whisker = np.zeros(n)
+        # Pre (30 s), Early (90 s, 145 s), Late (210 s)
+        whisker[[900, 2700, 4350, 6300]] = 5.0
+        face = np.zeros(n)
+        metrics = pd.DataFrame(dict(
+            ws_time_s=camera, in_ws_coverage=np.ones(n, bool),
+            pupil_px=np.full(n, 10.0), eye_closed=np.zeros(n, bool),
+            acquisition_gap_before=np.zeros(n, bool), whisker_z=whisker, face_z=face,
+        ))
+        fs = 1000
+        wave_time = np.arange(245 * fs) / fs
+        vm = -70.0 + 0.5 * wave_time
+        lfp = 2.0 * wave_time
+        ws = dict(sampling_rate_hz=fs, vm_mV=vm, lfp_uV=lfp)
+        session = dict(
+            wavesurfer=ws, analysis_data=dict(wavesurfer=ws, video_metrics=metrics),
+            qc_exclusions=dict(intervals=[]),
+            infusions=dict(measured_WS=dict(onset_s=np.array([60.0]), offset_s=np.array([65.0]))),
+        )
+        row = source_row()
+        row.update(include_vm=True, include_lfp=True, include_movement=True, include_ramp=False)
+        criteria = MovementParameters()
+        approvals = {name: dict(status="approved", signature=review_signature(row, criteria)) for name in MOVEMENT_TYPES}
+        row["movement_reviews"] = approvals
+        post_gp = MovementGroupParameters(min_events_per_unit_period=1, post_mode="post")
+        post_gp.validate()
+        self.assertEqual(movement_periods(post_gp), ("pre", "post"))
+        mv = analyze_movement(session, row, criteria, GroupParameters(lfp_filter_enabled=False),
+                              {"vm": vm, "lfp": lfp}, approvals, movement_group_parameters=post_gp)
+        periods = mv["types"]["whisker"]["periods"]
+        self.assertEqual(set(periods), {"pre", "post"})
+        self.assertEqual((periods["pre"]["count"], periods["post"]["count"]), (1, 3))
+        self.assertAlmostEqual(periods["post"]["rate_hz"], 3.0 / 180.0, places=4)
+        self.assertEqual(periods["post"]["traces"]["vm"]["count"], 3)
+        self.assertEqual([e["period"] for e in mv["events"]], ["pre", "post", "post", "post"])
+
+        rec = dict(metadata=row, signals={}, movement=mv)
+        split_gp = MovementGroupParameters(1, post_mode="early_late")
+        reperiod_movement_records([rec], split_gp, 0.8)
+        self.assertEqual(set(mv["types"]["whisker"]["periods"]), {"pre", "early", "late"})
+        self.assertEqual(mv["types"]["whisker"]["periods"]["early"]["count"], 2)
+        self.assertEqual(mv["types"]["whisker"]["periods"]["late"]["count"], 1)
+
+        reperiod_movement_records([rec], post_gp, 0.8)
+        self.assertEqual(set(mv["types"]["whisker"]["periods"]), {"pre", "post"})
+        self.assertEqual(mv["types"]["whisker"]["periods"]["post"]["count"], 3)
+
+        rec2 = deepcopy(rec)
+        rec2["metadata"] = source_row(mouse="M2", session_id="R2")
+        fu = deepcopy(rec)
+        fu["linked_followup"] = True
+        fu["metadata"] = dict(row, session_id="R1_fu", source_recording_id="R1_fu",
+                              baseline_reference=dict(role="followup", session_id="R1", elapsed_from_infusion_s=300.0))
+        for mtype in MOVEMENT_TYPES:
+            fu["movement"]["types"][mtype]["periods"] = dict(
+                followup=deepcopy(fu["movement"]["types"][mtype]["periods"]["post"])
+            )
+
+        groups_no_fu = build_movement_groups([rec, rec2], post_gp)
+        no_fu_result = dict(
+            parameters=asdict(GroupParameters(lfp_filter_enabled=False)),
+            movement_parameters=asdict(criteria),
+            movement_group_parameters=asdict(post_gp),
+            selection=[row, rec2["metadata"]],
+            records=[rec, rec2],
+            skipped=[],
+            groups=[],
+            movement_groups=groups_no_fu,
+        )
+        for choice in [c for c in figure_choices(no_fu_result) if c["tab"] == "movement_results"]:
+            fig = make_figure(no_fu_result, choice)
+            if choice["kind"] in {"movement_trace", "movement_heatmap", "movement_individual_trace"}:
+                self.assertEqual(len(fig.axes), 2)
+            elif choice["kind"] in {"movement_rate", "movement_individual_rate"}:
+                self.assertEqual(len(fig.axes), 1)
+                self.assertEqual([t.get_text() for t in fig.axes[0].get_xticklabels()], ["PRE", "POST"])
+            fig.clear()
+
+        groups = build_movement_groups([rec, rec2], post_gp)
+        attach_followup_movement_groups(groups, [rec, rec2, fu], 1)
+        rate_group = next(g for g in groups if g["signal"] == "rate" and g["movement_type"] == "whisker")
+        vm_group = next(g for g in groups if g["signal"] == "vm" and g["movement_type"] == "whisker")
+        self.assertEqual(rate_group["periods"], ["pre", "post"])
+        self.assertEqual(rate_group["included_event_counts"], [2, 6])
+        self.assertIn("pre_post", rate_group["period_statistics"])
+        self.assertIn("post_followup", rate_group["followup"])
+        self.assertIn("post_mean", vm_group)
+        self.assertNotIn("early_mean", vm_group)
+
+        result = dict(
+            parameters=asdict(GroupParameters(lfp_filter_enabled=False)),
+            movement_parameters=asdict(criteria),
+            movement_group_parameters=asdict(post_gp),
+            selection=[row, rec2["metadata"]],
+            records=[rec, rec2],
+            skipped=[],
+            groups=[],
+            movement_groups=groups,
+        )
+        choices = [c for c in figure_choices(result) if c["tab"] == "movement_results"]
+        for choice in choices:
+            fig = make_figure(result, choice)
+            if choice["kind"] in {"movement_trace", "movement_heatmap"}:
+                self.assertEqual(len(fig.axes), 3)
+            elif choice["kind"] == "movement_individual_trace":
+                self.assertEqual(len(fig.axes), 2)
+            elif choice["kind"] == "movement_rate":
+                self.assertEqual(len(fig.axes), 1)
+                self.assertEqual([t.get_text() for t in fig.axes[0].get_xticklabels()], ["PRE", "POST", "Later follow-up"])
+            elif choice["kind"] == "movement_individual_rate":
+                self.assertEqual(len(fig.axes), 1)
+                self.assertEqual([t.get_text() for t in fig.axes[0].get_xticklabels()], ["PRE", "POST"])
+            fig.clear()
+
+        with TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as temp:
+            folder = save_group_results(result, temp, save_figures=False)
+            groups_df = pd.read_csv(folder / "movement_groups.csv")
+            self.assertIn("post_mode", groups_df.columns)
+            self.assertTrue((groups_df[groups_df["signal"] == "rate"]["post_mode"] == "post").all())
+            self.assertIn("pre_post_p_value", groups_df.columns)
+            with h5py.File(folder / "group_results.h5", "r") as handle:
+                restored_rec = _read_node(handle["records"]["item_000000"])
+            reperiod_movement_records([restored_rec], split_gp, 0.8)
+            self.assertEqual(set(restored_rec["movement"]["types"]["whisker"]["periods"]), {"pre", "early", "late"})
 
     def test_revision_invalidates_approval_and_rates_use_mice(self):
         row, criteria = source_row(), MovementParameters()
@@ -183,8 +314,19 @@ class InfusionMovementTests(unittest.TestCase):
                             review_signature(row, replace(criteria, threshold_z=4)))
         self.assertEqual(review_signature(row, criteria),
                          review_signature(row, replace(criteria, epoch_baseline_start_s=-0.3, epoch_baseline_end_s=0.0)))
+        self.assertEqual(review_signature(row, criteria),
+                         review_signature(row, replace(criteria, epoch_pre_s=0.5, epoch_post_s=1.5)))
         session = synthetic_session()
         approvals = {name: dict(status="approved", signature=review_signature(row, criteria)) for name in MOVEMENT_TYPES}
+        short_criteria = replace(criteria, epoch_pre_s=0.5, epoch_post_s=1.5,
+                                 epoch_baseline_start_s=-0.4, epoch_baseline_end_s=0.0)
+        short_mv = analyze_movement(session, row, short_criteria,
+            GroupParameters(pre_start_s=-50, post_end_s=50, lfp_filter_enabled=False),
+            {"vm": session["wavesurfer"]["vm_mV"], "lfp": session["wavesurfer"]["lfp_uV"]}, approvals)
+        self.assertEqual(len(short_mv["trace_time_s"]), 2001)
+        self.assertAlmostEqual(float(short_mv["trace_time_s"][0]), -0.5)
+        self.assertAlmostEqual(float(short_mv["trace_time_s"][-1]), 1.5)
+        self.assertEqual(short_mv["types"]["whisker"]["periods"]["pre"]["traces"]["vm"]["events"].shape, (1, 2001))
         movement = analyze_movement(session, row, criteria,
             GroupParameters(pre_start_s=-50, post_end_s=50, lfp_filter_enabled=False), {}, approvals)
         first = dict(metadata=row, movement=movement)
@@ -306,6 +448,9 @@ class InfusionMovementTests(unittest.TestCase):
             custom_mgp = MovementGroupParameters(7, 0.25, 1.25, 1.5, 3.0)
             settings.save_movement_group(custom_mgp)
             self.assertEqual(settings.load_movement_group(), custom_mgp)
+            post_mgp = MovementGroupParameters(7, 0.25, 1.25, 1.5, 3.0, post_mode="post")
+            settings.save_movement_group(post_mgp)
+            self.assertEqual(settings.load_movement_group(), post_mgp)
             # Legacy v1 minimum carries forward while adopting new Early/Late defaults
             legacy_ini = str(Path(temp) / "legacy.ini")
             legacy = GroupSettings(QSettings(legacy_ini, QSettings.IniFormat))
@@ -314,6 +459,7 @@ class InfusionMovementTests(unittest.TestCase):
             self.assertEqual(migrated.min_events_per_unit_period, 9)
             self.assertEqual((migrated.early_start_min, migrated.early_end_min, migrated.late_start_min, migrated.late_end_min),
                              (0.0, 1.5, 1.5, None))
+            self.assertEqual(migrated.post_mode, "early_late")
             settings.save_movement_review(row, criteria, "whisker", "approved")
             self.assertEqual(settings.load_movement_reviews(row, criteria)["whisker"]["status"], "approved")
             self.assertEqual(settings.load_movement_reviews(row, replace(criteria, threshold_z=4)), {})

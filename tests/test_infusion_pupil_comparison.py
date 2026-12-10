@@ -236,7 +236,7 @@ def test_figures_exports_and_new_run_isolation(monkeypatch, tmp_path):
     result = analyze_pupil_pairs(pairs(), params())
     for mouse in (None, 'M1'):
         fig = comparison_figure(result, mouse)
-        assert len(fig.axes) == 2
+        assert len(fig.axes) == (4 if mouse is None else 2)
         if mouse:
             np.testing.assert_equal(fig.axes[1].lines[0].get_ydata(), result['pairs'][0]['bins']['difference_z'])
         assert all(not line.get_path().should_simplify for ax in fig.axes for line in ax.lines)

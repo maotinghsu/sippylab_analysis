@@ -12,12 +12,13 @@ import re
 
 import h5py
 import numpy as np
-from scipy.signal import periodogram
+from scipy.signal import get_window
 from scipy.integrate import trapezoid
 from scipy.stats import wilcoxon
 
 from .infusion_group_ap import APRemovalParameters, parameters_for_row, remove_action_potentials
-from .infusion_dataset import SUPPORTED_SCHEMAS, _read_node, load_dataset, get_session, session_ramp
+from .infusion_dataset import SUPPORTED_SCHEMAS, _read_node, load_dataset, load_sessions_slice, get_session, session_ramp
+from .infusion_group_cache import session_revision_key
 from .infusion_fp import canonical_fp_region
 from .infusion_signals import mode_has_lfp, mode_has_vm
 from .infusion_group_traces import finite_runs, filter_lfp, check_source, sample_ceiling
@@ -34,6 +35,8 @@ from .infusion_group_ramp_exclusions import RampGroupExclusions, ramp_exclusion_
 from .infusion_group_ramp_comparison import build_ramp_comparisons
 from .infusion_group_movement import (MOVEMENT_TYPES, MovementParameters, MovementGroupParameters,
     analyze_movement, build_movement_groups, attach_followup_movement_groups, review_signature)
+
+_DEFAULT_LOAD_DATASET = load_dataset
 
 
 @dataclass(frozen=True)
@@ -68,8 +71,11 @@ class GroupParameters:
     lfp_frequency_high_hz: float = 10.
     comparison_power_low_hz: float = 1.
     comparison_power_high_hz: float = 4.
+    vm_power_remove_ap: bool = False
 
     def validate(self):
+        if not isinstance(self.vm_power_remove_ap, (bool, np.bool_)):
+            raise ValueError("Vm AP removal power option must be a boolean")
         if not np.isfinite(list(asdict(self).values())).all():
             raise ValueError("Analysis parameters must be finite")
         if not self.pre_start_s < self.pre_end_s <= 0:
@@ -323,6 +329,40 @@ def subthreshold_vm(values, fs, cell_type, cancel=lambda: False, return_peaks=Fa
     return (clean, info["peak_indices"]) if return_peaks else clean
 
 
+def _cached_subthreshold_vm(values, fs, row, cancel=lambda: False, cache=None):
+    ap_params = parameters_for_row(row)
+    if cache is None:
+        return subthreshold_vm(values, fs, row["cell_type"], cancel, parameters=ap_params, return_info=True)
+    key = (
+        session_revision_key(row),
+        str(row.get("cell_type", "")),
+        float(fs),
+        tuple(sorted(asdict(ap_params).items())),
+    )
+    return cache.get_or_compute(
+        cache.ap_vm,
+        key,
+        lambda: subthreshold_vm(values, fs, row["cell_type"], cancel, parameters=ap_params, return_info=True),
+    )
+
+
+def _cached_filter_lfp(values, fs, row, parameters, cancel=lambda: False, cache=None):
+    if cache is None:
+        return filter_lfp(values, fs, parameters, cancel)
+    key = (
+        session_revision_key(row),
+        float(fs),
+        bool(parameters.lfp_filter_enabled),
+        float(parameters.lfp_low_hz),
+        float(parameters.lfp_high_hz),
+    )
+    return cache.get_or_compute(
+        cache.lfp,
+        key,
+        lambda: filter_lfp(values, fs, parameters, cancel),
+    )
+
+
 def window_summary(values, fs, bounds, min_coverage):
     start, stop = bounds
     lo, hi = max(0, sample_ceiling(start, fs)), min(len(values), sample_ceiling(stop, fs))
@@ -363,7 +403,75 @@ def spectral_window_summary(spectrum, fs, onset, bounds, parameters, band=False)
                 spectral_windows=count, spectral_coverage=coverage, spectral_reason=reason)
 
 
-def spectral_series(values, fs, onset, intervals, bounds, parameters, cancel=lambda: False, signal="vm"):
+def _interp_matrix(target_freq, native_freq, power_2d):
+    """Vectorized 1-D linear interpolation across all valid windows (matches np.interp)."""
+    target_freq = np.asarray(target_freq, float)
+    native_freq = np.asarray(native_freq, float)
+    if len(native_freq) == 1:
+        return np.repeat(power_2d[:, :1].T, len(target_freq), axis=0)
+    idx = np.searchsorted(native_freq, target_freq, side="right") - 1
+    idx = np.clip(idx, 0, len(native_freq) - 2)
+    denom = native_freq[idx + 1] - native_freq[idx]
+    weight = np.where(denom > 0, (target_freq - native_freq[idx]) / denom, 0.0)
+    weight = np.where(target_freq <= native_freq[0], 0.0, np.where(target_freq >= native_freq[-1], 1.0, weight))
+    return (1.0 - weight)[:, None] * power_2d[:, idx].T + weight[:, None] * power_2d[:, idx + 1].T
+
+
+def _compute_raw_stft(values, fs, onset, width, step, max_freq_hz, cancel=lambda: False):
+    """Chunked vectorized Hann modified periodograms matching scipy.signal.periodogram."""
+    count = round(width * fs)
+    half = count / fs / 2
+    first = int(np.ceil((0 - onset + half) / step - 1e-9))
+    last = int(np.floor((len(values) / fs - onset - half) / step + 1e-9))
+    indices = np.arange(first, last + 1, dtype=np.int64)
+    times = indices * step
+    starts = np.rint((onset + times - half) * fs).astype(np.int64)
+    in_bounds = (starts >= 0) & (starts + count <= len(values))
+    valid_pos = []
+    for pos in np.flatnonzero(in_bounds):
+        s = int(starts[pos])
+        if np.isfinite(values[s:s + count]).all():
+            valid_pos.append(pos)
+    valid_pos = np.asarray(valid_pos, dtype=np.int64)
+    native_freq = np.fft.rfftfreq(count, d=1.0 / fs)
+    keep_bins = int(np.searchsorted(native_freq, max_freq_hz, side="right")) + 1
+    keep_bins = max(2, min(len(native_freq), keep_bins))
+    kept_freq = native_freq[:keep_bins]
+    if not len(valid_pos):
+        return dict(native_freq=kept_freq, times=times, valid_pos=valid_pos,
+                    power=np.empty((0, keep_bins), float),
+                    max_cached_hz=float(kept_freq[-1]), effective_window_s=count / fs,
+                    native_spacing_hz=fs / count)
+    win = np.asarray(get_window("hann", count, fftbins=True), float)
+    scale = 1.0 / (fs * float(np.dot(win, win)))
+    power_chunks = []
+    chunk_size = 128
+    even = (count % 2) == 0
+    for offset in range(0, len(valid_pos), chunk_size):
+        check_cancel(cancel)
+        batch_pos = valid_pos[offset:offset + chunk_size]
+        batch = np.empty((len(batch_pos), count), float)
+        for row_i, pos in enumerate(batch_pos):
+            s = int(starts[pos])
+            batch[row_i] = values[s:s + count]
+        batch -= np.mean(batch, axis=1, keepdims=True)
+        batch *= win
+        spec = np.fft.rfft(batch, axis=1)
+        mag2 = (spec.real ** 2 + spec.imag ** 2) * scale
+        if even:
+            if count > 2:
+                mag2[:, 1:-1] *= 2.0
+        else:
+            if count > 1:
+                mag2[:, 1:] *= 2.0
+        power_chunks.append(mag2[:, :keep_bins])
+    return dict(native_freq=kept_freq, times=times, valid_pos=valid_pos,
+                power=np.vstack(power_chunks), max_cached_hz=float(kept_freq[-1]),
+                effective_window_s=count / fs, native_spacing_hz=fs / count)
+
+
+def spectral_series(values, fs, onset, intervals, bounds, parameters, cancel=lambda: False, signal="vm",
+                    cache=None, cache_key=None):
     """Sliding modified periodograms; PRE/POST averages are Welch-style PSDs.
 
     Integer hop indices relative to infusion onset keep fractional-second grids
@@ -377,41 +485,47 @@ def spectral_series(values, fs, onset, intervals, bounds, parameters, cancel=lam
     count = round(width*fs)
     if count < 2 or step*fs < 1:
         raise ValueError("Spectral window needs at least two samples and step at least one sample")
-    half = count/fs/2
-    def grid_indices(start, stop):
-        first = int(np.ceil((start-onset+half)/step - 1e-9))
-        last = int(np.floor((stop-onset-half)/step + 1e-9))
-        return np.arange(first, last+1, dtype=np.int64)
-    indices = grid_indices(0, len(values)/fs)
-    times = indices*step
     frequencies = parameters.frequency_grid(signal)
     low, high = parameters.comparison_power_low_hz, parameters.comparison_power_high_hz
     comparison_frequencies = np.unique(np.r_[low, np.arange(np.ceil(low*width), np.floor(high*width)+1)/width, high])
-    comparison_psd = np.full((len(comparison_frequencies), len(times)), np.nan)
-    psd = np.full((len(frequencies), len(times)), np.nan)
     bin_reason = "" if parameters.bin_power_high_hz < fs/2 else "Interval power band must be below Nyquist"
     bin_frequencies = (parameters.bin_frequency_grid() if not bin_reason
                        else np.array([parameters.bin_power_low_hz, parameters.bin_power_high_hz]))
+    requested_max_hz = max(
+        float(frequencies[-1]),
+        float(comparison_frequencies[-1]) if high < fs / 2 else 0.0,
+        float(bin_frequencies[-1]) if not bin_reason else 0.0,
+    )
+    cache_max_hz = min(fs / 2.0, max(500.0, requested_max_hz))
+    raw_stft = None
+    if cache is not None and cache_key is not None:
+        cached = cache.get(cache.stft, cache_key)
+        if cached is not None and cached["max_cached_hz"] + 1e-9 >= requested_max_hz:
+            raw_stft = cached
+    if raw_stft is None:
+        raw_stft = _compute_raw_stft(values, fs, onset, width, step, cache_max_hz, cancel=cancel)
+        if cache is not None and cache_key is not None:
+            cache.put(cache.stft, cache_key, raw_stft)
+    times = raw_stft["times"]
+    valid_pos = raw_stft["valid_pos"]
+    native_freq = raw_stft["native_freq"]
+    power_2d = raw_stft["power"]
+    comparison_psd = np.full((len(comparison_frequencies), len(times)), np.nan)
+    psd = np.full((len(frequencies), len(times)), np.nan)
     bin_psd = np.full((len(bin_frequencies), len(times)), np.nan)
-    for i, relative in enumerate(times):
-        check_cancel(cancel)
-        start = round((onset+relative-half)*fs)
-        segment = values[start:start+count] if start >= 0 else []
-        if len(segment) != count or not np.isfinite(segment).all():
-            continue
-        frequency, power = periodogram(segment, fs=fs, window="hann", detrend="constant", scaling="density")
-        psd[:, i] = np.interp(frequencies, frequency, power)
+    if len(valid_pos):
+        psd[:, valid_pos] = _interp_matrix(frequencies, native_freq, power_2d)
         if not bin_reason:
-            bin_psd[:, i] = np.interp(bin_frequencies, frequency, power)
-        if high < fs/2:
-            comparison_psd[:, i] = np.interp(comparison_frequencies, frequency, power)
+            bin_psd[:, valid_pos] = _interp_matrix(bin_frequencies, native_freq, power_2d)
+        if high < fs / 2:
+            comparison_psd[:, valid_pos] = _interp_matrix(comparison_frequencies, native_freq, power_2d)
     infusion = np.zeros(len(times), dtype=float)
     for start, stop in intervals:
         infusion[(times >= start-onset) & (times < stop-onset)] = 1.
     result = dict(frequency_hz=frequencies, time_s=times, psd=psd, infusion_fraction=infusion,
                   bin_frequency_hz=bin_frequencies, bin_psd=bin_psd, bin_power_reason=bin_reason,
                   window_s=width, step_s=step, overlap_fraction=parameters.overlap_fraction,
-                  native_frequency_spacing_hz=fs/count, effective_window_s=count/fs,
+                  native_frequency_spacing_hz=raw_stft["native_spacing_hz"], effective_window_s=raw_stft["effective_window_s"],
                   comparison_frequency_hz=comparison_frequencies, comparison_psd=comparison_psd,
                   comparison_power_low_hz=low, comparison_power_high_hz=high,
                   method="Hann modified periodogram; constant detrend; density; mean of eligible windows (Welch-style)")
@@ -547,7 +661,6 @@ def moving_windows(values, fs, onset, intervals, spectrum, parameters, raw_vm=No
         check_cancel(cancel)
         result["infusion_fraction"][i] = sum(max(0., min(stop, b)-max(start, a))
                                              for a, b in intervals)/width
-
 
     baseline_bounds = (onset+parameters.pre_start_s, onset+parameters.pre_end_s)
     baseline = window_summary(values, fs, baseline_bounds, parameters.min_coverage)
@@ -698,7 +811,7 @@ def infusion_bounds(session, parameters):
 
 
 def analyze_recording(session, row, parameters, cancel=lambda: False,
-                      movement_parameters=None, movement_group_parameters=None):
+                      movement_parameters=None, movement_group_parameters=None, cache=None):
     parameters.validate()
     row = dict(row)
     start = recording_sweep_start(session, row)
@@ -727,6 +840,7 @@ def analyze_recording(session, row, parameters, cancel=lambda: False,
     fs = float(session["wavesurfer"]["sampling_rate_hz"])
     result["available_signals"] = [signal for signal, field in (("vm", "vm_mV"), ("lfp", "lfp_uV")) if field in ws]
     processed = {}
+    rev_key = session_revision_key(row) if cache is not None else None
     for signal, field in (("vm", "vm_mV"), ("lfp", "lfp_uV")):
         if not row.get("include_" + signal):
             continue
@@ -740,12 +854,11 @@ def analyze_recording(session, row, parameters, cancel=lambda: False,
             filter_info, ap_info = {}, {}
             if signal == "vm":
                 raw_vm = values
-                values, ap_info = subthreshold_vm(values, fs, row["cell_type"], cancel,
-                    parameters=parameters_for_row(row), return_info=True)
+                values, ap_info = _cached_subthreshold_vm(values, fs, row, cancel, cache=cache)
                 peaks = ap_info["peak_indices"]
             else:
                 try:
-                    values, filter_info = filter_lfp(values, fs, parameters, cancel)
+                    values, filter_info = _cached_filter_lfp(values, fs, row, parameters, cancel, cache=cache)
                 except ValueError as error:
                     # A voltage-filter problem must not discard recorded-signal power.
                     if row.get("_analysis_category") == "movement":
@@ -759,10 +872,25 @@ def analyze_recording(session, row, parameters, cancel=lambda: False,
                 continue
             summaries = {period: window_summary(values, fs, span, parameters.min_coverage) for period, span in bounds.items()}
             sd_summaries = {period: window_summary(values, fs, span, parameters.min_coverage) for period, span in sd_bounds.items()}
-            # Power uses recorded samples: retain Vm APs and bypass LFP filtering.
-            spectrum = spectral_series(recorded, fs, onset, zip(starts, stops), bounds, parameters, cancel, signal)
-            spectrum.update(input_signal="recorded", ap_removal_applied=False, lfp_filter_applied=False,
-                            temporal_smoothing="none")
+            use_ap_removed = signal == "vm" and bool(parameters.vm_power_remove_ap)
+            spectral_input = values if use_ap_removed else recorded
+            ap_cache_key = (
+                ("ap_removed", str(row.get("cell_type", "")), tuple(sorted(asdict(parameters_for_row(row)).items())))
+                if use_ap_removed else "recorded"
+            )
+            stft_key = (
+                rev_key, signal, ap_cache_key,
+                float(parameters.spectral_window_s), float(parameters.spectral_step_s),
+                float(onset), float(fs),
+            ) if cache is not None else None
+            spectrum = spectral_series(spectral_input, fs, onset, zip(starts, stops), bounds, parameters, cancel, signal,
+                                       cache=cache, cache_key=stft_key)
+            spectrum.update(
+                input_signal="ap_removed" if use_ap_removed else "recorded",
+                ap_removal_applied=use_ap_removed,
+                lfp_filter_applied=False,
+                temporal_smoothing="none",
+            )
             raw_power = power_series(spectrum, parameters)
             moving = moving_windows(values, fs, onset, list(zip(starts, stops)), spectrum,
                 parameters, raw_vm, peaks, merged_ranges(result["qc_exclusions"].get("intervals", []), signal), cancel)
@@ -774,7 +902,7 @@ def analyze_recording(session, row, parameters, cancel=lambda: False,
             result["issues"].append(dict(signal=signal, reason=str(error)))
             continue
         for period in bounds:
-            power_window = window_summary(recorded, fs, bounds[period], parameters.min_coverage)
+            power_window = window_summary(spectral_input, fs, bounds[period], parameters.min_coverage)
             if power_window["reason"]:
                 spectrum[period + "_psd"][:] = np.nan
                 spectrum[period + "_power"] = np.nan
@@ -798,20 +926,20 @@ def analyze_recording(session, row, parameters, cancel=lambda: False,
             try:
                 values = np.asarray(ws[field], float)
                 if signal == "vm":
-                    values = subthreshold_vm(values, fs, row["cell_type"], cancel,
-                                             parameters=parameters_for_row(row))
+                    values, _ = _cached_subthreshold_vm(values, fs, row, cancel, cache=cache)
                 else:
-                    values, _ = filter_lfp(values, fs, parameters, cancel)
+                    values, _ = _cached_filter_lfp(values, fs, row, parameters, cancel, cache=cache)
                 processed[signal] = values
             except ValueError as error:
                 result["issues"].append(dict(signal="movement_"+signal, reason=str(error)))
         result["movement"] = analyze_movement(session, row, movement_parameters or MovementParameters(),
-            parameters, processed, row.get("movement_reviews", {}), cancel, movement_group_parameters=movement_group_parameters)
+            parameters, processed, row.get("movement_reviews", {}), cancel,
+            movement_group_parameters=movement_group_parameters, cache=cache)
     return result
 
 
 def analyze_followup(session, row, parameters, reference, reference_session,
-                     movement_parameters=None, cancel=lambda: False, movement_group_parameters=None):
+                     movement_parameters=None, cancel=lambda: False, movement_group_parameters=None, cache=None):
     """Analyze a pulse-free sweep on elapsed time from its linked infusion."""
     link = session["metadata"]["baseline_reference"]
     offset = float(link["elapsed_from_infusion_s"])
@@ -823,6 +951,7 @@ def analyze_followup(session, row, parameters, reference, reference_session,
                   available_signals=[name for name, field in (("vm", "vm_mV"), ("lfp", "lfp_uV")) if field in ws],
                   linked_followup=True)
     processed = {}
+    rev_key = session_revision_key(row) if cache is not None else None
     if row.get("include_ramp") and row["raw_cell_id"] is not None:
         result["ramp"] = ramp_summary(session, parameters)
     for signal, field in (("vm", "vm_mV"), ("lfp", "lfp_uV")):
@@ -832,12 +961,11 @@ def analyze_followup(session, row, parameters, reference, reference_session,
             raise ValueError(f"Select {signal.upper()} in the linked infusion reference as well")
         raw = np.asarray(ws[field], float)
         if signal == "vm":
-            values, ap = subthreshold_vm(raw, fs, row["cell_type"], cancel,
-                parameters=parameters_for_row(row), return_info=True)
+            values, ap = _cached_subthreshold_vm(raw, fs, row, cancel, cache=cache)
             peaks, filter_info = ap["peak_indices"], {}
         else:
             try:
-                values, filter_info = filter_lfp(raw, fs, parameters, cancel)
+                values, filter_info = _cached_filter_lfp(raw, fs, row, parameters, cancel, cache=cache)
             except ValueError as error:
                 if row.get("_analysis_category") == "movement":
                     raise
@@ -849,11 +977,27 @@ def analyze_followup(session, row, parameters, reference, reference_session,
             processed[signal] = values
             continue
         bounds = {"followup": span}
-        spectrum = spectral_series(raw, fs, -offset, [], bounds, parameters, cancel, signal)
-        spectrum.update(input_signal="recorded", ap_removal_applied=False, lfp_filter_applied=False,
-                        temporal_smoothing="none")
+        use_ap_removed = signal == "vm" and bool(parameters.vm_power_remove_ap)
+        spectral_input = values if use_ap_removed else raw
+        ap_cache_key = (
+            ("ap_removed", str(row.get("cell_type", "")), tuple(sorted(asdict(parameters_for_row(row)).items())))
+            if use_ap_removed else "recorded"
+        )
+        stft_key = (
+            rev_key, signal, ap_cache_key,
+            float(parameters.spectral_window_s), float(parameters.spectral_step_s),
+            float(-offset), float(fs),
+        ) if cache is not None else None
+        spectrum = spectral_series(spectral_input, fs, -offset, [], bounds, parameters, cancel, signal,
+                                   cache=cache, cache_key=stft_key)
+        spectrum.update(
+            input_signal="ap_removed" if use_ap_removed else "recorded",
+            ap_removal_applied=use_ap_removed,
+            lfp_filter_applied=False,
+            temporal_smoothing="none",
+        )
         raw_power = power_series(spectrum, parameters)
-        raw_summary = window_summary(raw, fs, span, parameters.min_coverage)
+        raw_summary = window_summary(spectral_input, fs, span, parameters.min_coverage)
         if raw_summary["reason"]:
             spectrum["followup_psd"][:] = np.nan
             spectrum["followup_power"] = spectrum["followup_comparison_power"] = np.nan
@@ -897,7 +1041,8 @@ def analyze_followup(session, row, parameters, reference, reference_session,
         processed[signal] = values
     if row.get("include_movement"):
         result["movement"] = analyze_movement(session, row, movement_parameters or MovementParameters(),
-            parameters, processed, row.get("movement_reviews", {}), cancel, reference_session, movement_group_parameters=movement_group_parameters)
+            parameters, processed, row.get("movement_reviews", {}), cancel, reference_session,
+            movement_group_parameters=movement_group_parameters, cache=cache)
     return result
 
 
@@ -1061,14 +1206,18 @@ def build_groups(records, group_exclusions=None):
         all_times = [r["signals"][signal]["spectrum"]["time_s"] for r in members]
         times = np.unique(np.concatenate(all_times))
         unit_results = []
+        first_spec = members[0]["signals"][signal]["spectrum"]
+        first_ap_removed = bool(first_spec.get("ap_removal_applied", False))
         for unit, repeats in sorted(units.items()):
             matrices, shades, mean_pairs, sd_pairs, power_pairs, pre_psd, post_psd = [], [], [], [], [], [], []
-            frequency = members[0]["signals"][signal]["spectrum"]["frequency_hz"]
+            frequency = first_spec["frequency_hz"]
             for record in repeats:
                 item = record["signals"][signal]
                 spec = item["spectrum"]
                 if not np.array_equal(spec["frequency_hz"], frequency):
                     raise ValueError("Cannot group spectra calculated with different frequency grids")
+                if bool(spec.get("ap_removal_applied", False)) != first_ap_removed:
+                    raise ValueError("Cannot group spectra with different Vm AP-removal settings")
                 matrix = np.full((len(frequency), len(times)), np.nan)
                 shade = np.full(len(times), np.nan)
                 index = np.searchsorted(times, spec["time_s"])
@@ -1135,10 +1284,11 @@ def build_groups(records, group_exclusions=None):
             unit_result["paired_recordings"]["comparison_power"] = len(absolute)
         group["comparison_power_statistics"] = paired_statistics([u["comparison_power_pair"] for u in unit_results], descriptive=signal == "lfp")
         group["power_normalization"] = "none"
-        first_spec = members[0]["signals"][signal]["spectrum"]
         group.update(native_frequency_spacings_hz=np.unique([r["signals"][signal]["spectrum"].get("native_frequency_spacing_hz", 1/r["signals"][signal]["spectrum"]["window_s"]) for r in members]),
                      comparison_power_low_hz=first_spec.get("comparison_power_low_hz", 1.),
-                     comparison_power_high_hz=first_spec.get("comparison_power_high_hz", 4.))
+                     comparison_power_high_hz=first_spec.get("comparison_power_high_hz", 4.),
+                     power_input_signal=first_spec.get("input_signal", "recorded"),
+                     power_ap_removal_applied=first_ap_removed)
         if signal == "vm":
             # Later sweeps add observations on elapsed time, never another cell.
             interval_units = {unit: list(repeats) for unit, repeats in units.items()}
@@ -1153,7 +1303,6 @@ def build_groups(records, group_exclusions=None):
                     interval_units[group_unit(meta, "vm")].append(later)
             group["bins"] = build_bin_groups(interval_units, "vm")
     return groups
-
 
 
 def attach_followup_groups(groups, records, group_exclusions=None):
@@ -1216,9 +1365,72 @@ def attach_followup_groups(groups, records, group_exclusions=None):
                 elapsed_offsets_s=offsets, followup_sessions=sessions)
 
 
+def _load_dataset_for_category(path, file_rows, section, cache=None):
+    if load_dataset is not _DEFAULT_LOAD_DATASET:
+        return load_dataset(path)
+    if cache is None:
+        keys = [(r["raw_cell_id"], r["session_id"]) for r in file_rows]
+        return load_sessions_slice(path, keys, sections=section)
+    dataset = {"metadata": {}, "cells": {}, "lfp_sessions": {}, "fp_sessions": {}}
+    missing_keys = []
+    accept_sections = (section, "movement") if section == "infusion" else (section,)
+    for r in file_rows:
+        rev_key = session_revision_key(r)
+        sess = None
+        for sec in accept_sections:
+            sess = cache.get(cache.sessions, (rev_key, sec))
+            if sess is not None:
+                break
+        if sess is None:
+            missing_keys.append((r["raw_cell_id"], r["session_id"]))
+            continue
+        cid = None if r["raw_cell_id"] is None else str(r["raw_cell_id"])
+        sid = str(r["session_id"])
+        if cid is None:
+            if sid in dataset["fp_sessions"] or "fiber_photometry" in sess:
+                dataset["fp_sessions"][sid] = sess
+            else:
+                dataset["lfp_sessions"][sid] = sess
+        else:
+            dataset["cells"].setdefault(cid, {"metadata": {}, "sessions": {}})["sessions"][sid] = sess
+            link = sess.get("metadata", {}).get("baseline_reference", {})
+            if link.get("role") == "followup" and link.get("session_id"):
+                ref_sid = str(link["session_id"])
+                ref_row = dict(r, session_id=ref_sid)
+                ref_rev = session_revision_key(ref_row)
+                ref_sess = None
+                for sec in accept_sections:
+                    ref_sess = cache.get(cache.sessions, (ref_rev, sec))
+                    if ref_sess is not None:
+                        break
+                if ref_sess is None:
+                    missing_keys.append((r["raw_cell_id"], ref_sid))
+                else:
+                    dataset["cells"][cid]["sessions"][ref_sid] = ref_sess
+    if missing_keys:
+        sliced = load_sessions_slice(path, missing_keys, sections=section)
+        dataset["metadata"] = sliced["metadata"]
+        stamp_size = int(file_rows[0].get("file_size", 0) or 0)
+        stamp_mtime = int(file_rows[0].get("file_mtime_ns", 0) or 0)
+        for cid, cell in sliced.get("cells", {}).items():
+            dataset["cells"].setdefault(cid, {"metadata": cell["metadata"], "sessions": {}})
+            if cell.get("metadata"):
+                dataset["cells"][cid]["metadata"] = cell["metadata"]
+            for sid, sess in cell["sessions"].items():
+                dataset["cells"][cid]["sessions"][sid] = sess
+                srev = session_revision_key(dict(path=path, file_size=stamp_size, file_mtime_ns=stamp_mtime, raw_cell_id=cid, session_id=sid))
+                cache.put(cache.sessions, (srev, section), sess)
+        for bucket_name in ("lfp_sessions", "fp_sessions"):
+            for sid, sess in sliced.get(bucket_name, {}).items():
+                dataset[bucket_name][sid] = sess
+                srev = session_revision_key(dict(path=path, file_size=stamp_size, file_mtime_ns=stamp_mtime, raw_cell_id=None, session_id=sid))
+                cache.put(cache.sessions, (srev, section), sess)
+    return dataset
+
+
 def analyze_datasets(rows, parameters=None, log=lambda message: None, cancel=lambda: False,
                      movement_parameters=None, movement_group_parameters=None, analysis_category="all",
-                     group_exclusions=None, ramp_exclusions=None):
+                     group_exclusions=None, ramp_exclusions=None, cache=None):
     if analysis_category not in {"all", "movement", "infusion", "intrinsic"}:
         raise ValueError("Unknown analysis category")
     parameters = parameters or GroupParameters()
@@ -1265,13 +1477,16 @@ def analyze_datasets(rows, parameters=None, log=lambda message: None, cancel=lam
     by_path = defaultdict(list)
     for row in selected:
         by_path[row["path"]].append(row)
+    slice_section = ("intrinsic" if analysis_category == "intrinsic"
+                     else "movement" if analysis_category in {"movement", "all"}
+                     else "infusion")
     records, skipped = [], []
     for path, file_rows in by_path.items():
         check_cancel(cancel)
         for row in file_rows:
             check_source(row)
         log(f"Loading saved numerical data: {path}")
-        dataset = load_dataset(path)
+        dataset = _load_dataset_for_category(path, file_rows, slice_section, cache=cache)
         selected_by_session = {(r["raw_cell_id"], r["session_id"]): r for r in file_rows}
         ordered_rows = sorted(file_rows, key=lambda r: bool(get_session(dataset, r["raw_cell_id"], r["session_id"])
             ["metadata"].get("baseline_reference", {}).get("role") == "followup"))
@@ -1287,12 +1502,14 @@ def analyze_datasets(rows, parameters=None, log=lambda message: None, cancel=lam
                     if source_key not in selected_by_session or source_key not in reference_records:
                         raise ValueError("Select the linked infusion reference from the same saved dataset")
                     record = analyze_followup(session, row, parameters, reference_records[source_key],
-                        get_session(dataset, row["raw_cell_id"], link["session_id"]), movement_parameters, cancel, movement_group_parameters=movement_group_parameters)
+                        get_session(dataset, row["raw_cell_id"], link["session_id"]), movement_parameters, cancel,
+                        movement_group_parameters=movement_group_parameters, cache=cache)
                 else:
                     effective = (replace(parameters, pre_start_s=-60., pre_end_s=0.)
                                  if link.get("role") == "reference" else parameters)
                     record = analyze_recording(session, row, effective, cancel,
-                                               movement_parameters=movement_parameters, movement_group_parameters=movement_group_parameters)
+                                               movement_parameters=movement_parameters,
+                                               movement_group_parameters=movement_group_parameters, cache=cache)
                     reference_records[(row["raw_cell_id"], row["session_id"])] = record
                 records.append(record)
                 for issue in record["issues"]:
@@ -1338,8 +1555,15 @@ def analyze_datasets(rows, parameters=None, log=lambda message: None, cancel=lam
                     ramp_comparison="Independent cell changes; matching region/type/timepoint; two-sided Mann–Whitney U, unadjusted; complete pairs only",
                     lfp_grouping="Earliest selected infusion trial per mouse/treatment/dose; no replacement for missing metrics; equal mouse means/SEM; descriptive statistics only",
                     sd="Within-window population SD, ddof=0; Vm repeats averaged within cells, LFP uses first trials",
-                    movement="Reviewed pre-infusion-reference onset z-score; PRE (pre-infusion) and user-editable Early (default 0-1.5 min) / Late (default 1.5 min-end) post-infusion event rates and complete, adjustable-baseline-subtracted event-aligned Vm/LFP epochs; first infusion per mouse/treatment (allowing first switched treatment) for interval rates",
-                    power_normalization="Absolute PSD and power in mV²/Hz, mV² (Vm) and µV²/Hz, µV² (LFP); recorded Vm with APs retained and unfiltered LFP; no temporal smoothing.",
+                    movement=("Reviewed pre-infusion-reference onset z-score; PRE (pre-infusion) and "
+                              + ("POST (final infusion offset to end of session)"
+                                 if movement_group_parameters.post_mode == "post"
+                                 else "user-editable Early (default 0-1.5 min) / Late (default 1.5 min-end) post-infusion")
+                              + " event rates and complete, adjustable-baseline-subtracted event-aligned Vm/LFP epochs; first infusion per mouse/treatment (allowing first switched treatment) for interval rates"),
+                    power_normalization=("Absolute PSD and power in mV²/Hz, mV² (Vm) and µV²/Hz, µV² (LFP); "
+                                        + ("AP-removed Vm (applied per-recording AP removal)" if parameters.vm_power_remove_ap
+                                           else "recorded Vm with APs retained")
+                                        + " and unfiltered LFP; no temporal smoothing."),
                     moving="Centered overlapping windows from first infusion onset; full window bounds; metric-specific equal-unit means/SEM",
                     baseline="Selected PRE window per recording; differences calculated before repeat/unit averaging; original units",
                     sd_windows="Independent SD PRE relative to first onset / POST relative to final offset",

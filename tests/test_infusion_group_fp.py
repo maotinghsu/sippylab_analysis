@@ -16,7 +16,7 @@ from sippylab_analysis.infusion_group_fp import (
     build_fp_groups,
     compare_fp_groups,
 )
-from sippylab_analysis.infusion_group_fp_plots import save_fp_group_results
+from sippylab_analysis.infusion_group_fp_plots import fp_movement_figure, save_fp_group_results
 from sippylab_analysis.infusion_group_gui import InfusionGroupWindow
 from sippylab_analysis.infusion_group_membership import GroupExclusions
 from sippylab_analysis.infusion_group_movement import MovementGroupParameters, MovementParameters
@@ -174,6 +174,21 @@ def test_fp_group_mouse_weighting_compare_and_dual_xcorr(tmp_path):
     # Movement-aligned FP generated for M1 S1 (which has video)
     assert res["movement_groups"]
     assert any(m["movement_type"] in {"whisker", "face"} and m["periods"]["pre"]["mouse_count"] >= 1 for m in res["movement_groups"])
+
+    # Entire POST mode in FP movement groups produces 2-period (PRE / POST) figures
+    res_post = analyze_fp_datasets(
+        rows, params,
+        movement_group_parameters=MovementGroupParameters(min_events_per_unit_period=2, post_mode="post"),
+    )
+    assert res_post["movement_groups"]
+    for mgrp in res_post["movement_groups"]:
+        assert mgrp["periods_order"] == ["pre", "post"]
+        assert set(mgrp["periods"]) == {"pre", "post"}
+        fig_m = fp_movement_figure(mgrp, params)
+        try:
+            assert len(fig_m.axes) == 2
+        finally:
+            fig_m.clear()
 
     # Dual channel lagged xcorr on M1 S1: green shifted right (+1.5s) => red(t) ~ green(t + 1.5) -> positive lag ~ +1.5 s
     assert len(res["dual_channels"]) == 1

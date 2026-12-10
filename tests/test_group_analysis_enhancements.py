@@ -1222,7 +1222,7 @@ def test_default_movement_selection_and_parameter_persistence_across_analyses(ap
 # 9. Movement Mean ± SEM comparisons, multi-panel stages, PRE restoration, & editable Early/Late periods
 # ---------------------------------------------------------------------------
 
-def test_movement_early_late_hover_no_post_pre_baseline_and_switched_intervals(app, tmp_path):
+def test_movement_early_late_hover_no_post_pre_baseline_and_switched_intervals(app, tmp_path, monkeypatch):
     from types import SimpleNamespace
     import pandas as pd
     from sippylab_analysis.infusion_figure_interactive import individual_trace_artists
@@ -1333,7 +1333,9 @@ def test_movement_early_late_hover_no_post_pre_baseline_and_switched_intervals(a
     coc_vm_c = next(c for c in choices if c["kind"] == "movement_trace" and c["signal"] == "vm" and c["treatment"] == "Cocaine" and c["region"] == "DLS")
     trace_cmp = make_figure(result, dict(kind="movement_trace_compare", first=sal_vm_c, second=coc_vm_c))
     try:
-        assert len(trace_cmp.axes) == 3
+        assert len(trace_cmp.axes) == 7
+        assert sum(bool(getattr(ax, "_is_pvalue_strip", False)) for ax in trace_cmp.axes) == 3
+        assert sum(bool(getattr(ax, "_is_pvalue_colorbar", False)) for ax in trace_cmp.axes) == 1
         titles = [" ".join(ax.get_title().split()) for ax in trace_cmp.axes]
         assert "PRE event-aligned trace" in titles[0]
         assert "Early (0–1.5 min) event-aligned trace" in titles[1]
@@ -1437,6 +1439,8 @@ def test_movement_early_late_hover_no_post_pre_baseline_and_switched_intervals(a
     win = InfusionGroupWindow(QSettings(str(tmp_path / "mv_gui.ini"), QSettings.IniFormat))
     try:
         win.analysis_ready(deepcopy(result))
+        assert win.movement_post_mode.currentData() == "early_late"
+        assert win.movement_early_start.isEnabled()
         assert win.movement_early_start.value() == pytest.approx(0.0)
         assert win.movement_early_end.value() == pytest.approx(1.5)
         assert win.movement_late_start.value() == pytest.approx(1.5)
@@ -1465,6 +1469,52 @@ def test_movement_early_late_hover_no_post_pre_baseline_and_switched_intervals(a
         mask_new = (t_arr >= -0.4 - 1e-9) & (t_arr <= 0.0 + 1e-9)
         assert np.mean(grp_vm["early_mean"][mask_new]) == pytest.approx(0.0, abs=1e-4)
 
+        # Switch to Entire POST mode in-memory: disables Early/Late controls even across finished(), updates plots to 2 stages
+        win.movement_post_mode.setCurrentIndex(win.movement_post_mode.findData("post"))
+        assert win._movement_group_dirty
+        for ctrl in (win.movement_early_start, win.movement_early_end, win.movement_late_start,
+                     win.movement_late_to_end, win.movement_late_end):
+            assert not ctrl.isEnabled()
+        win.finished()
+        for ctrl in (win.movement_early_start, win.movement_early_end, win.movement_late_start,
+                     win.movement_late_to_end, win.movement_late_end):
+            assert not ctrl.isEnabled()
+        win.apply_movement_group_minimum()
+        post_updated = win.results["movement"]
+        assert post_updated["movement_group_parameters"]["post_mode"] == "post"
+        post_choices = figure_choices(post_updated)
+        post_sal_rate = next(c for c in post_choices if c["kind"] == "movement_rate" and c["movement_type"] == "whisker" and c["treatment"] == "Saline")
+        post_coc_rate = next(c for c in post_choices if c["kind"] == "movement_rate" and c["movement_type"] == "whisker" and c["treatment"] == "Cocaine")
+        post_rate_cmp = make_figure(post_updated, dict(kind="movement_rate_compare", first=post_sal_rate, second=post_coc_rate))
+        try:
+            assert [t.get_text() for t in post_rate_cmp.axes[0].get_xticklabels()] == ["PRE", "POST"]
+        finally:
+            post_rate_cmp.clear()
+        post_sal_vm = next(c for c in post_choices if c["kind"] == "movement_trace" and c["signal"] == "vm" and c["treatment"] == "Saline" and c["region"] == "DLS")
+        post_coc_vm = next(c for c in post_choices if c["kind"] == "movement_trace" and c["signal"] == "vm" and c["treatment"] == "Cocaine" and c["region"] == "DLS")
+        post_trace_cmp = make_figure(post_updated, dict(kind="movement_trace_compare", first=post_sal_vm, second=post_coc_vm))
+        try:
+            assert len(post_trace_cmp.axes) == 5
+            assert sum(bool(getattr(ax, "_is_pvalue_strip", False)) for ax in post_trace_cmp.axes) == 2
+            assert sum(bool(getattr(ax, "_is_pvalue_colorbar", False)) for ax in post_trace_cmp.axes) == 1
+        finally:
+            post_trace_cmp.clear()
+        post_hm_cmp = make_figure(post_updated, dict(kind="movement_heatmap_compare", first=post_sal_vm, second=post_coc_vm))
+        try:
+            assert len(post_hm_cmp.axes) == 4
+        finally:
+            post_hm_cmp.clear()
+
+        # Switch back to Separate Early / Late POST: prior Early/Late values remain intact and 3-panel plots return
+        win.movement_post_mode.setCurrentIndex(win.movement_post_mode.findData("early_late"))
+        assert win.movement_early_end.isEnabled() and win.movement_late_end.isEnabled()
+        assert win.movement_early_end.value() == pytest.approx(1.0)
+        assert win.movement_late_start.value() == pytest.approx(2.0)
+        assert win.movement_late_end.value() == pytest.approx(3.0)
+        win.apply_movement_group_minimum()
+        updated = win.results["movement"]
+        coc_vm_c = next(c for c in figure_choices(updated) if c["kind"] == "movement_trace" and c["signal"] == "vm" and c["treatment"] == "Cocaine" and c["region"] == "DLS")
+
         # Hover on multi-panel Movement groups trace reveals Cell and Mouse info
         popup = FigurePopup(GroupSettings(QSettings(str(tmp_path / "mv_pop.ini"), QSettings.IniFormat)))
         try:
@@ -1486,5 +1536,37 @@ def test_movement_early_late_hover_no_post_pre_baseline_and_switched_intervals(a
             assert "Mouse: M" in tip and "Cell:" in tip
         finally:
             dispose(popup)
+
+        # Event pre/post onset controls in Movement groups sync with Movement detection QC, preserve QC, and rebuild on apply
+        assert win.movement_epoch_pre.value() == pytest.approx(1.0)
+        assert win.movement_epoch_post.value() == pytest.approx(2.0)
+        win.movement_epoch_pre.setValue(0.6)
+        win.movement_epoch_post.setValue(1.5)
+        assert win.movement_spins["epoch_pre_s"].value() == pytest.approx(0.6)
+        assert win.movement_spins["epoch_post_s"].value() == pytest.approx(1.5)
+        assert win._movement_group_dirty
+        win.movement_spins["epoch_pre_s"].setValue(0.8)
+        win.movement_spins["epoch_post_s"].setValue(2.5)
+        assert win.movement_epoch_pre.value() == pytest.approx(0.8)
+        assert win.movement_epoch_post.value() == pytest.approx(2.5)
+        assert "movement" in win.results  # epoch pre/post edits do not discard movement QC or require re-approval
+
+        # Applying changed pre/post extents when movement rows are selected triggers category="movement" re-analysis
+        from PyQt5.QtCore import QSignalBlocker
+        from PyQt5.QtWidgets import QTableWidgetItem
+        with QSignalBlocker(win.table):
+            win.rows = [dict(records[0]["metadata"], include_vm=False, include_lfp=False, include_ramp=False, include_movement=True)]
+            win.table.setRowCount(1)
+            for col, checked in enumerate((False, False, False, True)):
+                item = QTableWidgetItem()
+                item.setCheckState(Qt.Checked if checked else Qt.Unchecked)
+                win.table.setItem(0, col, item)
+        called = []
+        monkeypatch.setattr(win, "analyze", lambda category="all": called.append(category))
+        win.apply_movement_group_minimum()
+        assert called == ["movement"]
+        win.reset_defaults()
+        assert win.movement_epoch_pre.value() == pytest.approx(1.0)
+        assert win.movement_epoch_post.value() == pytest.approx(2.0)
     finally:
         dispose(win)

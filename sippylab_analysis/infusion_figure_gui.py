@@ -14,8 +14,22 @@ from PyQt5.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QFo
 
 from .infusion_figure_interactive import (FigureHoverController,
     default_individual_traces_visible, has_individual_traces, set_individual_traces_visible)
-from .infusion_figure_layout import (prepare_figure, capture_layout, apply_layout,
-    figure_legends, save_exact_figure, _axis_mappable, capture_scales, apply_scales)
+from .infusion_figure_layout import (
+    DEFAULT_STYLE_FALLBACKS,
+    STYLE_KEYS,
+    STYLE_LIMITS,
+    apply_layout,
+    apply_presets,
+    apply_scales,
+    capture_layout,
+    capture_scales,
+    figure_legends,
+    merge_styles,
+    prepare_figure,
+    save_exact_figure,
+    valid_style,
+    _axis_mappable,
+)
 
 
 class DockWorkspace(QMainWindow):
@@ -160,6 +174,7 @@ class FigurePopup(QMainWindow):
         self.validator = None
         self.config = self.defaults = None
         self._updating = False
+        self._committing = False
         self._drag = None
         self.hover = None
         self._callback_ids = []
@@ -232,6 +247,49 @@ class FigurePopup(QMainWindow):
         self.apply_scale_button = QPushButton("Apply axis scale")
         self.apply_scale_button.clicked.connect(self.apply_scale_changed)
         form.addRow(self.apply_scale_button)
+
+        style_group = QGroupBox("Fonts, lines & markers")
+        style_form = QFormLayout(style_group)
+        style_specs = (
+            ("title_fontsize", "Title font", 1, 0.5),
+            ("label_fontsize", "Axis / text font", 1, 0.5),
+            ("tick_fontsize", "Tick font", 1, 0.5),
+            ("legend_fontsize", "Legend font", 1, 0.5),
+            ("main_linewidth", "Main line width", 2, 0.1),
+            ("individual_linewidth", "Individual trace width", 2, 0.1),
+            ("reference_linewidth", "Axis / ref line width", 2, 0.1),
+            ("marker_size", "Marker size", 1, 0.5),
+        )
+        self.style_controls = {}
+        for key, label, decimals, step in style_specs:
+            spin = QDoubleSpinBox()
+            lo, hi = STYLE_LIMITS[key]
+            spin.setRange(lo, hi)
+            spin.setDecimals(decimals)
+            spin.setSingleStep(step)
+            spin.setSuffix(" pt")
+            spin.setKeyboardTracking(False)
+            spin.setValue(DEFAULT_STYLE_FALLBACKS[key])
+            spin.valueChanged.connect(lambda _val=None, k=key: self.style_changed(k))
+            setattr(self, key, spin)
+            self.style_controls[key] = spin
+            style_form.addRow(label, spin)
+        self.style_status = QLabel("Using figure default style")
+        self.style_status.setWordWrap(True)
+        style_form.addRow(self.style_status)
+        style_btn_row1 = QHBoxLayout()
+        self.reset_style_button = QPushButton("Reset style")
+        self.reset_style_button.clicked.connect(self.reset_style)
+        self.apply_global_style_button = QPushButton("Apply to all graphs")
+        self.apply_global_style_button.clicked.connect(self.apply_style_to_all_graphs)
+        style_btn_row1.addWidget(self.reset_style_button)
+        style_btn_row1.addWidget(self.apply_global_style_button)
+        style_form.addRow(style_btn_row1)
+        self.clear_global_style_button = QPushButton("Clear global default")
+        self.clear_global_style_button.clicked.connect(self.clear_global_default_style)
+        style_form.addRow(self.clear_global_style_button)
+        form.addRow(style_group)
+
         self.show_individuals = QCheckBox("Show individual cell / mouse traces")
         self.show_individuals.toggled.connect(self.toggle_individual_traces)
         form.addRow(self.show_individuals)
@@ -248,9 +306,12 @@ class FigurePopup(QMainWindow):
         self.save_button.clicked.connect(self.save_figure)
         form.addRow(reset)
         form.addRow(self.save_button)
-        self.editor_dock = QDockWidget("Figure size and panel layout", self)
+        self.editor_scroll = QScrollArea()
+        self.editor_scroll.setWidgetResizable(True)
+        self.editor_scroll.setWidget(editor)
+        self.editor_dock = QDockWidget("Figure layout and style", self)
         self.editor_dock.setObjectName("figure_layout_editor")
-        self.editor_dock.setWidget(editor)
+        self.editor_dock.setWidget(self.editor_scroll)
         self.addDockWidget(Qt.RightDockWidgetArea, self.editor_dock)
         self.resizeDocks([self.editor_dock], [330], Qt.Horizontal)
         self.menuBar().addMenu("Panels").addAction(self.editor_dock.toggleViewAction())
@@ -263,11 +324,12 @@ class FigurePopup(QMainWindow):
         self.validator = validator
         self.figure = fig
         self.canvas = FigureCanvas(fig)
+        layouts = self.settings.load_figure_layouts()
         if not hasattr(fig, "_default_layout"):
-            prepare_figure(fig, family, self.settings.load_figure_layouts())
+            prepare_figure(fig, family, layouts)
         else:
-            apply_layout(fig, self.settings.load_figure_layouts().get(fig._layout_key))
-        saved_layout = self.settings.load_figure_layouts().get(fig._layout_key) or {}
+            apply_presets(fig, layouts)
+        saved_layout = layouts.get(fig._layout_key) or {}
         window_key = "figure_windows_v1/"+hashlib.sha256(fig._layout_key.encode()).hexdigest()
         if window_key != self._window_key:
             self._window_key = window_key
@@ -281,6 +343,8 @@ class FigurePopup(QMainWindow):
         self.config["family"] = family
         if saved_layout.get("scales"):
             self.config["scales"] = deepcopy(saved_layout["scales"])
+        if valid_style(saved_layout.get("style")) and saved_layout.get("style"):
+            self.config["style"] = deepcopy(saved_layout["style"])
         self.setWindowTitle(title)
         self.identity.setText(title)
         self.scroll.setWidget(self.canvas)
@@ -301,6 +365,7 @@ class FigurePopup(QMainWindow):
         self.dpi.setValue(self.config["dpi"])
         self._updating = False
         self.element_changed()
+        self._sync_style_fields()
         self.save_button.setEnabled(True)
         self.editor_dock.widget().setEnabled(True)
         has_indiv = has_individual_traces(fig)
@@ -364,13 +429,96 @@ class FigurePopup(QMainWindow):
         self.zoom.setValue(max(20, min(100, int(scale))))
 
     def commit(self):
-        if self.figure is None or not apply_layout(self.figure, self.config):
+        if self.figure is None or self.config is None:
             return False
-        self.settings.save_figure_layout(self.figure._layout_key, self.config)
-        if self.changed:
-            self.changed()
-        self.resize_canvas()
-        return True
+        self._committing = True
+        try:
+            base_style = self.settings.load_default_figure_style()
+            if not apply_layout(self.figure, self.config, base_style=base_style):
+                return False
+            self.settings.save_figure_layout(self.figure._layout_key, self.config)
+            if self.changed:
+                self.changed()
+            self.resize_canvas()
+            return True
+        finally:
+            self._committing = False
+
+    def _sync_style_fields(self):
+        if self.figure is None or self.config is None:
+            return
+        defaults = getattr(self.figure, "_default_style", None) or DEFAULT_STYLE_FALLBACKS
+        global_style = self.settings.load_default_figure_style()
+        per_fig = self.config.get("style") or {}
+        if not valid_style(per_fig):
+            per_fig = {}
+        shown = {**DEFAULT_STYLE_FALLBACKS, **defaults, **global_style, **per_fig}
+        self._updating = True
+        try:
+            for key in STYLE_KEYS:
+                self.style_controls[key].setValue(float(shown[key]))
+        finally:
+            self._updating = False
+        self.clear_global_style_button.setEnabled(bool(global_style))
+        if global_style and per_fig:
+            self.style_status.setText("Global default active + custom overrides for this figure")
+        elif per_fig:
+            self.style_status.setText("Custom style saved for this figure")
+        elif global_style:
+            self.style_status.setText("Using global default style")
+        else:
+            self.style_status.setText("Using figure default style")
+
+    def style_changed(self, key):
+        if self._updating or self.figure is None or self.config is None:
+            return
+        val = round(float(self.style_controls[key].value()), 4)
+        style = dict(self.config.get("style") or {})
+        style[key] = val
+        self.config["style"] = style
+        self.commit()
+        self._sync_style_fields()
+
+    def reset_style(self):
+        if self.figure is None or self.config is None:
+            return
+        self.config.pop("style", None)
+        self.commit()
+        self._sync_style_fields()
+
+    def apply_style_to_all_graphs(self):
+        if self.figure is None or self.config is None:
+            return
+        effective = merge_styles(self.settings.load_default_figure_style(), self.config.get("style"))
+        if not effective:
+            effective = {k: round(float(spin.value()), 4) for k, spin in self.style_controls.items()}
+        self.settings.save_default_figure_style(effective)
+        per_fig = dict(self.config.get("style") or {})
+        for key in list(per_fig):
+            if key in effective and float(per_fig[key]) == float(effective[key]):
+                per_fig.pop(key)
+        if per_fig:
+            self.config["style"] = per_fig
+        else:
+            self.config.pop("style", None)
+        self.commit()
+        self._sync_style_fields()
+        self.style_status.setText("Global default saved (applied to all infusion graphs)")
+
+    def clear_global_default_style(self):
+        if self.figure is None or self.config is None:
+            return
+        self.settings.clear_default_figure_style()
+        self.commit()
+        self._sync_style_fields()
+
+    def refresh_style_from_settings(self):
+        if self._committing or self.figure is None or self.config is None:
+            return
+        apply_layout(self.figure, self.config, base_style=self.settings.load_default_figure_style())
+        self._sync_style_fields()
+        if self.canvas is not None:
+            self.canvas.draw_idle()
 
     def size_changed(self, *_):
         if self._updating or self.config is None:
@@ -570,6 +718,7 @@ class FigurePopup(QMainWindow):
             return
         self.config = deepcopy(self.defaults)
         self.config.pop("scales", None)
+        self.config.pop("style", None)
         defaults = getattr(self.figure, "_default_scales", None)
         if defaults:
             apply_scales(self.figure, defaults)
@@ -580,6 +729,7 @@ class FigurePopup(QMainWindow):
         self._updating = False
         self.commit()
         self.element_changed()
+        self._sync_style_fields()
 
     def save_figure(self):
         if self.figure is None:

@@ -8,9 +8,28 @@ from pathlib import Path
 import numpy as np
 from scipy.signal import butter, sosfiltfilt
 
-from .infusion_dataset import load_dataset, get_session, session_ramp
+from .infusion_dataset import load_dataset, load_sessions_slice, get_session, session_ramp
+from .infusion_group_cache import session_revision_key
 from .infusion_trimming import analysis_view
 from .video_storage import check_cancel
+
+_DEFAULT_LOAD_DATASET = load_dataset
+
+
+def _load_trace_session(row, sections, cache=None):
+    if load_dataset is not _DEFAULT_LOAD_DATASET:
+        dataset = load_dataset(row["path"])
+        return get_session(dataset, row["raw_cell_id"], row["session_id"])
+    rev_key = session_revision_key(row)
+    cache_key = ("slice", sections, rev_key)
+
+    def _load():
+        dataset = load_sessions_slice(row["path"], [(row["raw_cell_id"], row["session_id"])], sections=sections)
+        return get_session(dataset, row["raw_cell_id"], row["session_id"])
+
+    if cache is not None:
+        return cache.get_or_compute(cache.sessions, cache_key, _load)
+    return _load()
 
 
 def finite_runs(values):
@@ -120,12 +139,11 @@ def lfp_preview(session, row, parameters, bounds=None, cancel=lambda: False):
     return result
 
 
-def load_lfp_preview(row, parameters, bounds=None, cancel=lambda: False):
+def load_lfp_preview(row, parameters, bounds=None, cancel=lambda: False, cache=None):
     """Load one source on demand; never retain native traces across recordings."""
     check_cancel(cancel)
     check_source(row)
-    dataset = load_dataset(row["path"])
-    session = get_session(dataset, row["raw_cell_id"], row["session_id"])
+    session = _load_trace_session(row, "trace_preview", cache=cache)
     preview = lfp_preview(session, row, parameters, bounds, cancel)
     check_cancel(cancel)
     check_source(row)
@@ -157,20 +175,19 @@ def ap_preview(session, row, bounds=None, cancel=lambda: False):
                 infusion_intervals_s=np.column_stack([np.asarray(events["onset_s"])-onset, np.asarray(events["offset_s"])-onset]))
 
 
-def load_ap_preview(row, parameters=None, bounds=None, cancel=lambda: False):
+def load_ap_preview(row, parameters=None, bounds=None, cancel=lambda: False, cache=None):
     check_cancel(cancel)
     check_source(row)
-    dataset = load_dataset(row["path"])
-    preview = ap_preview(get_session(dataset, row["raw_cell_id"], row["session_id"]), row, bounds, cancel)
+    session = _load_trace_session(row, "trace_preview", cache=cache)
+    preview = ap_preview(session, row, bounds, cancel)
     check_source(row)
     return preview
 
 
-def load_ramp_preview(row, cancel=lambda: False):
+def load_ramp_preview(row, cancel=lambda: False, cache=None):
     check_cancel(cancel)
     check_source(row)
-    dataset = load_dataset(row["path"])
-    session = get_session(dataset, row["raw_cell_id"], row["session_id"])
+    session = _load_trace_session(row, "intrinsic", cache=cache)
     check_cancel(cancel)
     check_source(row)
     return {p: session_ramp(session, p) for p in ("pre", "post")}

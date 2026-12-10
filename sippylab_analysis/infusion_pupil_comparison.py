@@ -10,7 +10,7 @@ from matplotlib.figure import Figure
 from scipy.stats import wilcoxon
 
 from .infusion_figure_interactive import format_sample_size, format_unit_identity, tag_unit_line
-from .infusion_figure_layout import save_exact_figure, set_default_figure_font
+from .infusion_figure_layout import prepare_figure, save_exact_figure, set_default_figure_font
 from .infusion_group import validate_source_revisions
 from .infusion_group_membership import GroupExclusions
 from .infusion_group_pupil import load_pupil_dynamics
@@ -216,12 +216,26 @@ def group_pupil_pairs(pairs, interval_s):
                 mouse_ids=[pair['mouse_id'] for pair in usable], differences_z=matrix)
 
 
-def comparison_figure(result, mouse_id=None):
+def comparison_figure(result, mouse_id=None, *, time_range=None):
+    from .infusion_group_plots import draw_pvalue_colorbar, draw_pvalue_strip
     p = result['parameters']
     fig = Figure(figsize=(11, 7), constrained_layout=True)
     title = f"Cocaine {p['cocaine_dose_mg_kg']:g} − Saline {p['saline_dose_mg_kg']:g} mg/kg | {p['interval_s']:g} s bins"
     if mouse_id is None:
-        ax, counts = fig.subplots(2, 1, sharex=True, gridspec_kw={'height_ratios': [4, 1]})
+        gs = fig.add_gridspec(3, 2, height_ratios=[4.2, 0.72, 1.2], width_ratios=[1.0, 0.04], hspace=0.05, wspace=0.05)
+        try:
+            engine = fig.get_layout_engine()
+            if engine is not None:
+                engine.set(h_pad=0.02, w_pad=0.03, hspace=0.02, wspace=0.02)
+        except Exception:
+            pass
+        ax = fig.add_subplot(gs[0, 0])
+        counts = fig.add_subplot(gs[2, 0], sharex=ax)
+        p_ax = fig.add_subplot(gs[1, 0], sharex=ax)
+        ax.tick_params(labelbottom=False)
+        p_ax.tick_params(labelbottom=False)
+        cax = fig.add_subplot(gs[:2, 1])
+        draw_pvalue_colorbar(fig, cax)
         group = result['group']
         pair_by_mouse = {pair['mouse_id']: pair for pair in result.get('pairs', ())}
         for mouse, values in zip(group['mouse_ids'], group['differences_z']):
@@ -239,18 +253,31 @@ def comparison_figure(result, mouse_id=None):
                 label=f'Mouse mean ± SEM ({sample_text})')
         ax.fill_between(group['time_s'], group['mean_difference_z']-group['sem_difference_z'],
                         group['mean_difference_z']+group['sem_difference_z'], color='black', alpha=.15)
+        t_arr = np.asarray(group['time_s'], float)
         mean_arr = np.asarray(group['mean_difference_z'], float)
         sem_arr = np.asarray(group['sem_difference_z'], float)
         sem_clean = np.where(np.isfinite(sem_arr), sem_arr, 0.0)
-        bounds_vals = np.r_[mean_arr, mean_arr - sem_clean, mean_arr + sem_clean]
+        if time_range is not None:
+            t_lo, t_hi = float(time_range[0]), float(time_range[1])
+            t_mask = np.isfinite(t_arr) & (t_arr >= t_lo - 1e-9) & (t_arr <= t_hi + 1e-9)
+            bounds_vals = np.r_[mean_arr[t_mask], (mean_arr - sem_clean)[t_mask], (mean_arr + sem_clean)[t_mask]]
+        else:
+            bounds_vals = np.r_[mean_arr, mean_arr - sem_clean, mean_arr + sem_clean]
         bounds_vals = bounds_vals[np.isfinite(bounds_vals)]
         if bounds_vals.size:
             lo, hi = float(np.min(bounds_vals)), float(np.max(bounds_vals))
             span = hi - lo
             pad = 0.05 * span if span > 0 else max(0.1 * abs(lo), 0.1)
             ax.set_ylim(lo - pad, hi + pad)
+        if len(group['start_s']):
+            edges = np.r_[np.asarray(group['start_s'], float), float(group['end_s'][-1])]
+            draw_pvalue_strip(p_ax, edges, group['p_value'], zero_line=True, zero_color='.6')
+        else:
+            draw_pvalue_strip(p_ax, np.array([], float), np.array([], float), zero_line=True, zero_color='.6')
         counts.step(group['time_s'], group['n_mice'], where='mid', color='black')
         counts.set(ylabel='N mice', ylim=(0, max(1, int(np.max(group['n_mice'], initial=0)))+.5))
+        if time_range is not None:
+            ax.set_xlim(float(time_range[0]), float(time_range[1]))
         from matplotlib.ticker import MaxNLocator
         counts.yaxis.set_major_locator(MaxNLocator(integer=True))
         if not np.any(group['n_mice']):
@@ -274,6 +301,8 @@ def comparison_figure(result, mouse_id=None):
         if pair['reason']:
             ax.text(.5, .5, pair['reason'], transform=ax.transAxes, ha='center', wrap=True)
         fig.suptitle(mouse_id+' | '+title+('\n'+pair['group_reason'] if pair['group_reason'] else ''))
+        if time_range is not None:
+            ax.set_xlim(float(time_range[0]), float(time_range[1]))
         counts = ax
     ax.axhline(0, color='.5', linestyle='--', linewidth=.8)
     ax.set_ylabel('Pupil z-score difference\nCocaine − Saline')
@@ -281,6 +310,8 @@ def comparison_figure(result, mouse_id=None):
         ax.legend(fontsize='small')
     counts.set_xlabel('Seconds from first measured infusion onset')
     for axis in fig.axes:
+        if getattr(axis, '_is_pvalue_strip', False) or getattr(axis, '_is_pvalue_colorbar', False):
+            continue
         axis.axvline(0, color='.6', linestyle=':', linewidth=.8)
         for line in axis.lines:
             line.get_path().should_simplify = False
@@ -298,7 +329,7 @@ def validate_result_sources(result):
                 check_source(row)
 
 
-def save_pupil_comparison(result, output_root, save_figures=True, cancel=lambda: False, *, save_ai=False):
+def save_pupil_comparison(result, output_root, save_figures=True, cancel=lambda: False, *, save_ai=False, figure_layouts=None):
     """New numbered output, source checks and completion marker last."""
     validate_result_sources(result)
     check_cancel(cancel)
@@ -342,9 +373,13 @@ def save_pupil_comparison(result, output_root, save_figures=True, cancel=lambda:
             check_cancel(cancel)
             fig = comparison_figure(result, mouse)
             try:
+                family = 'pupil_pair_group' if mouse is None else 'pupil_pair_individual'
+                prepare_figure(fig, family, figure_layouts)
+                has_saved_layout = bool((figure_layouts or {}).get(fig._layout_key))
+                export_dpi = getattr(fig, '_export_dpi', 150) if has_saved_layout else 150
                 stem = 'group' if mouse is None else f'mouse_{i:03d}'
                 for ext in (('png', 'svg', 'ai') if save_ai else ('png', 'svg')):
-                    save_exact_figure(fig, folder/f'{stem}.{ext}', dpi=150)
+                    save_exact_figure(fig, folder/f'{stem}.{ext}', dpi=export_dpi)
             finally:
                 fig.clear()
     check_cancel(cancel)

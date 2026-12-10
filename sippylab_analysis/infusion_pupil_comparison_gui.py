@@ -6,9 +6,10 @@ from pathlib import Path
 from PyQt5.QtCore import Qt, QSignalBlocker
 from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QLabel,
     QComboBox, QDoubleSpinBox, QTableWidget, QTableWidgetItem, QHeaderView, QPushButton,
-    QFileDialog)
+    QFileDialog, QCheckBox)
 
 from .infusion_group_ap import recording_key
+from .infusion_group_plots import DEFAULT_TIME_RANGES
 from .infusion_pupil_comparison import (PupilComparisonParameters, eligible_recording, treatment,
     validate_pairs, analyze_pupil_pairs, comparison_figure, validate_result_sources, save_pupil_comparison)
 
@@ -42,6 +43,22 @@ class PupilComparisonPanel(QWidget):
         self.coverage.setSuffix(' %')
         form.addRow('Bin width', self.interval)
         form.addRow('Minimum valid coverage per recording', self.coverage)
+        pupil_tr = DEFAULT_TIME_RANGES["pupil"]
+        time_row = QHBoxLayout()
+        self.time_full = QCheckBox('Full range')
+        self.time_full.setChecked(pupil_tr["full"])
+        self.time_start, self.time_end = QDoubleSpinBox(), QDoubleSpinBox()
+        for spin, val in ((self.time_start, pupil_tr["start_s"]), (self.time_end, pupil_tr["end_s"])):
+            spin.setRange(-86400., 86400.)
+            spin.setDecimals(3)
+            spin.setSuffix(' s')
+            spin.setValue(val)
+        time_row.addWidget(self.time_full)
+        time_row.addWidget(QLabel('Start'))
+        time_row.addWidget(self.time_start)
+        time_row.addWidget(QLabel('End'))
+        time_row.addWidget(self.time_end)
+        form.addRow('Time period (preview)', time_row)
         root.addLayout(form)
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(['Include', 'Mouse', 'Cocaine recording', 'Saline recording', 'Status'])
@@ -76,7 +93,52 @@ class PupilComparisonPanel(QWidget):
         self.coverage.valueChanged.connect(self.invalidate)
         self.table.itemChanged.connect(self.pair_changed)
         self.mouse.currentIndexChanged.connect(lambda: host.clear_preview('pupil_pair_individual'))
-        host.edit_controls.append(self)
+        self.time_full.toggled.connect(self._on_time_range_changed)
+        self.time_start.valueChanged.connect(self._on_time_range_changed)
+        self.time_end.valueChanged.connect(self._on_time_range_changed)
+        host.edit_controls.extend([self, self.time_full, self.time_start, self.time_end])
+        self._update_time_controls_state()
+
+    def _update_time_controls_state(self):
+        enabled = self.host.worker is None and not self.time_full.isChecked()
+        self.time_start.setEnabled(enabled)
+        self.time_end.setEnabled(enabled)
+
+    def _active_time_range(self):
+        if self.time_full.isChecked():
+            return None
+        s, e = self.time_start.value(), self.time_end.value()
+        return (s, e) if e > s else None
+
+    def restore_display(self, display):
+        tr = display.get("time_ranges", {}).get("pupil", DEFAULT_TIME_RANGES["pupil"])
+        self._loading = True
+        try:
+            self.time_full.setChecked(bool(tr.get("full", True)))
+            self.time_start.setValue(float(tr.get("start_s", DEFAULT_TIME_RANGES["pupil"]["start_s"])))
+            self.time_end.setValue(float(tr.get("end_s", DEFAULT_TIME_RANGES["pupil"]["end_s"])))
+        finally:
+            self._loading = False
+        self._update_time_controls_state()
+
+    def _on_time_range_changed(self, *_):
+        self._update_time_controls_state()
+        if self._loading:
+            return
+        if not self.time_full.isChecked() and self.time_end.value() <= self.time_start.value():
+            self.status.setText('Pupil time period end must be after start')
+            return
+        self.host.display_settings.setdefault("time_ranges", {})["pupil"] = dict(
+            full=self.time_full.isChecked(),
+            start_s=self.time_start.value(),
+            end_s=self.time_end.value(),
+        )
+        self.host.remember_settings()
+        if self.result is not None:
+            if 'pupil_pair_group' in getattr(self.host, '_preview_requested', set()):
+                self.preview(None)
+            if 'pupil_pair_individual' in getattr(self.host, '_preview_requested', set()) and self.mouse.currentData() is not None:
+                self.preview(self.mouse.currentData())
 
     def set_catalog(self, rows):
         self.rows = deepcopy(rows)
@@ -237,7 +299,7 @@ class PupilComparisonPanel(QWidget):
         try:
             self.validate_result()
             key = 'pupil_pair_group' if mouse_id is None else 'pupil_pair_individual'
-            fig = comparison_figure(self.result, mouse_id)
+            fig = comparison_figure(self.result, mouse_id, time_range=self._active_time_range())
             fig._preview_validator = self.validate_result
             self.host._preview_requested.add(key)
             self.host.show_figure(key, fig)
@@ -256,9 +318,11 @@ class PupilComparisonPanel(QWidget):
             result = deepcopy(self.result)
             figures = self.host.save_figures.isChecked()
             ai = figures and self.host.save_ai.isChecked()
+            layouts = self.host.settings.load_figure_layouts()
             generation = self.generation
             self.host.task(lambda log, cancel: save_pupil_comparison(result, folder, figures,
-                               lambda: cancel() or generation != self.generation, save_ai=ai),
+                               lambda: cancel() or generation != self.generation, save_ai=ai,
+                               figure_layouts=layouts),
                            lambda path: self.status.setText(f'Saved pupil comparison: {path}'))
         except (ValueError, OSError) as error:
             self.status.setText(str(error))

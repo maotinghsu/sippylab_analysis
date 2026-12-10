@@ -9,8 +9,11 @@ from typing import Optional
 
 import numpy as np
 
-from .infusion_dataset import get_session, load_dataset
+from .infusion_dataset import get_session, load_dataset, load_sessions_slice
+from .infusion_group_cache import session_revision_key
 from .infusion_group_traces import check_source, lfp_preview
+
+_DEFAULT_LOAD_DATASET = load_dataset
 from .infusion_group_identity import group_unit, unit_type, trial_fields, contributing_mice, lfp_group_records
 from .infusion_group_membership import (GroupExclusions, group_regions, matches_group,
                                         has_valid_group_metadata, is_none_group_value)
@@ -20,6 +23,12 @@ from .video_storage import check_cancel
 
 MOVEMENT_TYPES = ("whisker", "face")
 MOVEMENT_PERIODS = ("pre", "early", "late")
+MOVEMENT_POST_PERIODS = ("pre", "post")
+MOVEMENT_POST_MODES = ("early_late", "post")
+MOVEMENT_POST_MODE_LABELS = {
+    "early_late": "Separate Early / Late POST",
+    "post": "Entire POST",
+}
 GROUP_TRACE_HZ = 1000.
 
 
@@ -30,6 +39,7 @@ class MovementGroupParameters:
     early_end_min: float = 1.5
     late_start_min: float = 1.5
     late_end_min: Optional[float] = None
+    post_mode: str = "early_late"
 
     @classmethod
     def from_value(cls, value=None):
@@ -46,6 +56,13 @@ class MovementGroupParameters:
                     cleaned[key] = int(item) if isinstance(item, np.integer) else item
                 elif key == "late_end_min" and item is None:
                     cleaned[key] = None
+                elif key == "post_mode":
+                    if isinstance(item, bytes):
+                        cleaned[key] = item.decode("utf-8")
+                    elif isinstance(item, np.str_):
+                        cleaned[key] = str(item)
+                    else:
+                        cleaned[key] = item
                 elif isinstance(item, np.number) and not isinstance(item, np.bool_):
                     cleaned[key] = float(item)
                 else:
@@ -54,6 +71,8 @@ class MovementGroupParameters:
         return cls()
 
     def validate(self):
+        if not isinstance(self.post_mode, str) or self.post_mode not in MOVEMENT_POST_MODES:
+            raise ValueError("Movement post mode must be 'early_late' or 'post'")
         if (isinstance(self.min_events_per_unit_period, (bool, np.bool_))
                 or not isinstance(self.min_events_per_unit_period, (int, np.integer))
                 or int(self.min_events_per_unit_period) < 1):
@@ -75,6 +94,26 @@ class MovementGroupParameters:
                 raise ValueError("Late period must satisfy start < end (min)")
 
 
+def movement_periods(parameters=None):
+    p = MovementGroupParameters.from_value(parameters)
+    return MOVEMENT_POST_PERIODS if p.post_mode == "post" else MOVEMENT_PERIODS
+
+
+def group_movement_periods(group):
+    if isinstance(group, dict):
+        explicit = group.get("periods")
+        if explicit:
+            return tuple(str(p) for p in explicit)
+        if group.get("post_mode") == "post":
+            return MOVEMENT_POST_PERIODS
+        pp = group.get("period_parameters")
+        if pp is not None:
+            return movement_periods(pp)
+        if "post_mean" in group and "early_mean" not in group:
+            return MOVEMENT_POST_PERIODS
+    return MOVEMENT_PERIODS
+
+
 def movement_period_labels(parameters=None):
     p = MovementGroupParameters.from_value(parameters)
     late_label = (f"Late ({float(p.late_start_min):g} min–end)"
@@ -82,6 +121,7 @@ def movement_period_labels(parameters=None):
                   else f"Late ({float(p.late_start_min):g}–{float(p.late_end_min):g} min)")
     return {
         "pre": "PRE",
+        "post": "POST",
         "early": f"Early ({float(p.early_start_min):g}–{float(p.early_end_min):g} min)",
         "late": late_label,
         "followup": "Later follow-up",
@@ -116,8 +156,14 @@ class MovementParameters:
 
 def review_signature(row, parameters):
     """Review identity changes when source, masks, or detection criteria change."""
-    # Baseline window tweaks for aligned Vm/LFP traces do not alter camera onset detection QC.
-    criteria = dict(asdict(parameters), epoch_baseline_start_s=-1.0, epoch_baseline_end_s=-0.5)
+    # Event-aligned Vm/LFP epoch extents and baseline tweaks do not alter camera onset detection QC.
+    criteria = dict(
+        asdict(parameters),
+        epoch_pre_s=1.0,
+        epoch_post_s=2.0,
+        epoch_baseline_start_s=-1.0,
+        epoch_baseline_end_s=-0.5,
+    )
     payload = dict(path=row["path"], size=row["file_size"], mtime=row["file_mtime_ns"],
                    cell=row["raw_cell_id"], session=row["session_id"], criteria=criteria)
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
@@ -194,28 +240,51 @@ def detect_recording(session, parameters, reference_session=None):
                     np.asarray(session["infusions"]["measured_WS"]["offset_s"], float))))
 
 
-def load_movement_review(row, parameters, cancel=lambda: False):
+def _load_movement_preview_sessions(row, sections="movement_qc", cache=None):
+    if load_dataset is not _DEFAULT_LOAD_DATASET:
+        dataset = load_dataset(row["path"])
+        session = get_session(dataset, row["raw_cell_id"], row["session_id"])
+        link = session["metadata"].get("baseline_reference", {})
+        reference = (get_session(dataset, row["raw_cell_id"], link["session_id"])
+                     if link.get("role") == "followup" else None)
+        return session, reference
+    rev_key = session_revision_key(row)
+    cache_key = ("slice", sections, rev_key)
+
+    def _load():
+        dataset = load_sessions_slice(row["path"], [(row["raw_cell_id"], row["session_id"])], sections=sections)
+        session = get_session(dataset, row["raw_cell_id"], row["session_id"])
+        link = session["metadata"].get("baseline_reference", {})
+        reference = (get_session(dataset, row["raw_cell_id"], link["session_id"])
+                     if link.get("role") == "followup" else None)
+        return session, reference
+
+    if cache is not None:
+        return cache.get_or_compute(cache.sessions, cache_key, _load)
+    return _load()
+
+
+def load_movement_review(row, parameters, cancel=lambda: False, cache=None):
     check_cancel(cancel)
     check_source(row)
-    dataset = load_dataset(row["path"])
-    session = get_session(dataset, row["raw_cell_id"], row["session_id"])
-    link = session["metadata"].get("baseline_reference", {})
-    reference = (get_session(dataset, row["raw_cell_id"], link["session_id"])
-                 if link.get("role") == "followup" else None)
+    session, reference = _load_movement_preview_sessions(row, "movement_qc", cache=cache)
     result = detect_recording(session, parameters, reference)
     check_cancel(cancel)
     return result
 
 
 def _recording_end_s(session):
-    ws = session.get("wavesurfer", {})
-    fs = float(ws.get("sampling_rate_hz", 0.0) or 0.0)
+    ws_meta = session.get("wavesurfer", {})
+    fs = float(ws_meta.get("sampling_rate_hz", 0.0) or 0.0)
     end_s = 0.0
+    view = analysis_view(session)
+    ws_view = view.get("wavesurfer", {})
     if fs > 0:
-        for field in ("vm_mV", "lfp_uV"):
-            if field in ws and len(ws[field]):
-                end_s = max(end_s, float(len(ws[field])) / fs)
-    metrics = analysis_view(session).get("video_metrics")
+        for container in (ws_meta, ws_view):
+            for field in ("vm_mV", "lfp_uV"):
+                if field in container and len(container[field]):
+                    end_s = max(end_s, float(len(container[field])) / fs)
+    metrics = view.get("video_metrics")
     if metrics is not None and "ws_time_s" in metrics:
         times = np.asarray(metrics["ws_time_s"], float)
         finite = times[np.isfinite(times)]
@@ -258,6 +327,8 @@ def _period_bounds_from_timing(timing, movement_group_parameters=None):
     post_start = float(timing["post_start_s"])
     end_s = max(post_start, float(timing["recording_end_s"]))
     pre = (0.0, max(0.0, first_infusion))
+    if mgp.post_mode == "post":
+        return dict(pre=pre, post=(post_start, end_s))
     early_lo = min(end_s, post_start + float(mgp.early_start_min) * 60.0)
     early_hi = min(end_s, post_start + float(mgp.early_end_min) * 60.0)
     early = (early_lo, max(early_lo, early_hi))
@@ -382,14 +453,28 @@ def _populate_movement_periods(movement, movement_group_parameters, min_coverage
 
 
 def analyze_movement(session, row, parameters, group_parameters, processed, approvals,
-                     cancel=lambda: False, reference_session=None, movement_group_parameters=None):
+                     cancel=lambda: False, reference_session=None, movement_group_parameters=None, cache=None):
     signature = review_signature(row, parameters)
     for name in MOVEMENT_TYPES:
         if approvals.get(name, {}).get("signature") != signature or approvals[name]["status"] not in {"approved", "rejected"}:
             raise ValueError(f"Movement QC pending for {row['session_id']} / {name}")
     mgp = MovementGroupParameters.from_value(movement_group_parameters)
     mgp.validate()
-    detection = detect_recording(session, parameters, reference_session)
+    if cache is not None:
+        det_key = (
+            session_revision_key(row),
+            float(parameters.threshold_z),
+            float(parameters.min_iti_s),
+            float(parameters.baseline_s),
+            float(parameters.baseline_max_z),
+        )
+        detection = cache.get_or_compute(
+            cache.movement_detection,
+            det_key,
+            lambda: detect_recording(session, parameters, reference_session),
+        )
+    else:
+        detection = detect_recording(session, parameters, reference_session)
     timing = _recording_timing(session)
     first_infusion = float(timing["first_infusion_s"])
     times, nominal = detection["time_s"], detection["nominal_s"]
@@ -474,7 +559,7 @@ def analyze_movement(session, row, parameters, group_parameters, processed, appr
 
 
 def reperiod_movement_records(records, movement_group_parameters, min_coverage=None):
-    """Recalculate PRE/Early/Late rates and aligned epochs in-memory using cached event detections."""
+    """Recalculate PRE/POST or PRE/Early/Late rates and aligned epochs in-memory using cached event detections."""
     mgp = MovementGroupParameters.from_value(movement_group_parameters)
     mgp.validate()
     for record in records:
@@ -645,10 +730,11 @@ def _period_entry(periods_dict, period):
 
 
 def build_movement_groups(records, parameters=None, group_exclusions=None):
-    """Pool events within Vm cells/LFP trials and exposure within mice across PRE, Early, and Late periods."""
+    """Pool events within Vm cells/LFP trials and exposure within mice across PRE and POST or PRE, Early, and Late periods."""
     from .infusion_group import mean_finite, paired_statistics
     parameters = MovementGroupParameters.from_value(parameters)
     parameters.validate()
+    active_periods = movement_periods(parameters)
     minimum = int(parameters.min_events_per_unit_period)
     exclusions = GroupExclusions.from_value(group_exclusions)
     grouped = defaultdict(list)
@@ -692,7 +778,7 @@ def build_movement_groups(records, parameters=None, group_exclusions=None):
         summaries = []
         for unit, repeats in sorted(units.items()):
             values, counts, eligible, durations = [], [], [], []
-            for period in MOVEMENT_PERIODS:
+            for period in active_periods:
                 items = [_period_entry(r["movement"]["types"][name]["periods"], period) for r in repeats]
                 if signal == "rate":
                     included = [p for p in items if np.isfinite(p["rate_hz"]) and p["valid_duration_s"] > 0]
@@ -722,10 +808,9 @@ def build_movement_groups(records, parameters=None, group_exclusions=None):
                 event_counts=counts,
                 eligible=eligible,
                 valid_durations_s=durations,
-                pre=values[0],
-                early=values[1],
-                late=values[2],
             )
+            for period, value in zip(active_periods, values):
+                summary[period] = value
             if signal == "lfp":
                 summary.update(trial_fields(first_meta))
             summaries.append(summary)
@@ -733,30 +818,39 @@ def build_movement_groups(records, parameters=None, group_exclusions=None):
                      region=region, cell_type=cell_type, unit_type=unit_type(signal),
                      units=summaries, mouse_count=len({s["mouse_id"] for s in summaries}),
                      min_events_per_unit_period=minimum,
+                     periods=list(active_periods),
+                     post_mode=parameters.post_mode,
                      period_parameters=asdict(parameters),
                      period_labels=movement_period_labels(parameters))
         if signal == "rate":
-            period_stats = dict(
-                pre_early=paired_statistics([[u["pre"], u["early"]] for u in summaries]),
-                pre_late=paired_statistics([[u["pre"], u["late"]] for u in summaries]),
-                early_late=paired_statistics([[u["early"], u["late"]] for u in summaries]),
-            )
-            group["period_statistics"] = period_stats
-            group["statistics"] = period_stats["early_late"]
+            if active_periods == MOVEMENT_POST_PERIODS:
+                period_stats = dict(
+                    pre_post=paired_statistics([[u["pre"], u["post"]] for u in summaries]),
+                )
+                group["period_statistics"] = period_stats
+                group["statistics"] = period_stats["pre_post"]
+            else:
+                period_stats = dict(
+                    pre_early=paired_statistics([[u["pre"], u["early"]] for u in summaries]),
+                    pre_late=paired_statistics([[u["pre"], u["late"]] for u in summaries]),
+                    early_late=paired_statistics([[u["early"], u["late"]] for u in summaries]),
+                )
+                group["period_statistics"] = period_stats
+                group["statistics"] = period_stats["early_late"]
             for unit_summary in summaries:
                 unit_summary["paired_eligible"] = bool(
-                    np.isfinite([unit_summary[p] for p in MOVEMENT_PERIODS]).all()
+                    np.isfinite([unit_summary[p] for p in active_periods]).all()
                 )
             group["included_event_counts"] = [
                 sum(u["event_counts"][i] for u in summaries if u["eligible"][i])
-                for i in range(len(MOVEMENT_PERIODS))
+                for i in range(len(active_periods))
             ]
             paired = [u for u in summaries if u["paired_eligible"]]
             group["paired_event_counts"] = [
                 sum(u["event_counts"][i] for u in paired)
-                for i in range(len(MOVEMENT_PERIODS))
+                for i in range(len(active_periods))
             ]
-            for period in MOVEMENT_PERIODS:
+            for period in active_periods:
                 vals = np.asarray([u[period] for u in summaries], float)
                 finite = np.isfinite(vals)
                 n_p = int(finite.sum())
@@ -767,9 +861,9 @@ def build_movement_groups(records, parameters=None, group_exclusions=None):
             group["time_s"] = members[0]["movement"]["trace_time_s"]
             group["included_event_counts"] = [
                 sum(u["event_counts"][i] for u in summaries if u["eligible"][i])
-                for i in range(len(MOVEMENT_PERIODS))
+                for i in range(len(active_periods))
             ]
-            for period in MOVEMENT_PERIODS:
+            for period in active_periods:
                 matrix = np.asarray([u[period] for u in summaries])
                 count = np.isfinite(matrix).sum(axis=0)
                 mean = mean_finite(matrix)
@@ -791,6 +885,7 @@ def attach_followup_movement_groups(groups, records, minimum, group_exclusions=N
                   for r in records if not r.get("linked_followup")}
     for group in groups:
         signal, name = group["signal"], group["movement_type"]
+        active_periods = group_movement_periods(group)
         later_by_unit = defaultdict(list)
         for record in records:
             if not record.get("linked_followup") or not record.get("movement"):
@@ -833,17 +928,24 @@ def attach_followup_movement_groups(groups, records, minimum, group_exclusions=N
             finite = np.isfinite(values)
             n_f = int(finite.sum())
             sem_f = float(np.std(values[finite], ddof=1) / np.sqrt(n_f)) if n_f > 1 else np.nan
-            quads = np.asarray([[u.get("pre", np.nan), u["early"], u["late"], u["followup"]]
-                                for u in group["units"]], float)
-            group["followup"] = dict(
+            followup_summary = dict(
                 mean=float(mean_finite(values)),
                 sem=sem_f,
                 n=n_f,
                 included_events=int(sum(c for c, value in zip(later_counts, values) if np.isfinite(value))),
-                pre_followup=paired_statistics(quads[:, [0, 3]]),
-                early_followup=paired_statistics(quads[:, [1, 3]]),
-                late_followup=paired_statistics(quads[:, [2, 3]]),
             )
+            if active_periods == MOVEMENT_POST_PERIODS:
+                triples = np.asarray([[u.get("pre", np.nan), u.get("post", np.nan), u["followup"]]
+                                      for u in group["units"]], float)
+                followup_summary["pre_followup"] = paired_statistics(triples[:, [0, 2]])
+                followup_summary["post_followup"] = paired_statistics(triples[:, [1, 2]])
+            else:
+                quads = np.asarray([[u.get("pre", np.nan), u["early"], u["late"], u["followup"]]
+                                    for u in group["units"]], float)
+                followup_summary["pre_followup"] = paired_statistics(quads[:, [0, 3]])
+                followup_summary["early_followup"] = paired_statistics(quads[:, [1, 3]])
+                followup_summary["late_followup"] = paired_statistics(quads[:, [2, 3]])
+            group["followup"] = followup_summary
         else:
             matrix = np.asarray(later_values, float)
             counts = np.isfinite(matrix).sum(axis=0)
@@ -855,15 +957,12 @@ def attach_followup_movement_groups(groups, records, minimum, group_exclusions=N
                 included_events=int(sum(c for c, value in zip(later_counts, matrix) if np.isfinite(value).any())))
 
 
-def load_movement_detail(row, parameters, group_parameters, event_time_s, cancel=lambda: False):
+def load_movement_detail(row, parameters, group_parameters, event_time_s, cancel=lambda: False, cache=None):
     """Native, on-demand physiology and camera samples for one detected event."""
     check_source(row)
-    dataset = load_dataset(row["path"])
-    session = get_session(dataset, row["raw_cell_id"], row["session_id"])
+    session, reference = _load_movement_preview_sessions(row, "movement", cache=cache)
     bounds = (event_time_s-parameters.epoch_pre_s, event_time_s+parameters.epoch_post_s)
     link = session["metadata"].get("baseline_reference", {})
-    reference = (get_session(dataset, row["raw_cell_id"], link["session_id"])
-                 if link.get("role") == "followup" else None)
     detection = detect_recording(session, parameters, reference)
     times = detection["time_s"]
     visible = (times >= bounds[0]) & (times <= bounds[1])

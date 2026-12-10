@@ -250,7 +250,8 @@ class CategoryWorkflow:
             self.show_figure("pupil", pupil_figure(data, normalized))
             self.status.setText("Pupil dynamics loaded with applied blink settings; camera gaps and exclusions retained.")
         self._preview_requested.add("pupil")
-        self.task(lambda log, cancel: load_pupil_dynamics(row, cancel, cleanup), ready)
+        cache = getattr(self, "_analysis_cache", None)
+        self.task(lambda log, cancel: load_pupil_dynamics(row, cancel, cleanup, cache=cache), ready)
 
     def pupil_cleanup_applied(self, row):
         self.clear_preview('pupil')
@@ -267,7 +268,7 @@ class CategoryWorkflow:
             return
         cleanup = self.settings.load_pupil_cleanup(row)
         def save(log, cancel):
-            data = load_pupil_dynamics(row, cancel, cleanup)
+            data = load_pupil_dynamics(row, cancel, cleanup, cache=getattr(self, "_analysis_cache", None))
             return export_pupil(data, path)
         self.task(save, lambda saved: self.status.setText(f'Saved pupil samples: {saved} and companion JSON'))
 
@@ -296,7 +297,8 @@ class CategoryWorkflow:
             self.show_figure("traces", fig)
             self.status.setText("Native trace preview loaded. " + data["time_label"])
         self._preview_requested.add("traces")
-        self.task(lambda log, cancel: load_lfp_preview(row, p, bounds, cancel), ready)
+        cache = getattr(self, "_analysis_cache", None)
+        self.task(lambda log, cancel: load_lfp_preview(row, p, bounds, cancel, cache=cache), ready)
 
     def build_ramp_link_controls(self):
         group = QGroupBox("Following ramps — group-only source assignment")
@@ -470,7 +472,8 @@ class CategoryWorkflow:
                 and row["raw_cell_id"] == self.ramp_neuron.currentText()]
         period = "pre" if self.ramp_period.currentText() == "PRE" else "post"
         def load(log, cancel):
-            return [(row, load_ramp_preview(row, cancel)) for row in rows]
+            cache = getattr(self, "_analysis_cache", None)
+            return [(row, load_ramp_preview(row, cancel, cache=cache)) for row in rows]
         def ready(items):
             self.ramp_data = items
             with QSignalBlocker(self.ramp_sweep):

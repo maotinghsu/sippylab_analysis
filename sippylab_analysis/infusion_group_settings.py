@@ -10,9 +10,14 @@ import numpy as np
 from dataclasses import asdict
 from PyQt5.QtCore import QSettings
 _REAL_QSETTINGS = QSettings
+from .infusion_figure_layout import GLOBAL_STYLE_KEY, valid_style
 from .infusion_group import GroupParameters
 from .infusion_group_membership import FirstCharacterizationCriteria
-from .infusion_group_plots import HeatmapDisplay
+from .infusion_group_plots import (
+    DEFAULT_COMPARE_STAT_BINS,
+    DEFAULT_TIME_RANGES,
+    HeatmapDisplay,
+)
 from .infusion_group_ap import APRemovalParameters, recording_key
 from .infusion_pupil_cleanup import PupilCleanupParameters
 from .infusion_group_movement import (MovementParameters, MovementGroupParameters,
@@ -32,6 +37,49 @@ def _pytest_qsettings():
     test_id = os.environ.get("PYTEST_CURRENT_TEST", "pytest").rsplit(" (", 1)[0]
     digest = hashlib.sha256(f"{os.getpid()}::{test_id}".encode("utf-8")).hexdigest()[:16]
     return _REAL_QSETTINGS(str(Path(_PYTEST_SETTINGS_DIR.name) / f"{digest}.ini"), _REAL_QSETTINGS.IniFormat)
+
+
+def _normalize_time_ranges(raw, *, strict=False):
+    out = {k: dict(v) for k, v in DEFAULT_TIME_RANGES.items()}
+    if not isinstance(raw, dict):
+        return out
+    for key, defaults in DEFAULT_TIME_RANGES.items():
+        cfg = raw.get(key)
+        if cfg is None:
+            continue
+        if not isinstance(cfg, dict):
+            if strict:
+                raise ValueError(f"Invalid time range configuration for {key}")
+            continue
+        try:
+            full = bool(cfg.get("full", defaults["full"]))
+            start_s = float(cfg.get("start_s", defaults["start_s"]))
+            end_s = float(cfg.get("end_s", defaults["end_s"]))
+            if not (np.isfinite(start_s) and np.isfinite(end_s) and end_s > start_s):
+                raise ValueError(f"Time range end_s must exceed start_s for {key}")
+            out[key] = dict(full=full, start_s=start_s, end_s=end_s)
+        except (TypeError, ValueError):
+            if strict:
+                raise
+    return out
+
+
+def _normalize_compare_stat_bins(raw, *, strict=False):
+    out = dict(DEFAULT_COMPARE_STAT_BINS)
+    if not isinstance(raw, dict):
+        return out
+    for key, default_val in DEFAULT_COMPARE_STAT_BINS.items():
+        if key not in raw:
+            continue
+        try:
+            val = float(raw[key])
+            if not np.isfinite(val) or val <= 0:
+                raise ValueError(f"Compare stat bin width must be positive for {key}")
+            out[key] = val
+        except (TypeError, ValueError):
+            if strict:
+                raise
+    return out
 
 
 class GroupSettings:
@@ -66,7 +114,7 @@ class GroupSettings:
             if key != "setup_v5":
                 incoming = dict(incoming, interval_s=5., movement_interval_s=5.,
                                 ramp_require_three=False, ramp_min_accepted_sweeps=3)
-            candidate = {k: incoming.get(k, v) for k,v in defaults.items()}
+            candidate = {k: incoming.get(k, v) for k, v in defaults.items()}
             try:
                 GroupParameters(**candidate).validate()
                 defaults = candidate
@@ -90,7 +138,7 @@ class GroupSettings:
         for signal in display:
             try:
                 config = incoming.get("heatmaps", {}).get(signal, {})
-                candidate = {k: config.get(k,v) for k,v in display[signal].items()}
+                candidate = {k: config.get(k, v) for k, v in display[signal].items()}
                 if (key == "setup_v1" or key == "setup_v2" and signal == "lfp"):
                     # Old z-score colors are incompatible with absolute PSD.
                     candidate.update(auto_color=True, color_min=0., color_max=1., scale="linear")
@@ -100,8 +148,15 @@ class GroupSettings:
                 pass
             display[signal]["frequency_bin_hz"] = max(display[signal]["frequency_bin_hz"], 1/defaults["spectral_window_s"])
         mode = incoming.get("interval_mode", "absolute") if isinstance(incoming, dict) else "absolute"
-        return defaults, dict(heatmaps=display, figure_layouts=self.load_figure_layouts(),
-                              interval_mode=mode if mode in {"absolute", "delta"} else "absolute")
+        time_ranges = _normalize_time_ranges(incoming.get("time_ranges") if isinstance(incoming, dict) else None)
+        compare_stat_bins = _normalize_compare_stat_bins(incoming.get("compare_stat_bins") if isinstance(incoming, dict) else None)
+        return defaults, dict(
+            heatmaps=display,
+            figure_layouts=self.load_figure_layouts(),
+            interval_mode=mode if mode in {"absolute", "delta"} else "absolute",
+            time_ranges=time_ranges,
+            compare_stat_bins=compare_stat_bins,
+        )
 
     def load_figure_layouts(self):
         try:
@@ -116,11 +171,36 @@ class GroupSettings:
         self.store.setValue("figure_layouts_v1", json.dumps(value))
         self.store.sync()
 
+    def load_default_figure_style(self):
+        raw = self.load_figure_layouts().get(GLOBAL_STYLE_KEY)
+        return {k: float(v) for k, v in raw.items()} if valid_style(raw) else {}
+
+    def save_default_figure_style(self, style):
+        if not valid_style(style):
+            raise ValueError("Invalid default figure style")
+        value = self.load_figure_layouts()
+        if style:
+            value[GLOBAL_STYLE_KEY] = {k: float(v) for k, v in style.items()}
+        else:
+            value.pop(GLOBAL_STYLE_KEY, None)
+        self.store.setValue("figure_layouts_v1", json.dumps(value))
+        self.store.sync()
+
+    def clear_default_figure_style(self):
+        value = self.load_figure_layouts()
+        if GLOBAL_STYLE_KEY in value:
+            value.pop(GLOBAL_STYLE_KEY, None)
+            self.store.setValue("figure_layouts_v1", json.dumps(value))
+            self.store.sync()
+
     def save(self, parameters, display_settings):
         GroupParameters(**parameters).validate()
         for signal, config in display_settings["heatmaps"].items():
             HeatmapDisplay(**config).validate(signal)
-        self.store.setValue("setup_v5", json.dumps(dict(parameters=parameters, display_settings=display_settings)))
+        normalized_display = dict(display_settings)
+        normalized_display["time_ranges"] = _normalize_time_ranges(display_settings.get("time_ranges"), strict=True)
+        normalized_display["compare_stat_bins"] = _normalize_compare_stat_bins(display_settings.get("compare_stat_bins"), strict=True)
+        self.store.setValue("setup_v5", json.dumps(dict(parameters=parameters, display_settings=normalized_display)))
         self.store.sync()
 
     def reset(self):

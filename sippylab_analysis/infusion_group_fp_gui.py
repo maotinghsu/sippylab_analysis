@@ -6,6 +6,7 @@ from dataclasses import asdict
 
 from PyQt5.QtCore import QSignalBlocker
 from PyQt5.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFormLayout,
@@ -19,6 +20,7 @@ from PyQt5.QtWidgets import (
 
 from .infusion_fp import BASELINE_WINDOW_MODES, BLEACH_MODELS
 from .infusion_group_fp import FPAnalysisParameters, SIGNAL_METRICS, compare_fp_groups
+from .infusion_group_plots import DEFAULT_COMPARE_STAT_BINS, DEFAULT_TIME_RANGES
 from .infusion_group_fp_plots import (
     fp_compare_figure,
     fp_dual_channel_figure,
@@ -113,6 +115,19 @@ class FPAnalysisController:
             mov_row.addWidget(sp)
         param_form.addRow("Movement FP epoch", mov_row)
 
+        fp_time_defaults = DEFAULT_TIME_RANGES["fp"]
+        time_row = QHBoxLayout()
+        self.time_full = QCheckBox("Full range")
+        self.time_full.setChecked(fp_time_defaults["full"])
+        self.time_start = _spin(fp_time_defaults["start_s"], -86400.0, 86400.0, dec=3)
+        self.time_end = _spin(fp_time_defaults["end_s"], -86400.0, 86400.0, dec=3)
+        time_row.addWidget(self.time_full)
+        time_row.addWidget(QLabel("Start"))
+        time_row.addWidget(self.time_start)
+        time_row.addWidget(QLabel("End"))
+        time_row.addWidget(self.time_end)
+        param_form.addRow("Time period (preview/stats)", time_row)
+
         ind_layout.addWidget(param_box)
 
         self.ind_selector = QComboBox()
@@ -149,6 +164,10 @@ class FPAnalysisController:
         cmp_row.addWidget(self.cmp_first, 1)
         cmp_row.addWidget(QLabel("Group B"))
         cmp_row.addWidget(self.cmp_second, 1)
+        cmp_row.addWidget(QLabel("Compare stats bin"))
+        self.stat_bin_s = _spin(DEFAULT_COMPARE_STAT_BINS["fp"], 0.01, 3600.0, dec=2)
+        self.stat_bin_s.setSingleStep(1.0)
+        cmp_row.addWidget(self.stat_bin_s)
         cmp_layout.addLayout(cmp_row)
         self.cmp_first.currentIndexChanged.connect(self.preview_compare)
         self.cmp_second.currentIndexChanged.connect(self.preview_compare)
@@ -158,7 +177,7 @@ class FPAnalysisController:
 
         # 4. Movement-aligned FP
         mov_layout = w.pages["fp_movement"]
-        mov_layout.addWidget(QLabel("Movement-aligned FP (PRE / Early / Late stages for sessions with video & DLC tracking)."))
+        mov_layout.addWidget(QLabel("Movement-aligned FP (uses Movement groups PRE / POST or PRE / Early / Late setting for sessions with video & DLC tracking)."))
         self.mov_selector = QComboBox()
         self.mov_selector.setMinimumContentsLength(50)
         self.mov_selector.currentIndexChanged.connect(self.preview_movement)
@@ -186,6 +205,7 @@ class FPAnalysisController:
             self.mov_base_start, self.mov_base_end,
             self.ind_selector, self.grp_selector, self.grp_view_mode,
             self.cmp_first, self.cmp_second, self.mov_selector, self.dual_selector,
+            self.time_full, self.time_start, self.time_end, self.stat_bin_s,
         ]
         w.edit_controls.extend(self.controls)
         for ctrl in self.controls[:17]:
@@ -193,13 +213,50 @@ class FPAnalysisController:
                 ctrl.currentIndexChanged.connect(self._on_param_changed)
             else:
                 ctrl.valueChanged.connect(self._on_param_changed)
+        self.time_full.toggled.connect(self._on_display_changed)
+        self.time_start.valueChanged.connect(self._on_display_changed)
+        self.time_end.valueChanged.connect(self._on_display_changed)
+        self.stat_bin_s.valueChanged.connect(self._on_display_changed)
         self.baseline_window.currentIndexChanged.connect(self._update_baseline_enable)
         self._update_baseline_enable()
+        self._update_time_controls_state()
 
     def _update_baseline_enable(self, *_):
         manual = self.baseline_window.currentData() == "manual"
         self.baseline_start.setEnabled(manual)
         self.baseline_end.setEnabled(manual)
+
+    def _update_time_controls_state(self):
+        enabled = self.win.worker is None and not self.time_full.isChecked()
+        self.time_start.setEnabled(enabled)
+        self.time_end.setEnabled(enabled)
+
+    def _active_time_range(self):
+        if self.time_full.isChecked():
+            return None
+        s, e = self.time_start.value(), self.time_end.value()
+        return (s, e) if e > s else None
+
+    def _on_display_changed(self, *_):
+        self._update_time_controls_state()
+        if self._restoring:
+            return
+        if not self.time_full.isChecked() and self.time_end.value() <= self.time_start.value():
+            self.win.status.setText("FP time period end must be after start")
+            return
+        self.win.display_settings.setdefault("time_ranges", {})["fp"] = dict(
+            full=self.time_full.isChecked(),
+            start_s=self.time_start.value(),
+            end_s=self.time_end.value(),
+        )
+        self.win.display_settings.setdefault("compare_stat_bins", {})["fp"] = self.stat_bin_s.value()
+        self.win.remember_settings()
+        if self._result() is not None:
+            self._result()["display_settings"] = deepcopy(self.win.display_settings)
+            self.preview_individual()
+            self.preview_group()
+            self.preview_compare()
+            self.preview_movement()
 
     def _on_param_changed(self, *_):
         if self._restoring:
@@ -256,6 +313,19 @@ class FPAnalysisController:
         finally:
             self._restoring = False
         self._update_baseline_enable()
+        self._update_time_controls_state()
+
+    def restore_display(self, display: dict):
+        self._restoring = True
+        try:
+            tr = display.get("time_ranges", {}).get("fp", DEFAULT_TIME_RANGES["fp"])
+            self.time_full.setChecked(bool(tr.get("full", True)))
+            self.time_start.setValue(float(tr.get("start_s", DEFAULT_TIME_RANGES["fp"]["start_s"])))
+            self.time_end.setValue(float(tr.get("end_s", DEFAULT_TIME_RANGES["fp"]["end_s"])))
+            self.stat_bin_s.setValue(float(display.get("compare_stat_bins", {}).get("fp", DEFAULT_COMPARE_STAT_BINS["fp"])))
+        finally:
+            self._restoring = False
+        self._update_time_controls_state()
 
     def clear(self):
         for combo in (self.ind_selector, self.grp_selector, self.cmp_first,
@@ -309,7 +379,7 @@ class FPAnalysisController:
         if res is None or idx is None or not 0 <= idx < len(res["records"]):
             return
         params = FPAnalysisParameters(**res["parameters"])
-        fig = fp_individual_figure(res["records"][idx], params)
+        fig = fp_individual_figure(res["records"][idx], params, time_range=self._active_time_range())
         self.win.show_figure("fp_individual", fig)
 
     def preview_group(self, *_):
@@ -319,9 +389,10 @@ class FPAnalysisController:
             return
         params = FPAnalysisParameters(**res["parameters"])
         grp = res["groups"][idx]
-        fig = (fp_group_bins_figure(grp, params)
+        tr = self._active_time_range()
+        fig = (fp_group_bins_figure(grp, params, time_range=tr)
                if self.grp_view_mode.currentData() == "bins"
-               else fp_group_timecourse_figure(grp, params))
+               else fp_group_timecourse_figure(grp, params, time_range=tr))
         self.win.show_figure("fp_group", fig)
 
     def preview_compare(self, *_):
@@ -333,7 +404,15 @@ class FPAnalysisController:
         params = FPAnalysisParameters(**res["parameters"])
         try:
             comp = compare_fp_groups(res["groups"][ia], res["groups"][ib], params)
-            self.win.show_figure("fp_compare", fp_compare_figure(comp, params))
+            self.win.show_figure(
+                "fp_compare",
+                fp_compare_figure(
+                    comp,
+                    params,
+                    stat_bin_s=self.stat_bin_s.value(),
+                    time_range=self._active_time_range(),
+                ),
+            )
         except ValueError as err:
             self.win.status.setText(str(err))
 
@@ -343,7 +422,10 @@ class FPAnalysisController:
         if res is None or idx is None or not 0 <= idx < len(res["movement_groups"]):
             return
         params = FPAnalysisParameters(**res["parameters"])
-        self.win.show_figure("fp_movement", fp_movement_figure(res["movement_groups"][idx], params))
+        self.win.show_figure(
+            "fp_movement",
+            fp_movement_figure(res["movement_groups"][idx], params, time_range=self._active_time_range()),
+        )
 
     def preview_dual(self, *_):
         res = self._result()

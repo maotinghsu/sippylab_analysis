@@ -5,17 +5,30 @@ import json
 import numpy as np
 import pandas as pd
 from matplotlib.figure import Figure
-from .infusion_dataset import load_dataset, get_session
+from .infusion_dataset import load_dataset, load_sessions_slice, get_session
+from .infusion_group_cache import session_revision_key
 from .infusion_group_traces import check_source
 from .video_storage import check_cancel
 from .infusion_pupil_cleanup import clean_pupil
 from .infusion_trimming import merged_ranges
 
+_DEFAULT_LOAD_DATASET = load_dataset
 
-def load_pupil_dynamics(row, cancel=lambda: False, cleanup=None):
+
+def load_pupil_dynamics(row, cancel=lambda: False, cleanup=None, cache=None):
     check_source(row)
     check_cancel(cancel)
-    session = get_session(load_dataset(row["path"]), row["raw_cell_id"], row["session_id"])
+    if load_dataset is not _DEFAULT_LOAD_DATASET:
+        session = get_session(load_dataset(row["path"]), row["raw_cell_id"], row["session_id"])
+    else:
+        rev_key = session_revision_key(row)
+        cache_key = ("slice", "pupil", rev_key)
+
+        def _load():
+            dataset = load_sessions_slice(row["path"], [(row["raw_cell_id"], row["session_id"])], sections="pupil")
+            return get_session(dataset, row["raw_cell_id"], row["session_id"])
+
+        session = cache.get_or_compute(cache.sessions, cache_key, _load) if cache is not None else _load()
     result = clean_pupil(session, cleanup)
     times = result['ws_time_s']
     events = session["infusions"]["measured_WS"]

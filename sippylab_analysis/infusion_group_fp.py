@@ -11,7 +11,10 @@ import numpy as np
 from scipy.integrate import trapezoid
 from scipy.stats import mannwhitneyu, wilcoxon
 
-from .infusion_dataset import get_session, load_dataset
+from .infusion_dataset import get_session, load_dataset, load_sessions_slice
+from .infusion_group_cache import session_revision_key
+
+_DEFAULT_LOAD_DATASET = load_dataset
 from .infusion_fp import (
     BLEACH_MODEL_DESCRIPTIONS,
     BLEACH_MODEL_LABELS,
@@ -29,6 +32,7 @@ from .infusion_group_movement import (
     MovementParameters,
     detect_recording,
     movement_period_labels,
+    movement_periods,
     review_signature,
 )
 from .infusion_group_traces import check_source
@@ -431,6 +435,7 @@ def _extract_movement_fp_epochs(
     values = rec["values"]
     base_mask = (rel_epoch >= params.movement_baseline_start_s) & (rel_epoch <= params.movement_baseline_end_s)
 
+    active_periods = movement_periods(mov_group_params)
     early_lo = float(mov_group_params.early_start_min) * 60.0
     early_hi = float(mov_group_params.early_end_min) * 60.0
     late_lo = float(mov_group_params.late_start_min) * 60.0
@@ -440,19 +445,22 @@ def _extract_movement_fp_epochs(
     for mtype in MOVEMENT_TYPES:
         idx_arr = mov_detect["onsets"][mtype]
         event_times = mov_detect["time_s"][idx_arr]
-        by_period = {p: [] for p in MOVEMENT_PERIODS}
+        by_period = {p: [] for p in active_periods}
         for when in event_times:
             w = float(when)
             if first_onset is None or w < first_onset:
                 period = "pre"
             elif final_offset is not None and w >= final_offset:
-                after = w - final_offset
-                if early_lo <= after < early_hi:
-                    period = "early"
-                elif late_lo <= after < late_hi:
-                    period = "late"
+                if mov_group_params.post_mode == "post":
+                    period = "post"
                 else:
-                    continue
+                    after = w - final_offset
+                    if early_lo <= after < early_hi:
+                        period = "early"
+                    elif late_lo <= after < late_hi:
+                        period = "late"
+                    else:
+                        continue
             else:
                 continue
             sample_t = w + rel_epoch
@@ -475,6 +483,7 @@ def _build_fp_movement_groups(
     exclusions: GroupExclusions,
 ) -> list[dict]:
     labels = movement_period_labels(mov_group_params)
+    active_periods = movement_periods(mov_group_params)
     grouped = defaultdict(list)
     for rec in records:
         meta = rec["metadata"]
@@ -491,14 +500,14 @@ def _build_fp_movement_groups(
         color, virus, region, treatment, dose = key
         for mtype in MOVEMENT_TYPES:
             rel_grid = pairs[0][1]["rel_time_s"]
-            by_mouse = defaultdict(lambda: {p: [] for p in MOVEMENT_PERIODS})
+            by_mouse = defaultdict(lambda: {p: [] for p in active_periods})
             for rec, mov_data in pairs:
                 ep_data = _extract_movement_fp_epochs(rec, mov_data, params, mov_group_params)
                 mouse = str(rec["metadata"]["mouse_id"])
-                for p in MOVEMENT_PERIODS:
+                for p in active_periods:
                     by_mouse[mouse][p].extend(ep_data["epochs"][mtype][p])
             periods_out = {}
-            for p in MOVEMENT_PERIODS:
+            for p in active_periods:
                 mouse_units = []
                 for mouse, p_map in sorted(by_mouse.items()):
                     eps = p_map[p]
@@ -518,7 +527,7 @@ def _build_fp_movement_groups(
                     mouse_count=len(mouse_units),
                     units=mouse_units,
                 )
-            if any(periods_out[p]["mouse_count"] > 0 for p in MOVEMENT_PERIODS):
+            if any(periods_out[p]["mouse_count"] > 0 for p in active_periods):
                 groups.append(dict(
                     fp_color=color,
                     virus=virus,
@@ -529,6 +538,8 @@ def _build_fp_movement_groups(
                     title=f"{color.upper()} ({virus}) | {region} | {treatment} {dose} mg/kg | {mtype}",
                     rel_time_s=rel_grid,
                     periods=periods_out,
+                    periods_order=list(active_periods),
+                    post_mode=mov_group_params.post_mode,
                     signal_metric=params.signal_metric,
                 ))
     return groups
@@ -627,6 +638,7 @@ def analyze_fp_datasets(
     movement_group_parameters: MovementGroupParameters | None = None,
     log: Callable[[str], None] = lambda _: None,
     cancel: Callable[[], bool] = lambda: False,
+    cache=None,
 ) -> dict:
     cancel = cancel or (lambda: False)
     params = parameters or FPAnalysisParameters()
@@ -654,10 +666,37 @@ def analyze_fp_datasets(
         for row in file_rows:
             check_source(row)
         log(f"Loading Fiber Photometry data: {path}")
-        dataset = load_dataset(path)
+        if load_dataset is not _DEFAULT_LOAD_DATASET:
+            dataset = load_dataset(path)
+            session_by_row = {
+                (row.get("raw_cell_id"), row["session_id"]): get_session(dataset, row["raw_cell_id"], row["session_id"])
+                for row in file_rows
+            }
+            del dataset
+        else:
+            session_by_row = {}
+            missing_rows = []
+            for row in file_rows:
+                row_key = (row.get("raw_cell_id"), row["session_id"])
+                if cache is not None:
+                    cached = cache.get(cache.sessions, ("slice", "fp", session_revision_key(row)))
+                    if cached is not None:
+                        session_by_row[row_key] = cached
+                        continue
+                missing_rows.append(row)
+            if missing_rows:
+                keys = [(r.get("raw_cell_id"), r["session_id"]) for r in missing_rows]
+                dataset = load_sessions_slice(path, keys, sections="fp")
+                for row in missing_rows:
+                    row_key = (row.get("raw_cell_id"), row["session_id"])
+                    sess = get_session(dataset, row["raw_cell_id"], row["session_id"])
+                    session_by_row[row_key] = sess
+                    if cache is not None:
+                        cache.put(cache.sessions, ("slice", "fp", session_revision_key(row)), sess)
+                del dataset
         for row in file_rows:
             check_cancel(cancel)
-            session = get_session(dataset, row["raw_cell_id"], row["session_id"])
+            session = session_by_row[(row.get("raw_cell_id"), row["session_id"])]
             try:
                 recs = _session_fp_record(session, row, params, cancel)
                 records.extend(recs)
@@ -673,7 +712,7 @@ def analyze_fp_datasets(
             except ValueError as err:
                 log(f"FP skipped ({row['session_id']}): {err}")
                 skipped.append(dict(metadata=dict(row), signal="fp", reason=str(err)))
-        del dataset
+        session_by_row.clear()
 
     if not records:
         raise ValueError("No valid Fiber Photometry sessions could be analyzed with the current settings.")

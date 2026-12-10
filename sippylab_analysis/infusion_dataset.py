@@ -648,6 +648,113 @@ def load_dataset(path):
     return dataset
 
 
+def _read_selected_wavesurfer_fields(ws_group, fields):
+    out = {}
+    for key in fields:
+        if key in ws_group:
+            out[key] = _read_node(ws_group[key])
+    return out
+
+
+def _read_session_slice(session_group, sections):
+    if sections == "all":
+        return _read_node(session_group)
+    session = {}
+    for key in ("metadata", "infusions", "qc_exclusions"):
+        if key in session_group:
+            session[key] = _read_node(session_group[key])
+    if "wavesurfer" in session_group:
+        ws_meta_fields = ("sampling_rate_hz", "acquisition_timestamp")
+        if sections in {"infusion", "movement", "trace_preview"} and "analysis_data" not in session_group:
+            ws_fields = ws_meta_fields + ("vm_mV", "lfp_uV")
+        else:
+            ws_fields = ws_meta_fields
+        session["wavesurfer"] = _read_selected_wavesurfer_fields(session_group["wavesurfer"], ws_fields)
+    if sections == "intrinsic":
+        if "ramps" in session_group:
+            session["ramps"] = _read_node(session_group["ramps"])
+        return session
+    if "analysis_data" in session_group:
+        ad_group = session_group["analysis_data"]
+        ad = {}
+        if sections in {"infusion", "movement", "trace_preview"} and "wavesurfer" in ad_group:
+            ad["wavesurfer"] = _read_selected_wavesurfer_fields(ad_group["wavesurfer"], ("vm_mV", "lfp_uV"))
+        if sections in {"movement", "movement_qc", "pupil", "trace_preview", "fp"} and "video_metrics" in ad_group:
+            ad["video_metrics"] = _read_node(ad_group["video_metrics"])
+        if "baseline_statistics" in ad_group:
+            ad["baseline_statistics"] = _read_node(ad_group["baseline_statistics"])
+        if sections == "fp" and "fiber_photometry" in ad_group:
+            ad["fiber_photometry"] = _read_node(ad_group["fiber_photometry"])
+        session["analysis_data"] = ad
+    elif sections in {"movement", "movement_qc", "pupil", "trace_preview", "fp"} and "video" in session_group:
+        session["video"] = _read_node(session_group["video"])
+    if sections == "fp":
+        if "fiber_photometry" in session_group:
+            session["fiber_photometry"] = _read_node(session_group["fiber_photometry"])
+        if "video" in session_group and "video" not in session:
+            vid_group = session_group["video"]
+            avail = bool(_read_node(vid_group["available"])) if "available" in vid_group else True
+            if avail and "cam0" in vid_group:
+                session["video"] = {"available": True, "cam0": {}}
+                if "analysis_data" not in session_group:
+                    session["video"] = _read_node(vid_group)
+    return session
+
+
+def load_sessions_slice(path, session_keys, sections="infusion"):
+    """Load only requested sessions and required HDF5 groups for a given analysis category."""
+    valid_sections = {"infusion", "movement", "movement_qc", "pupil", "intrinsic", "fp", "trace_preview", "all"}
+    if sections not in valid_sections:
+        raise ValueError(f"Unknown slice section: {sections!r}")
+    path = Path(path)
+    with h5py.File(path, "r") as handle:
+        version = handle.attrs.get("schema_version")
+        if version not in SUPPORTED_SCHEMAS:
+            raise ValueError("Select a new infusion HDF5, not an older intermediate file")
+        metadata = _read_node(handle["metadata"])
+        if metadata["schema_version"] != version:
+            raise ValueError("File schema and dataset metadata disagree")
+        dataset = {"metadata": metadata, "cells": {}, "lfp_sessions": {}, "fp_sessions": {}}
+        pending = list(session_keys)
+        loaded = set()
+        while pending:
+            raw_cell_id, session_id = pending.pop(0)
+            key = (None if raw_cell_id is None else str(raw_cell_id), str(session_id))
+            if key in loaded:
+                continue
+            loaded.add(key)
+            cell_id, sid = key
+            if cell_id is None:
+                if "fp_sessions" in handle and sid in handle["fp_sessions"]:
+                    sess = _read_session_slice(handle["fp_sessions"][sid], sections)
+                    dataset["fp_sessions"][sid] = sess
+                elif "lfp_sessions" in handle and sid in handle["lfp_sessions"]:
+                    sess = _read_session_slice(handle["lfp_sessions"][sid], sections)
+                    dataset["lfp_sessions"][sid] = sess
+                else:
+                    raise KeyError(f"Missing unpatched session {sid} in {path}")
+            else:
+                if "cells" not in handle or cell_id not in handle["cells"]:
+                    raise KeyError(f"Missing cell {cell_id} in {path}")
+                cell_group = handle["cells"][cell_id]
+                if cell_id not in dataset["cells"]:
+                    dataset["cells"][cell_id] = {
+                        "metadata": _read_node(cell_group["metadata"]),
+                        "sessions": {},
+                    }
+                sessions_group = cell_group["sessions"]
+                if sid not in sessions_group:
+                    raise KeyError(f"Missing session {sid} for cell {cell_id} in {path}")
+                sess = _read_session_slice(sessions_group[sid], sections)
+                dataset["cells"][cell_id]["sessions"][sid] = sess
+                link = sess.get("metadata", {}).get("baseline_reference", {})
+                if link.get("role") == "followup" and link.get("session_id"):
+                    ref_key = (cell_id, str(link["session_id"]))
+                    if ref_key not in loaded:
+                        pending.append(ref_key)
+    return dataset
+
+
 def dataset_with_edited_session(dataset, cell_id, session_id, session, source_path):
     """Fork a whole mouse for versioned saving, without touching active work.
 

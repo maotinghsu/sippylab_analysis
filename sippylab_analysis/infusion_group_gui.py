@@ -14,15 +14,17 @@ from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QFo
 from .video_gui import Task
 from .infusion_group import (GroupParameters, read_catalog, discover_datasets, analyze_datasets,
                              validate_selection, category_selection_rows, RevisionSelectionError)
+from .infusion_group_cache import SessionAnalysisCache
 from .infusion_group_plots import (figure_choices, make_figure, save_group_results, HeatmapDisplay,
     movement_review_figure, movement_detail_figure, choice_level, recording_interval_rows,
-    annotate_choice_hierarchy)
+    annotate_choice_hierarchy, DEFAULT_COMPARE_STAT_BINS, DEFAULT_TIME_RANGES)
 from .infusion_group_traces import load_lfp_preview, load_ap_preview, load_ramp_preview, check_source
 from .infusion_group_settings import GroupSettings
 from .infusion_group_intrinsic_gui import SavedCellTestPreview
 from .infusion_group_resistance_gui import ResistancePanel
 from .infusion_group_ap import APRemovalParameters, parameters_for_row, recording_key
-from .infusion_group_movement import (MOVEMENT_TYPES, MovementParameters, load_movement_review,
+from .infusion_group_movement import (MOVEMENT_TYPES, MOVEMENT_POST_MODES, MOVEMENT_POST_MODE_LABELS,
+    MovementParameters, load_movement_review,
     MovementGroupParameters, build_movement_groups, attach_followup_movement_groups,
     load_movement_detail, rebaseline_movement_records, reperiod_movement_records,
     review_signature, movement_period_labels)
@@ -353,10 +355,12 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         self._applied_parameters, restored_display = self.settings.load()
         self._restoring = False
         self.ramp_data = None
-        self.display_settings = dict(heatmaps={s: asdict(HeatmapDisplay.for_signal(s)) for s in ("vm", "lfp")})
         self._display_valid = True
         self._return_tab = None
         self._movement_data = None
+        self._analysis_cache = SessionAnalysisCache()
+        self.tab_time_controls = {}
+        self.compare_stat_bin_spins = {}
         self._movement_group_parameters = self.settings.load_movement_group()
         self._movement_group_dirty = False
         self.tracking_preview = None
@@ -374,6 +378,13 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
             button.clicked.connect(action)
             buttons.addWidget(button)
             self.edit_controls.append(button)
+        self.display_settings = dict(
+            heatmaps={s: asdict(HeatmapDisplay.for_signal(s)) for s in ("vm", "lfp")},
+            figure_layouts=self.settings.load_figure_layouts(),
+            interval_mode=restored_display.get("interval_mode", "absolute"),
+            time_ranges={k: dict(v) for k, v in restored_display.get("time_ranges", DEFAULT_TIME_RANGES).items()},
+            compare_stat_bins=dict(restored_display.get("compare_stat_bins", DEFAULT_COMPARE_STAT_BINS)),
+        )
         self.table = QTableWidget(0, 18)
         self.table.setHorizontalHeaderLabels(["Vm", "LFP", "Ramp", "Movement", "Mouse", "Date", "Cell", "Type", "Treatment / dose", "Vm / LFP region", "PRE ramp", "POST ramp", "Recording trial", "Version conflict", "Source file", "Group exclusion", "FP", "FP virus / region"])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
@@ -428,8 +439,8 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                 self.movement_results_note = QLabel(
                     "Select Movement for the recordings in Datasets, review whisker and face events "
                     "for each recording, then click Analyze selected recordings to build the groups. "
-                    "PRE uses the full pre-infusion recording; Early (default 0–1.5 min) and Late "
-                    "(default 1.5 min–end of session) after final infusion offset can be edited below.")
+                    "PRE uses the full pre-infusion recording; choose either Entire POST or separate "
+                    "Early (default 0–1.5 min) and Late (default 1.5 min–end of session) after final infusion offset.")
                 self.movement_results_note.setWordWrap(True)
                 layout.addWidget(self.movement_results_note)
                 movement_run = QPushButton("Analyze selected recordings to build movement groups")
@@ -444,24 +455,48 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                 self.movement_min_events.valueChanged.connect(self.movement_group_criteria_changed)
                 controls.addWidget(self.movement_min_events)
                 saved_movement = self.settings.load_movement()
-                controls.addWidget(QLabel("Vm/LFP baseline start (s)"))
+                epoch_controls = QHBoxLayout()
+                layout.addLayout(epoch_controls)
+                epoch_controls.addWidget(QLabel("Event pre onset (s)"))
+                self.movement_epoch_pre = QDoubleSpinBox()
+                self.movement_epoch_pre.setDecimals(3)
+                self.movement_epoch_pre.setRange(0.01, 60.0)
+                self.movement_epoch_pre.setSingleStep(0.1)
+                self.movement_epoch_pre.setValue(saved_movement["epoch_pre_s"])
+                self.movement_epoch_pre.valueChanged.connect(self.movement_group_baseline_changed)
+                epoch_controls.addWidget(self.movement_epoch_pre)
+                epoch_controls.addWidget(QLabel("post onset (s)"))
+                self.movement_epoch_post = QDoubleSpinBox()
+                self.movement_epoch_post.setDecimals(3)
+                self.movement_epoch_post.setRange(0.01, 60.0)
+                self.movement_epoch_post.setSingleStep(0.1)
+                self.movement_epoch_post.setValue(saved_movement["epoch_post_s"])
+                self.movement_epoch_post.valueChanged.connect(self.movement_group_baseline_changed)
+                epoch_controls.addWidget(self.movement_epoch_post)
+                epoch_controls.addWidget(QLabel("Vm/LFP baseline start (s)"))
                 self.movement_baseline_start = QDoubleSpinBox()
                 self.movement_baseline_start.setDecimals(3)
                 self.movement_baseline_start.setRange(-60.0, 0.0)
                 self.movement_baseline_start.setSingleStep(0.05)
                 self.movement_baseline_start.setValue(saved_movement["epoch_baseline_start_s"])
                 self.movement_baseline_start.valueChanged.connect(self.movement_group_baseline_changed)
-                controls.addWidget(self.movement_baseline_start)
-                controls.addWidget(QLabel("end (s)"))
+                epoch_controls.addWidget(self.movement_baseline_start)
+                epoch_controls.addWidget(QLabel("end (s)"))
                 self.movement_baseline_end = QDoubleSpinBox()
                 self.movement_baseline_end.setDecimals(3)
                 self.movement_baseline_end.setRange(-60.0, 0.0)
                 self.movement_baseline_end.setSingleStep(0.05)
                 self.movement_baseline_end.setValue(saved_movement["epoch_baseline_end_s"])
                 self.movement_baseline_end.valueChanged.connect(self.movement_group_baseline_changed)
-                controls.addWidget(self.movement_baseline_end)
+                epoch_controls.addWidget(self.movement_baseline_end)
                 period_controls = QHBoxLayout()
                 layout.addLayout(period_controls)
+                period_controls.addWidget(QLabel("Post-infusion period"))
+                self.movement_post_mode = QComboBox()
+                for mode in MOVEMENT_POST_MODES:
+                    self.movement_post_mode.addItem(MOVEMENT_POST_MODE_LABELS[mode], mode)
+                self.movement_post_mode.currentIndexChanged.connect(self.movement_post_mode_changed)
+                period_controls.addWidget(self.movement_post_mode)
                 period_controls.addWidget(QLabel("Early (min after infusion)"))
                 self.movement_early_start = QDoubleSpinBox()
                 self.movement_early_start.setDecimals(2)
@@ -498,10 +533,13 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                 period_controls.addWidget(apply)
                 self._restore_movement_group_controls(self._movement_group_parameters)
                 self.edit_controls.extend([
-                    self.movement_min_events, self.movement_baseline_start, self.movement_baseline_end,
+                    self.movement_min_events, self.movement_epoch_pre, self.movement_epoch_post,
+                    self.movement_baseline_start, self.movement_baseline_end,
+                    self.movement_post_mode,
                     self.movement_early_start, self.movement_early_end, self.movement_late_start,
                     self.movement_late_to_end, self.movement_late_end, apply,
                 ])
+                self.add_time_range_controls(layout, "movement_results")
             if key == "vm":
                 self.add_period_controls(layout, key)
                 controls = QHBoxLayout()
@@ -520,7 +558,7 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                 self.moving_method_label.setWordWrap(True)
                 layout.addWidget(self.moving_method_label)
                 note = QLabel("The shared PRE period supplies the baseline for moving mean voltage; "
-                              "POST does not change these moving curves. Power uses recorded Vm/LFP in Power / heatmaps. "
+                              "POST does not change these moving curves. Power uses Vm (recorded or AP-removed, selectable in Power / heatmaps) and unfiltered LFP in Power / heatmaps. "
                               "Centered windows do not cross QC exclusions.")
                 note.setWordWrap(True)
                 layout.addWidget(note)
@@ -535,6 +573,7 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                 filter_controls.addWidget(QLabel("High cutoff (Hz)"))
                 self.add_analysis_spin(filter_controls, "lfp_high_hz", .02, 10000, shared=True)
                 self.edit_controls.append(self.filter_enabled)
+                self.add_time_range_controls(layout, "vm")
             if key == "variability":
                 controls = QHBoxLayout()
                 layout.addLayout(controls)
@@ -567,6 +606,19 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                     controls.addWidget(QLabel(label + " (Hz)"))
                     for suffix in ("low_hz", "high_hz"):
                         self.add_analysis_spin(controls, prefix+"_"+suffix, .01, 10000)
+                vm_power_row = QHBoxLayout()
+                layout.addLayout(vm_power_row)
+                self.vm_power_remove_ap = QCheckBox("Use AP-removed Vm traces for Vm power / heatmaps (per-recording AP removal)")
+                self.vm_power_remove_ap.setChecked(GroupParameters().vm_power_remove_ap)
+                self.vm_power_remove_ap.setToolTip(
+                    "When checked, Vm spectra, band power time courses, PRE/POST power, and heatmaps "
+                    "use AP-removed subthreshold Vm traces (configured in QC > AP removal). "
+                    "Unchecked keeps recorded Vm with action potentials retained. LFP is unaffected."
+                )
+                self.vm_power_remove_ap.toggled.connect(self.vm_power_remove_ap_changed)
+                vm_power_row.addWidget(self.vm_power_remove_ap)
+                vm_power_row.addStretch(1)
+                self.edit_controls.append(self.vm_power_remove_ap)
                 button = QPushButton("Apply / recalculate spectra and power")
                 button.clicked.connect(lambda: self.recalculate("power"))
                 layout.addWidget(button)
@@ -645,6 +697,7 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                 note = QLabel(note_text)
                 note.setWordWrap(True)
                 layout.addWidget(note)
+                self.add_time_range_controls(layout, key)
             if key in self.split_tabs:
                 sections = QTabWidget()
                 layout.addWidget(sections, 1)
@@ -696,6 +749,7 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                     self.edit_controls.extend([self.moving_compare_first, self.moving_compare_second, pair])
                     self.moving_compare_first.currentIndexChanged.connect(self.populate_moving_second)
                     self.moving_compare_second.currentIndexChanged.connect(self.preview_moving_compare)
+                    self.add_compare_stat_bin_control(section, "moving", "Compare stats bin (s)", suffix=" s", minimum=0.01, maximum=3600.0, step=1.0, decimals=2)
                     view = QVBoxLayout()
                     section.addLayout(view, 1)
                     self.preview_layouts["vm_compare"] = view
@@ -719,6 +773,7 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                     self.edit_controls.extend([self.interval_compare_first, self.interval_compare_second, pair])
                     self.interval_compare_first.currentIndexChanged.connect(self.populate_interval_second)
                     self.interval_compare_second.currentIndexChanged.connect(self.preview_interval_compare)
+                    self.add_compare_stat_bin_control(section, "bins", "Compare stats bin (s)", suffix=" s", minimum=0.01, maximum=3600.0, step=1.0, decimals=2)
                     view = QVBoxLayout()
                     section.addLayout(view, 1)
                     self.preview_layouts["intervals_compare"] = view
@@ -773,6 +828,13 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                     self.edit_controls.extend([first_combo, second_combo, pair])
                     first_combo.currentIndexChanged.connect(lambda _=0, ck=compare_key: self.populate_compare_second(ck))
                     second_combo.currentIndexChanged.connect(lambda _=0, ck=compare_key: self.preview_compare(ck))
+                    if compare_key == "movement_results_compare":
+                        self.add_compare_stat_bin_control(section, "movement_trace", "Compare stats bin (s)", suffix=" s", minimum=0.001, maximum=60.0, step=0.01, decimals=3)
+                    elif compare_key == "movement_rates_compare":
+                        self.add_compare_stat_bin_control(section, "movement_bins", "Compare stats bin (s)", suffix=" s", minimum=0.01, maximum=3600.0, step=1.0, decimals=2)
+                    elif compare_key == "power_compare":
+                        self.add_compare_stat_bin_control(section, "power_series", "Power time-course stats bin (s)", suffix=" s", minimum=0.01, maximum=3600.0, step=1.0, decimals=2)
+                        self.add_compare_stat_bin_control(section, "psd", "PSD stats bin (Hz)", suffix=" Hz", minimum=0.01, maximum=1000.0, step=0.5, decimals=2)
                     view = QVBoxLayout()
                     section.addLayout(view, 1)
                     self.preview_layouts[compare_key] = view
@@ -1031,7 +1093,8 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
             self.show_figure("movement_results", movement_detail_figure(detail, title), "individual")
             self.status.setText("Individual movement event loaded from the saved recording.")
         self._preview_requested.add("movement_results_individual")
-        self.task(lambda log, cancel: load_movement_detail(row, parameters, group_parameters, when, cancel), ready)
+        cache = self._analysis_cache
+        self.task(lambda log, cancel: load_movement_detail(row, parameters, group_parameters, when, cancel, cache=cache), ready)
 
     def movement_group_baseline_changed(self, *_):
         if self._movement_restoring:
@@ -1039,6 +1102,8 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         if hasattr(self, "movement_spins"):
             self._movement_restoring = True
             try:
+                self.movement_spins["epoch_pre_s"].setValue(self.movement_epoch_pre.value())
+                self.movement_spins["epoch_post_s"].setValue(self.movement_epoch_post.value())
                 self.movement_spins["epoch_baseline_start_s"].setValue(self.movement_baseline_start.value())
                 self.movement_spins["epoch_baseline_end_s"].setValue(self.movement_baseline_end.value())
             finally:
@@ -1058,33 +1123,50 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
             early_end_min=self.movement_early_end.value(),
             late_start_min=self.movement_late_start.value(),
             late_end_min=None if self.movement_late_to_end.isChecked() else self.movement_late_end.value(),
+            post_mode=self.movement_post_mode.currentData() or "early_late",
         )
+
+    def _update_movement_period_controls_state(self):
+        if not hasattr(self, "movement_post_mode"):
+            return
+        split = self.movement_post_mode.currentData() != "post"
+        for widget in (self.movement_early_start, self.movement_early_end,
+                       self.movement_late_start, self.movement_late_to_end):
+            widget.setEnabled(split)
+        self.movement_late_end.setEnabled(split and not self.movement_late_to_end.isChecked())
 
     def _restore_movement_group_controls(self, parameters):
         mgp = MovementGroupParameters.from_value(parameters)
         widgets = (
-            self.movement_min_events, self.movement_early_start, self.movement_early_end,
+            self.movement_min_events, self.movement_post_mode,
+            self.movement_early_start, self.movement_early_end,
             self.movement_late_start, self.movement_late_to_end, self.movement_late_end,
         )
         for widget in widgets:
             widget.blockSignals(True)
         try:
             self.movement_min_events.setValue(int(mgp.min_events_per_unit_period))
+            idx = self.movement_post_mode.findData(mgp.post_mode)
+            self.movement_post_mode.setCurrentIndex(idx if idx >= 0 else 0)
             self.movement_early_start.setValue(float(mgp.early_start_min))
             self.movement_early_end.setValue(float(mgp.early_end_min))
             self.movement_late_start.setValue(float(mgp.late_start_min))
             to_end = mgp.late_end_min is None
             self.movement_late_to_end.setChecked(to_end)
-            self.movement_late_end.setEnabled(not to_end)
             self.movement_late_end.setValue(
                 max(3.0, float(mgp.late_start_min) + 1.5) if to_end else float(mgp.late_end_min)
             )
         finally:
             for widget in widgets:
                 widget.blockSignals(False)
+        self._update_movement_period_controls_state()
+
+    def movement_post_mode_changed(self, *_):
+        self._update_movement_period_controls_state()
+        self.movement_group_criteria_changed()
 
     def movement_late_to_end_changed(self, checked):
-        self.movement_late_end.setEnabled(not checked)
+        self._update_movement_period_controls_state()
         self.movement_group_criteria_changed()
 
     def movement_group_criteria_changed(self, *_):
@@ -1094,7 +1176,7 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         if result is not None:
             for key in ("movement_results", "movement_results_individual", "movement_results_compare"):
                 self.clear_preview(key)
-        self.movement_results_note.setText("Minimum, Early/Late periods, or Vm/LFP baseline changed. Apply to refresh movement groups and exports.")
+        self.movement_results_note.setText("Minimum, event pre/post window, POST period mode/bounds, or Vm/LFP baseline changed. Apply to refresh movement groups and exports.")
 
     def apply_movement_group_minimum(self):
         result = self.results.get("movement")
@@ -1114,6 +1196,40 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
             self.movement_results_note.setText("Movement group settings saved. Analyze selected recordings to build movement groups.")
             return
         prev_mp = result.get("movement_parameters") or {}
+        target_epoch = (float(mp.epoch_pre_s), float(mp.epoch_post_s))
+        prev_epoch = (
+            (float(prev_mp["epoch_pre_s"]), float(prev_mp["epoch_post_s"]))
+            if "epoch_pre_s" in prev_mp and "epoch_post_s" in prev_mp
+            else None
+        )
+        needs_reextract = (
+            (prev_epoch is not None
+             and (abs(prev_epoch[0] - target_epoch[0]) > 1e-6 or abs(prev_epoch[1] - target_epoch[1]) > 1e-6))
+            or any(
+                r.get("movement") and len(r["movement"].get("trace_time_s", ()))
+                and (
+                    abs(-float(r["movement"]["trace_time_s"][0]) - target_epoch[0]) > 1e-6
+                    or abs(float(r["movement"]["trace_time_s"][-1]) - target_epoch[1]) > 1e-6
+                )
+                for r in result["records"]
+            )
+        )
+        if needs_reextract:
+            has_selected_rows = (
+                self.table.rowCount() == len(self.rows)
+                and any(self.table.item(idx, 3) is not None and self.table.item(idx, 3).checkState() == Qt.Checked
+                        for idx in range(len(self.rows)))
+            )
+            if has_selected_rows:
+                self.analyze(category="movement")
+                return
+            self._movement_group_dirty = True
+            self.category_changed()
+            msg = (f"Event window changed (-{mp.epoch_pre_s:g} to +{mp.epoch_post_s:g} s). "
+                   "Select recordings and click Analyze selected recordings to rebuild movement epochs.")
+            self.movement_results_note.setText(msg)
+            self.status.setText(msg)
+            return
         target_baseline = (float(mp.epoch_baseline_start_s), float(mp.epoch_baseline_end_s))
         prev_baseline = (
             (float(prev_mp["epoch_baseline_start_s"]), float(prev_mp["epoch_baseline_end_s"]))
@@ -1132,8 +1248,9 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                 return
         def _period_tuple(mgp_obj):
             obj = MovementGroupParameters.from_value(mgp_obj)
-            return (float(obj.early_start_min), float(obj.early_end_min), float(obj.late_start_min),
+            return (obj.post_mode, float(obj.early_start_min), float(obj.early_end_min), float(obj.late_start_min),
                     None if obj.late_end_min is None else float(obj.late_end_min))
+        expected_periods = {"pre", "post"} if parameters.post_mode == "post" else {"pre", "early", "late"}
         target_periods = _period_tuple(parameters)
         prev_mgp = result.get("movement_group_parameters")
         prev_periods = _period_tuple(prev_mgp) if prev_mgp is not None else None
@@ -1141,8 +1258,13 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
             (prev_periods is not None and prev_periods != target_periods)
             or any(
                 r.get("movement") and not r.get("linked_followup")
-                and "period_parameters" in r["movement"]
-                and _period_tuple(r["movement"]["period_parameters"]) != target_periods
+                and (
+                    ("period_parameters" in r["movement"] and _period_tuple(r["movement"]["period_parameters"]) != target_periods)
+                    or any(
+                        info.get("review") == "approved" and not expected_periods.issubset(info.get("periods", {}))
+                        for info in r["movement"].get("types", {}).values()
+                    )
+                )
                 for r in result["records"]
             )
         )
@@ -1163,9 +1285,11 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         self.populate_movement_results()
         self.save_button.setEnabled(self.worker is None and self._display_valid)
         labels = movement_period_labels(parameters)
+        period_desc = (f"{labels['pre']}, {labels['post']}" if parameters.post_mode == "post"
+                       else f"{labels['early']}, {labels['late']}")
         self.status.setText(
             f"Movement groups recalculated (min {parameters.min_events_per_unit_period} events; "
-            f"{labels['early']}, {labels['late']}; "
+            f"{period_desc}; event window -{mp.epoch_pre_s:g} to +{mp.epoch_post_s:g} s; "
             f"Vm/LFP baseline {mp.epoch_baseline_start_s:g} to {mp.epoch_baseline_end_s:g} s)."
         )
 
@@ -1301,18 +1425,28 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         if self._movement_restoring:
             return
         sender = self.sender()
-        baseline_only = sender in {
+        epoch_only = sender in {
+            self.movement_spins.get("epoch_pre_s"),
+            self.movement_spins.get("epoch_post_s"),
             self.movement_spins.get("epoch_baseline_start_s"),
             self.movement_spins.get("epoch_baseline_end_s"),
         }
-        if baseline_only and hasattr(self, "movement_baseline_start"):
+        extent_changed = sender in {
+            self.movement_spins.get("epoch_pre_s"),
+            self.movement_spins.get("epoch_post_s"),
+        }
+        if epoch_only and hasattr(self, "movement_baseline_start"):
             self._movement_restoring = True
             try:
+                self.movement_epoch_pre.setValue(self.movement_spins["epoch_pre_s"].value())
+                self.movement_epoch_post.setValue(self.movement_spins["epoch_post_s"].value())
                 self.movement_baseline_start.setValue(self.movement_spins["epoch_baseline_start_s"].value())
                 self.movement_baseline_end.setValue(self.movement_spins["epoch_baseline_end_s"].value())
             finally:
                 self._movement_restoring = False
-        if not baseline_only:
+        if extent_changed:
+            self.clear_preview("movement_detail")
+        elif not epoch_only:
             self._movement_data = None
             self.clear_preview("movement_qc")
             self.clear_preview("movement_detail")
@@ -1322,14 +1456,14 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
             parameters = self.movement_parameters()
             parameters.validate()
             self.settings.save_movement(parameters)
-            if baseline_only:
+            if epoch_only:
                 self.movement_group_criteria_changed()
             else:
                 self.movement_record_changed()
                 self.invalidate(categories={"movement"})
         except ValueError as error:
             self.movement_note.setText(str(error))
-            if baseline_only:
+            if epoch_only:
                 self.movement_group_criteria_changed()
             else:
                 self.invalidate(categories={"movement"})
@@ -1390,7 +1524,8 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
             self.movement_type_changed()
             self.status.setText("Detected movement events. Inspect markers and each individual event before approval.")
         self._preview_requested.add("movement_qc")
-        self.task(lambda log, cancel: load_movement_review(row, parameters, cancel), ready)
+        cache = self._analysis_cache
+        self.task(lambda log, cancel: load_movement_review(row, parameters, cancel, cache=cache), ready)
 
     def movement_type_changed(self, *_):
         data = self._movement_data
@@ -1503,7 +1638,8 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
             self.show_figure("movement_detail", movement_detail_figure(detail, title))
             self.status.setText("Individual movement preview loaded on the saved WaveSurfer clock.")
         self._preview_requested.add("movement_detail")
-        self.task(lambda log, cancel: load_movement_detail(row, parameters, group_parameters, when, cancel), ready)
+        cache = self._analysis_cache
+        self.task(lambda log, cancel: load_movement_detail(row, parameters, group_parameters, when, cancel, cache=cache), ready)
 
     def restore_controls(self, parameters, display):
         self._restoring = True
@@ -1518,6 +1654,7 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
             self.filter_enabled.setChecked(parameters["lfp_filter_enabled"])
             if hasattr(self, "trace_filter_enabled"):
                 self.trace_filter_enabled.setChecked(parameters["lfp_filter_enabled"])
+            self.vm_power_remove_ap.setChecked(bool(parameters.get("vm_power_remove_ap", False)))
             self.ramp_minimum.setValue(parameters["ramp_min_accepted_sweeps"])
             self.interval_mode.setCurrentIndex(self.interval_mode.findData(display.get("interval_mode", "absolute")))
             common = display["heatmaps"]["vm"]
@@ -1530,10 +1667,22 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                 colors["low"].setValue(config["color_min"])
                 colors["high"].setValue(config["color_max"])
                 colors["bin"].setValue(config["frequency_bin_hz"])
+            for key, controls in self.tab_time_controls.items():
+                tr = display.get("time_ranges", {}).get(key, DEFAULT_TIME_RANGES[key])
+                controls["full"].setChecked(bool(tr.get("full", True)))
+                controls["start"].setValue(float(tr.get("start_s", DEFAULT_TIME_RANGES[key]["start_s"])))
+                controls["end"].setValue(float(tr.get("end_s", DEFAULT_TIME_RANGES[key]["end_s"])))
+            for key, spin in self.compare_stat_bin_spins.items():
+                spin.setValue(float(display.get("compare_stat_bins", {}).get(key, DEFAULT_COMPARE_STAT_BINS[key])))
         finally:
             for control in self.edit_controls:
                 control.blockSignals(False)
         self.update_heatmap_display()
+        if hasattr(self, "fp_controller"):
+            self.fp_controller.restore_display(display)
+        if hasattr(self, "pupil_comparison"):
+            self.pupil_comparison.restore_display(display)
+        self._update_tab_time_controls_state()
         self.update_method_label()
         self._restoring = False
 
@@ -1661,7 +1810,8 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
             self.status.setText("AP preview uses the same settings and native samples as downstream analysis.")
         self.status.setText("Loading native Vm and applying this recording's AP settings…")
         self._preview_requested.add("ap_traces")
-        self.task(lambda log, cancel: load_ap_preview(row, bounds=bounds, cancel=cancel), ready)
+        cache = self._analysis_cache
+        self.task(lambda log, cancel: load_ap_preview(row, bounds=bounds, cancel=cancel, cache=cache), ready)
 
     def reset_defaults(self):
         self.settings.reset()
@@ -1680,6 +1830,8 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         for key, value in asdict(MovementParameters()).items():
             self.movement_spins[key].setValue(value)
         if hasattr(self, "movement_baseline_start"):
+            self.movement_epoch_pre.setValue(MovementParameters().epoch_pre_s)
+            self.movement_epoch_post.setValue(MovementParameters().epoch_post_s)
             self.movement_baseline_start.setValue(MovementParameters().epoch_baseline_start_s)
             self.movement_baseline_end.setValue(MovementParameters().epoch_baseline_end_s)
         self._movement_restoring = False
@@ -1709,6 +1861,7 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         if hasattr(self, "fp_controller"):
             self.fp_controller.restore(FPAnalysisParameters())
         self.movement_record_changed()
+        self._analysis_cache.clear()
         self.invalidate()
 
     def remember_settings(self):
@@ -1774,6 +1927,10 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         self.clear_preview("traces")
         self.invalidate(categories={"infusion", "movement"})
 
+    def vm_power_remove_ap_changed(self, checked=False):
+        self.update_method_label()
+        self.invalidate(categories={"infusion"})
+
     def recalculate(self, tab):
         self._return_tab = tab
         self.analyze(category=self.page_categories[tab])
@@ -1787,6 +1944,122 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
             self.preview("intervals", "individual")
             self.preview_interval_compare()
         self.remember_settings()
+
+    def add_time_range_controls(self, layout, key, label="Time period (preview/stats)"):
+        defaults = DEFAULT_TIME_RANGES[key]
+        row = QHBoxLayout()
+        layout.addLayout(row)
+        full = QCheckBox("Full range")
+        full.setChecked(defaults["full"])
+        start, end = QDoubleSpinBox(), QDoubleSpinBox()
+        for spin, val in ((start, defaults["start_s"]), (end, defaults["end_s"])):
+            spin.setRange(-86400.0, 86400.0)
+            spin.setDecimals(3)
+            spin.setValue(val)
+        row.addWidget(QLabel(label))
+        row.addWidget(full)
+        row.addWidget(QLabel("Start (s)"))
+        row.addWidget(start)
+        row.addWidget(QLabel("End (s)"))
+        row.addWidget(end)
+        row.addStretch(1)
+        self.tab_time_controls[key] = dict(full=full, start=start, end=end)
+        self.edit_controls.extend([full, start, end])
+        full.toggled.connect(lambda *_, k=key: self.tab_time_range_changed(k))
+        start.valueChanged.connect(lambda *_, k=key: self.tab_time_range_changed(k))
+        end.valueChanged.connect(lambda *_, k=key: self.tab_time_range_changed(k))
+        self._update_tab_time_controls_state()
+
+    def add_compare_stat_bin_control(self, layout, key, label, suffix=" s", minimum=0.001, maximum=3600.0, step=0.05, decimals=3):
+        row = QHBoxLayout()
+        layout.addLayout(row)
+        spin = QDoubleSpinBox()
+        spin.setRange(minimum, maximum)
+        spin.setDecimals(decimals)
+        spin.setSingleStep(step)
+        spin.setSuffix(suffix)
+        spin.setValue(float(DEFAULT_COMPARE_STAT_BINS[key]))
+        row.addWidget(QLabel(label))
+        row.addWidget(spin)
+        row.addStretch(1)
+        self.compare_stat_bin_spins[key] = spin
+        self.edit_controls.append(spin)
+        spin.valueChanged.connect(lambda *_, k=key: self.compare_stat_bin_changed(k))
+
+    def _update_tab_time_controls_state(self):
+        enabled = self.worker is None
+        for controls in getattr(self, "tab_time_controls", {}).values():
+            use_bounds = enabled and not controls["full"].isChecked()
+            controls["start"].setEnabled(use_bounds)
+            controls["end"].setEnabled(use_bounds)
+        if hasattr(self, "fp_controller"):
+            self.fp_controller._update_time_controls_state()
+        if hasattr(self, "pupil_comparison"):
+            self.pupil_comparison._update_time_controls_state()
+
+    def _sync_display_settings_into_results(self):
+        snapshot = deepcopy(self.display_settings)
+        for res in self.results.values():
+            if isinstance(res, dict):
+                res["display_settings"] = deepcopy(snapshot)
+        if isinstance(self.result, dict):
+            self.result["display_settings"] = deepcopy(snapshot)
+
+    def tab_time_range_changed(self, key):
+        self._update_tab_time_controls_state()
+        if self._restoring:
+            return
+        controls = self.tab_time_controls[key]
+        full = controls["full"].isChecked()
+        start_s, end_s = controls["start"].value(), controls["end"].value()
+        if not full and end_s <= start_s:
+            self._display_valid = False
+            self.category_changed()
+            self.status.setText("Time period end must be after start")
+            return
+        self._display_valid = True
+        self.display_settings.setdefault("time_ranges", {})[key] = dict(full=full, start_s=start_s, end_s=end_s)
+        self.remember_settings()
+        self._sync_display_settings_into_results()
+        if key == "movement_results" and self.results.get("movement") is not None:
+            self.preview("movement_results")
+            self.preview_compare("movement_results_compare")
+        elif key == "movement_rates" and self.results.get("movement") is not None:
+            self.preview("movement_rates")
+            self.preview("movement_rates", "individual")
+            self.preview_compare("movement_rates_compare")
+        elif key == "intervals" and self.results.get("infusion") is not None:
+            self.preview("intervals")
+            self.preview("intervals", "individual")
+            self.preview_interval_compare()
+        elif key == "vm" and self.results.get("infusion") is not None:
+            self.preview("vm")
+            self.preview("vm", "individual")
+            self.preview_moving_compare()
+
+    def compare_stat_bin_changed(self, key):
+        if self._restoring:
+            return
+        val = self.compare_stat_bin_spins[key].value()
+        if not np.isfinite(val) or val <= 0:
+            self._display_valid = False
+            self.category_changed()
+            self.status.setText("Compare stat bin width must be positive")
+            return
+        self._display_valid = True
+        self.display_settings.setdefault("compare_stat_bins", {})[key] = val
+        self.remember_settings()
+        self._sync_display_settings_into_results()
+        if key == "moving" and self.results.get("infusion") is not None:
+            self.preview_moving_compare()
+        elif key == "bins" and self.results.get("infusion") is not None:
+            self.preview_interval_compare()
+        elif key == "movement_trace" and self.results.get("movement") is not None:
+            self.preview_compare("movement_results_compare")
+        elif key == "movement_bins" and self.results.get("movement") is not None:
+            self.preview_compare("movement_rates_compare")
+        elif key in {"power_series", "psd"} and self.results.get("infusion") is not None:
+            self.preview_compare("power_compare")
 
     def add_heatmap_controls(self, layout):
         time = QHBoxLayout()
@@ -1872,15 +2145,20 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         self._display_valid = True
         self.display_settings.update(heatmaps=settings, figure_layouts=self.settings.load_figure_layouts(),
                                      interval_mode=self.interval_mode.currentData())
+        self.display_settings.setdefault("time_ranges", {})["power"] = dict(
+            full=self.heatmap_full.isChecked(),
+            start_s=self.heatmap_start.value(),
+            end_s=self.heatmap_end.value(),
+        )
         self.remember_settings()
         if result is not None:
             result["display_settings"] = deepcopy(self.display_settings)
             for level, selectors in (("group", self.selectors), ("individual", self.individual_selectors)):
                 choice = selectors["power"].currentData()
-                if choice is not None and choice["kind"] in {"heatmap", "individual"}:
+                if choice is not None and choice["kind"] in {"heatmap", "individual", "power_series", "individual_power_series"}:
                     self.preview("power", level)
             first_power = self.power_compare_first.currentData()
-            if first_power is not None and first_power["kind"] == "heatmap":
+            if first_power is not None and first_power["kind"] in {"heatmap", "power_series"}:
                 self.preview_compare("power_compare")
             self.category_changed()
             self.status.setText("Heatmap display updated; numerical results are unchanged.")
@@ -1896,10 +2174,12 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
             f"minimum valid coverage {self.spins['min_coverage'].value():.0%}. "
             "Mean voltage subtracts each recording's shared PRE baseline. "
             "Absolute values and baselines are exported. " + filtering)
+        vm_source = ("AP-removed Vm (per-recording AP removal)"
+                     if self.vm_power_remove_ap.isChecked() else "Recorded Vm (APs retained)")
         self.method_label.setText(
             f"Power: Hann {window:g} s / step {step:g} s; {overlap}; "
             f"nominal native frequency spacing: {1/window:g} Hz. "
-            "Recorded Vm (APs retained) and unfiltered LFP; no moving average. "
+            f"{vm_source} and unfiltered LFP; no moving average. "
             f"Power time courses show one absolute {self.spins['bin_power_low_hz'].value():g}–"
             f"{self.spins['bin_power_high_hz'].value():g} Hz value per Hann window. "
             "PRE/POST power: Vm in mV²; LFP in µV². QC exclusions and nonfinite gaps remain excluded.\n"
@@ -1908,7 +2188,9 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
 
     def parameters(self):
         return GroupParameters(**{key: spin.value() for key, spin in self.spins.items()},
-            lfp_filter_enabled=self.filter_enabled.isChecked(), ramp_min_accepted_sweeps=self.ramp_minimum.value())
+            lfp_filter_enabled=self.filter_enabled.isChecked(),
+            vm_power_remove_ap=self.vm_power_remove_ap.isChecked(),
+            ramp_min_accepted_sweeps=self.ramp_minimum.value())
 
     def invalidate(self, *args, preserve_movement_qc=False, categories=None):
         if self._rendering or self._restoring:
@@ -1988,9 +2270,19 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
             self.figures.pop(key).clear()
 
     def figure_layout_changed(self):
-        self.display_settings["figure_layouts"] = self.settings.load_figure_layouts()
+        layouts = self.settings.load_figure_layouts()
+        self.display_settings["figure_layouts"] = layouts
         if self.result is not None:
             self.result["display_settings"] = deepcopy(self.display_settings)
+        for res in self.results.values():
+            if isinstance(res, dict):
+                res.setdefault("display_settings", {})["figure_layouts"] = deepcopy(layouts)
+        for popup in self.popups.values():
+            if not getattr(popup, "_committing", False):
+                popup.refresh_style_from_settings()
+        for preview in self.saved_test_previews.values():
+            if preview.popup is not None and not getattr(preview.popup, "_committing", False):
+                preview.popup.refresh_style_from_settings()
 
     def open_preview(self, key):
         if key == "pupil":
@@ -2066,6 +2358,8 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         for control in self.edit_controls:
             control.setEnabled(True)
         self.heatmap_control_state()
+        self._update_movement_period_controls_state()
+        self._update_tab_time_controls_state()
         self.stop_button.setEnabled(False)
         self.category_changed()
         if worker is not None:
@@ -2384,6 +2678,7 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                 flags, fp_flag = previous[key]
                 row["include_vm"], row["include_lfp"], row["include_ramp"], row["include_movement"] = flags
                 row["include_fp"] = fp_flag
+        self._analysis_cache.clear()
         self.invalidate()
         for row in rows:
             prior = next((r for r in self.rows if recording_key(r) == recording_key(row)), None)
@@ -2557,7 +2852,7 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
         self.status.setText("Running " + CATEGORIES[category][0] + " from saved data.")
         self.task(lambda log, cancel: analyze_datasets(rows, parameters, log, cancel, movement_parameters,
             movement_group_parameters, analysis_category=category, group_exclusions=exclusions,
-            ramp_exclusions=ramp_exclusions), self.analysis_ready)
+            ramp_exclusions=ramp_exclusions, cache=self._analysis_cache), self.analysis_ready)
 
     def _analyze_fp(self):
         if self.worker is not None:
@@ -2595,7 +2890,7 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                 rows, fp_params, group_exclusions=exclusions,
                 movement_parameters=movement_parameters,
                 movement_group_parameters=movement_group_parameters,
-                log=log, cancel=cancel,
+                log=log, cancel=cancel, cache=self._analysis_cache,
             ),
             self._fp_analysis_ready,
         )
@@ -2633,6 +2928,8 @@ class InfusionGroupWindow(CategoryWorkflow, QWidget):
                     for key, value in asdict(loaded_mp).items():
                         self.movement_spins[key].setValue(value)
                     if hasattr(self, "movement_baseline_start"):
+                        self.movement_epoch_pre.setValue(loaded_mp.epoch_pre_s)
+                        self.movement_epoch_post.setValue(loaded_mp.epoch_post_s)
                         self.movement_baseline_start.setValue(loaded_mp.epoch_baseline_start_s)
                         self.movement_baseline_end.setValue(loaded_mp.epoch_baseline_end_s)
                 finally:

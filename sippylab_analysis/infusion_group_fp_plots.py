@@ -20,6 +20,12 @@ from .infusion_figure_interactive import (
 from .infusion_figure_layout import prepare_figure, save_exact_figure
 from .infusion_fp import BLEACH_MODEL_LABELS, format_bleach_summary
 from .infusion_group_fp import FPAnalysisParameters
+from .infusion_group_plots import (
+    _apply_time_range_to_axes,
+    _binned_compare_stats_core,
+    draw_pvalue_colorbar,
+    draw_pvalue_strip,
+)
 from .video_storage import atomic_json, check_cancel, reserve_run, safe_component
 
 
@@ -36,7 +42,7 @@ def _save_fig_multi(fig: Figure, save_dir: Path, base: str, *, save_ai: bool = F
         save_exact_figure(fig, Path(save_dir) / f"{base}.{ext}")
 
 
-def fp_individual_figure(record: dict, params: FPAnalysisParameters) -> Figure:
+def fp_individual_figure(record: dict, params: FPAnalysisParameters, *, time_range=None, presets=None) -> Figure:
     """2-row individual FP session figure: demod envelope + F0 fit above, normalized response below."""
     fig = Figure(figsize=(9.5, 6.2))
     ax_top, ax_bot = fig.subplots(2, 1, sharex=True)
@@ -75,6 +81,10 @@ def fp_individual_figure(record: dict, params: FPAnalysisParameters) -> Figure:
     ax_bot.set_ylabel(_metric_label(params.signal_metric))
     ax_bot.set_xlabel("Time relative to 1st infusion (s)" if record["first_infusion_s"] is not None else "Sweep time (s)")
 
+    if time_range is not None:
+        _apply_time_range_to_axes([ax_top], time_range, [(t_rel, b["envelope"]), (t_rel, b["predicted_f0"])])
+        _apply_time_range_to_axes([ax_bot], time_range, [(t_rel, smoothed if smoothed is not None else vals)])
+
     meta = record["metadata"]
     fig.suptitle(
         f"{meta['mouse_id']} | {record['fp_color'].upper()} {record['virus']} ({record['fp_region']}) | "
@@ -83,10 +93,10 @@ def fp_individual_figure(record: dict, params: FPAnalysisParameters) -> Figure:
     )
     fig.tight_layout(rect=(0, 0, 1, 0.94))
     fig._preview_title = f"FP Individual — {meta['mouse_id']} {meta['session_id']} ({record['fp_color']})"
-    return prepare_figure(fig, "fp_individual")
+    return prepare_figure(fig, "fp_individual", presets)
 
 
-def fp_group_timecourse_figure(group: dict, params: FPAnalysisParameters) -> Figure:
+def fp_group_timecourse_figure(group: dict, params: FPAnalysisParameters, *, time_range=None, presets=None) -> Figure:
     """Group Mean ± SEM time-course with interactive hoverable per-mouse traces."""
     fig = Figure(figsize=(9.2, 5.2))
     ax = fig.add_subplot(1, 1, 1)
@@ -112,13 +122,17 @@ def fp_group_timecourse_figure(group: dict, params: FPAnalysisParameters) -> Fig
     ax.set_xlabel("Time relative to 1st infusion (s)")
     ax.set_ylabel(_metric_label(group["signal_metric"]))
     ax.set_title(f"FP Group Time-Course ({BLEACH_MODEL_LABELS[params.bleach_model]})")
+    if time_range is not None:
+        lo_arr = np.where(np.isfinite(sem), mean - sem, mean)
+        hi_arr = np.where(np.isfinite(sem), mean + sem, mean)
+        _apply_time_range_to_axes([ax], time_range, [(t, mean), (t, lo_arr), (t, hi_arr)])
     ax.legend(loc="upper right", fontsize=8.5, framealpha=0.85)
     fig.tight_layout()
     fig._preview_title = f"FP Group — {group['title']}"
-    return prepare_figure(fig, "fp_group_timecourse")
+    return prepare_figure(fig, "fp_group_timecourse", presets)
 
 
-def fp_group_bins_figure(group: dict, params: FPAnalysisParameters) -> Figure:
+def fp_group_bins_figure(group: dict, params: FPAnalysisParameters, *, time_range=None, presets=None) -> Figure:
     """1x2 figure: fixed-interval binned Mean ± SEM on left, PRE vs POST per-mouse pairs on right."""
     fig = Figure(figsize=(10.2, 4.8))
     ax_bin, ax_pp = fig.subplots(1, 2, gridspec_kw={"width_ratios": [2.2, 1.0]})
@@ -137,6 +151,11 @@ def fp_group_bins_figure(group: dict, params: FPAnalysisParameters) -> Figure:
     ax_bin.set_xlabel("Time relative to 1st infusion (s)")
     ax_bin.set_ylabel(_metric_label(group["signal_metric"]))
     ax_bin.set_title(f"Fixed {params.bin_s:g} s bins")
+    if time_range is not None and len(bc):
+        bs_clean = np.where(np.isfinite(bs), bs, 0.0)
+        _apply_time_range_to_axes([ax_bin], time_range, [(bc, bm), (bc, bm - bs_clean), (bc, bm + bs_clean)])
+    elif time_range is not None:
+        ax_bin.set_xlim(time_range)
     ax_bin.legend(loc="upper right", fontsize=8, framealpha=0.85)
 
     pre_vals = np.asarray([u["pre_mean"] for u in group["units"]], dtype=float)
@@ -164,16 +183,46 @@ def fp_group_bins_figure(group: dict, params: FPAnalysisParameters) -> Figure:
     fig.suptitle(group["title"], fontsize=10.5)
     fig.tight_layout(rect=(0, 0, 1, 0.93))
     fig._preview_title = f"FP Bins & PRE/POST — {group['title']}"
-    return prepare_figure(fig, "fp_group_bins")
+    return prepare_figure(fig, "fp_group_bins", presets)
 
 
-def fp_compare_figure(comparison: dict, params: FPAnalysisParameters) -> Figure:
-    """2-row group comparison: overlaid Mean ± SEM above, Group A - Group B below."""
-    fig = Figure(figsize=(9.5, 6.4))
-    ax_top, ax_bot = fig.subplots(2, 1, sharex=True)
+def fp_compare_figure(
+    comparison: dict,
+    params: FPAnalysisParameters,
+    *,
+    stat_bin_s: float = 5.0,
+    time_range=None,
+    presets=None,
+) -> Figure:
+    """Group comparison: overlaid Mean ± SEM above, flush p-value strip, Group A − Group B below."""
+    fig = Figure(figsize=(10.0, 7.2), constrained_layout=True)
+    gs = fig.add_gridspec(3, 2, height_ratios=[4.2, 0.72, 3.6], width_ratios=[1.0, 0.04], hspace=0.05, wspace=0.05)
+    try:
+        engine = fig.get_layout_engine()
+        if engine is not None:
+            engine.set(h_pad=0.02, w_pad=0.03, hspace=0.02, wspace=0.02)
+    except Exception:
+        pass
+    ax_top = fig.add_subplot(gs[0, 0])
+    ax_bot = fig.add_subplot(gs[2, 0], sharex=ax_top)
+    p_ax = fig.add_subplot(gs[1, 0], sharex=ax_top)
+    ax_top.tick_params(labelbottom=False)
+    p_ax.tick_params(labelbottom=False)
+    cax = fig.add_subplot(gs[:2, 1])
+    draw_pvalue_colorbar(fig, cax)
+
     ga, gb = comparison["group_a"], comparison["group_b"]
     t = comparison["time_s"]
+    ids_a = [(u["mouse_id"],) for u in ga["units"]]
+    mat_a = np.asarray([u["trace"] for u in ga["units"]], float) if ga["units"] else np.zeros((0, len(ga["time_s"])))
+    ids_b = [(u["mouse_id"],) for u in gb["units"]]
+    mat_b = np.asarray([u["trace"] for u in gb["units"]], float) if gb["units"] else np.zeros((0, len(gb["time_s"])))
+    binned = _binned_compare_stats_core(
+        ga["time_s"], ids_a, mat_a, gb["time_s"], ids_b, mat_b, stat_bin_s,
+        unit_type="mouse", anchor=0.0, x_range=time_range,
+    )
 
+    top_pairs = []
     for grp, col in ((ga, COMPARE_PALETTE[0]), (gb, COMPARE_PALETTE[1])):
         for u in grp["units"]:
             line, = ax_top.plot(grp["time_s"], u["trace"], color=col, alpha=0.25, linewidth=0.8)
@@ -184,12 +233,17 @@ def fp_compare_figure(comparison: dict, params: FPAnalysisParameters) -> Figure:
         ax_top.fill_between(grp["time_s"], lo, hi, color=col, alpha=0.2)
         ax_top.plot(grp["time_s"], mean, color=col, linewidth=2.0,
                     label=f"{grp['title']} ({format_sample_size(grp['mouse_count'], 'mouse')})")
+        top_pairs.extend([(grp["time_s"], mean), (grp["time_s"], lo), (grp["time_s"], hi)])
 
     ax_top.axvline(0.0, color="#555555", linestyle="--", linewidth=1.0)
     ax_top.axhline(0.0, color="#868e96", linestyle=":", linewidth=0.9)
     ax_top.set_ylabel(_metric_label(comparison["signal_metric"]))
-    ax_top.set_title("Group Mean ± SEM Comparison")
+    sig_note = (f" | sig. bins (p<0.05): {binned['n_sig_05']}/{binned['n_valid']} ({binned['bin_width']:g} s)"
+                if binned["n_valid"] else "")
+    ax_top.set_title(f"Group Mean ± SEM Comparison{sig_note}")
     ax_top.legend(loc="upper right", fontsize=8, framealpha=0.85)
+
+    draw_pvalue_strip(p_ax, binned["edges"], binned["p_values"], zero_line=True, zero_color="#555555")
 
     for u in comparison["unit_diffs"]:
         line, = ax_bot.plot(t, u["trace"], color="#5f3dc4", alpha=0.25, linewidth=0.8)
@@ -209,19 +263,24 @@ def fp_compare_figure(comparison: dict, params: FPAnalysisParameters) -> Figure:
     ax_bot.set_title(f"Group A − Group B (POST − PRE change: {p_txt})")
     ax_bot.legend(loc="upper right", fontsize=8, framealpha=0.85)
 
-    fig.tight_layout()
+    if time_range is not None:
+        _apply_time_range_to_axes([ax_top], time_range, top_pairs)
+        _apply_time_range_to_axes([ax_bot], time_range, [(t, dm), (t, lo), (t, hi)])
+
     fig._preview_title = f"FP Compare — {ga['title']} vs {gb['title']}"
-    return prepare_figure(fig, "fp_compare")
+    return prepare_figure(fig, "fp_compare", presets)
 
 
-def fp_movement_figure(mov_group: dict, params: FPAnalysisParameters) -> Figure:
-    """3-panel PRE / Early / Late movement-aligned FP figure."""
-    fig = Figure(figsize=(11.0, 4.3))
-    axes = fig.subplots(1, 3, sharex=True, sharey=True)
+def fp_movement_figure(mov_group: dict, params: FPAnalysisParameters, *, time_range=None, presets=None) -> Figure:
+    """Movement-aligned FP figure across PRE / POST or PRE / Early / Late stages."""
+    periods = tuple(mov_group.get("periods_order")
+                    or [p for p in ("pre", "post", "early", "late") if p in mov_group["periods"]])
+    fig = Figure(figsize=(max(8.0, 3.7 * len(periods)), 4.3))
+    axes = fig.subplots(1, len(periods), sharex=True, sharey=True, squeeze=False).ravel()
     t = mov_group["rel_time_s"]
     col = COLOR_PALETTE.get(mov_group["fp_color"], "#1c7585")
 
-    for ax, period in zip(axes, ("pre", "early", "late")):
+    for ax, period in zip(axes, periods):
         pdata = mov_group["periods"][period]
         ax.axvline(0.0, color="#a64a40", linestyle="--", linewidth=0.9)
         ax.axhline(0.0, color="#868e96", linestyle=":", linewidth=0.8)
@@ -238,13 +297,23 @@ def fp_movement_figure(mov_group: dict, params: FPAnalysisParameters) -> Figure:
         ax.set_title(pdata["label"])
         ax.set_xlabel("Time from movement onset (s)")
     axes[0].set_ylabel(f"Baseline-subtracted {_metric_label(mov_group['signal_metric'])}")
+    if time_range is not None:
+        pairs = []
+        for period in periods:
+            pdata = mov_group["periods"][period]
+            if pdata["mouse_count"] > 0:
+                m, s = pdata["mean"], pdata["sem"]
+                lo = np.where(np.isfinite(s), m - s, m)
+                hi = np.where(np.isfinite(s), m + s, m)
+                pairs.extend([(t, m), (t, lo), (t, hi)])
+        _apply_time_range_to_axes(axes, time_range, pairs)
     fig.suptitle(mov_group["title"], fontsize=10.5)
     fig.tight_layout(rect=(0, 0, 1, 0.92))
     fig._preview_title = f"FP Movement — {mov_group['title']}"
-    return prepare_figure(fig, "fp_movement")
+    return prepare_figure(fig, "fp_movement", presets)
 
 
-def fp_dual_channel_figure(dual: dict, params: FPAnalysisParameters) -> Figure:
+def fp_dual_channel_figure(dual: dict, params: FPAnalysisParameters, *, presets=None) -> Figure:
     """2-row dual-channel figure: simultaneous Red vs Green above, PRE/POST lagged xcorr below."""
     fig = Figure(figsize=(9.5, 6.2))
     ax_top, ax_bot = fig.subplots(2, 1)
@@ -279,7 +348,7 @@ def fp_dual_channel_figure(dual: dict, params: FPAnalysisParameters) -> Figure:
     fig.suptitle(dual["title"], fontsize=10.5)
     fig.tight_layout(rect=(0, 0, 1, 0.94))
     fig._preview_title = f"FP Dual Channel — {dual['title']}"
-    return prepare_figure(fig, "fp_dual")
+    return prepare_figure(fig, "fp_dual", presets)
 
 
 def save_fp_group_results(
@@ -357,32 +426,33 @@ def save_fp_group_results(
                 _write_node(node, k, grp[k])
 
     if save_figures:
+        presets = result.get("display_settings", {}).get("figure_layouts", {})
         fig_dir = run_dir / "figures"
         fig_dir.mkdir(parents=True, exist_ok=True)
         for idx, rec in enumerate(result["records"]):
             check_cancel(cancel)
-            fig = fp_individual_figure(rec, params)
+            fig = fp_individual_figure(rec, params, presets=presets)
             name = safe_component(f"indiv_{idx:02d}_{rec['metadata']['mouse_id']}_{rec['metadata']['session_id']}_{rec['fp_color']}", "figure")
             _save_fig_multi(fig, fig_dir, name, save_ai=save_ai)
             fig.clear()
         for idx, grp in enumerate(result["groups"]):
             check_cancel(cancel)
             base = safe_component(f"group_{idx:02d}_{grp['fp_color']}_{grp['fp_region']}_{grp['treatment']}", "figure")
-            fig_tc = fp_group_timecourse_figure(grp, params)
+            fig_tc = fp_group_timecourse_figure(grp, params, presets=presets)
             _save_fig_multi(fig_tc, fig_dir, base + "_timecourse", save_ai=save_ai)
             fig_tc.clear()
-            fig_bins = fp_group_bins_figure(grp, params)
+            fig_bins = fp_group_bins_figure(grp, params, presets=presets)
             _save_fig_multi(fig_bins, fig_dir, base + "_bins", save_ai=save_ai)
             fig_bins.clear()
         for idx, mgrp in enumerate(result["movement_groups"]):
             check_cancel(cancel)
-            fig_m = fp_movement_figure(mgrp, params)
+            fig_m = fp_movement_figure(mgrp, params, presets=presets)
             name = safe_component(f"movement_{idx:02d}_{mgrp['fp_color']}_{mgrp['movement_type']}_{mgrp['treatment']}", "figure")
             _save_fig_multi(fig_m, fig_dir, name, save_ai=save_ai)
             fig_m.clear()
         for idx, dual in enumerate(result["dual_channels"]):
             check_cancel(cancel)
-            fig_d = fp_dual_channel_figure(dual, params)
+            fig_d = fp_dual_channel_figure(dual, params, presets=presets)
             name = safe_component(f"dual_{idx:02d}_{dual['metadata']['mouse_id']}_{dual['metadata']['session_id']}", "figure")
             _save_fig_multi(fig_d, fig_dir, name, save_ai=save_ai)
             fig_d.clear()
